@@ -212,6 +212,7 @@ def test_tuple_and_pick_are_mutually_exclusive(plan, capsys):
 
 
 # class: (c)
+@pytest.mark.requires_mlx_serve
 def test_an_unknown_tuple_is_refused(plan, roots):
     on, off = roots
     assert tuple_run(plan, on, off).ok  # control
@@ -220,6 +221,7 @@ def test_an_unknown_tuple_is_refused(plan, roots):
 
 
 # class: (c) (the cross-load OFF needs its own root)
+@pytest.mark.requires_mlx_serve
 def test_a_tuple_without_an_off_stack_root_is_refused(plan, roots):
     on, off = roots
     assert tuple_run(plan, on, off).ok  # control
@@ -251,6 +253,7 @@ def test_plan_only_full_without_a_smoke_summary_is_refused_as_today(plan):
 
 # ================================================================== the tuple's plan
 # class: (c)
+@pytest.mark.requires_mlx_serve
 def test_plan_only_for_m76_x_prints_the_on_off_argv_pair(plan, roots):
     on, off = roots
     res = tuple_run(plan, on, off)
@@ -279,6 +282,7 @@ def test_plan_only_for_m76_x_prints_the_on_off_argv_pair(plan, roots):
 
 
 # class: (c) (the plan after the preflight; the preflight block is today's)
+@pytest.mark.requires_mlx_serve
 def test_the_tuple_plan_still_prints_the_preflight_first(plan, roots):
     on, off = roots
     res = tuple_run(plan, on, off)
@@ -289,6 +293,7 @@ def test_the_tuple_plan_still_prints_the_preflight_first(plan, roots):
 
 
 # class: (c) (the cell list: the native-layer MLX thresholds and the scale cells, sized by the prompt sizer)
+@pytest.mark.requires_mlx_serve
 @pytest.mark.parametrize("threshold", (1024, 65536))
 def test_the_smoke_plan_lists_the_smoke_cells(plan, roots, threshold):
     # AMENDED (delivery 2): a smoke plan lists the smoke cells (T = 1,024 and 65,536: acceptance 5), as P369's smoke always has;
@@ -332,6 +337,7 @@ def test_the_existing_thresholds_are_unchanged():
 
 
 # class: (c) (the item list: the 20 C84 items of the pick, read from its NATIVE16 bundles)
+@pytest.mark.requires_mlx_serve
 def test_the_plan_lists_the_c84_items_from_the_native16_bundles(plan, roots):
     on, off = roots
     res = tuple_run(plan, on, off)
@@ -342,6 +348,7 @@ def test_the_plan_lists_the_c84_items_from_the_native16_bundles(plan, roots):
 
 
 # class: (c) (never the tuple's own kv label: a root whose bundles are only the TQ4 ones has no items; refused)
+@pytest.mark.requires_mlx_serve
 def test_tq4_bundles_are_no_source_of_the_items(plan, roots):
     import subprocess
 
@@ -371,6 +378,7 @@ def test_tq4_bundles_are_no_source_of_the_items(plan, roots):
 
 
 # class: (c) (no overlay is built; the stack roots stay byte-clean)
+@pytest.mark.requires_mlx_serve
 def test_the_tuple_plan_builds_no_overlay_and_leaves_the_roots_clean(plan, roots):
     import subprocess
 
@@ -387,6 +395,7 @@ def test_the_tuple_plan_builds_no_overlay_and_leaves_the_roots_clean(plan, roots
 
 
 # class: (c) (the all-OFF-root rule and ``classify`` are not applied to a tuple run: X and XO are not among the 16 states)
+@pytest.mark.requires_mlx_serve
 def test_the_tuple_roots_are_not_sixteen_state_registries(roots):
     for root in roots:
         text = (root / "main_models.yaml").read_text()
@@ -416,6 +425,7 @@ STACK_ROOT_CASES = {
 
 
 # class: (c) (a stack root that is not an X commit is refused)
+@pytest.mark.requires_mlx_serve
 @pytest.mark.parametrize("label", sorted(STACK_ROOT_CASES))
 def test_a_stack_root_that_is_not_an_x_commit_is_refused(plan, roots, label):
     on, off = roots
@@ -444,6 +454,7 @@ OFF_ROOT_CASES = {
 
 
 # class: (c) (an off root that is not an XO commit is refused)
+@pytest.mark.requires_mlx_serve
 @pytest.mark.parametrize("label", sorted(OFF_ROOT_CASES))
 def test_an_off_root_that_is_not_an_xo_commit_is_refused(plan, roots, label):
     on, off = roots
@@ -455,6 +466,7 @@ def test_an_off_root_that_is_not_an_xo_commit_is_refused(plan, roots, label):
 
 
 # class: (c) (the same worktree as ON and OFF cannot be both)
+@pytest.mark.requires_mlx_serve
 def test_the_same_root_for_on_and_off_is_refused(plan, roots):
     on, off = roots
     assert tuple_run(plan, on, off).ok  # control
@@ -463,6 +475,7 @@ def test_the_same_root_for_on_and_off_is_refused(plan, roots):
 
 
 # class: (c) (the two roots exchanged)
+@pytest.mark.requires_mlx_serve
 def test_the_roots_exchanged_are_refused(plan, roots):
     on, off = roots
     control = tuple_run(plan, on, off)

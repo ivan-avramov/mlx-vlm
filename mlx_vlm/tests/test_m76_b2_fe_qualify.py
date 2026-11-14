@@ -258,6 +258,7 @@ def test_the_off_derivation_of_an_arm_strips_the_mtp_keys_and_keeps_the_mode(arm
 
 # class: (b) (the derived OFF registry of X / V is what mlx-serve at 3b02e4c serves: no refusal, no joint scan, the mode kept)
 @pytest.mark.parametrize("arm", ("X", "V"))
+@pytest.mark.requires_mlx_serve
 def test_mlx_serve_serves_the_derived_off_registry(tmp_path, arm):
     derived = tmp_path / "derived.yaml"
     derived.write_text(qualify.mtp_off_registry(ARM_TEXTS[arm], PICK))
@@ -268,6 +269,7 @@ def test_mlx_serve_serves_the_derived_off_registry(tmp_path, arm):
 
 # class: (a) (fails on the baseline as the unknown key ``tq4_attention``; the derived registry then satisfies the two-way check)
 @pytest.mark.parametrize("arm", ("X", "V", "XO"))
+@pytest.mark.requires_mlx_serve
 def test_the_real_argv_of_each_arm_passes_the_two_way_command_check(tmp_path, arm):
     path = tmp_path / "r.yaml"
     path.write_text(
@@ -282,6 +284,7 @@ def test_the_real_argv_of_each_arm_passes_the_two_way_command_check(tmp_path, ar
 
 
 # class: (c) (the two-way check refuses an argv whose mode flag is missing or changed, with the mode expected)
+@pytest.mark.requires_mlx_serve
 def test_the_command_check_binds_the_mode_flag(tmp_path):
     path = tmp_path / "r.yaml"
     path.write_text(XO_TEXT)
@@ -338,6 +341,7 @@ def test_zero_forced_calls_fail_a_mode_arm(arm):
 # ================================================================== --predictor off: X, V, XO complete through the real driver
 # class: (c) (a on the baseline: refused as an unknown key)
 @pytest.mark.parametrize("arm", ("X", "V", "XO"))
+@pytest.mark.requires_mlx_serve
 def test_predictor_off_completes_on_each_arm_commit(real_rig, arm):
     got = off_run(real_rig, arm)
     assert got.completed(PICK), got.text()
@@ -352,6 +356,7 @@ def test_predictor_off_completes_on_each_arm_commit(real_rig, arm):
 
 # class: (c) (the served argv is mlx-serve's own spelling of the derived / committed registry and carries the mode)
 @pytest.mark.parametrize("arm", ("X", "V", "XO"))
+@pytest.mark.requires_mlx_serve
 def test_the_off_argv_carries_the_mode_and_no_mtp_flags(real_rig, arm):
     got = off_run(real_rig, arm)
     assert got.completed(PICK), got.text()
@@ -380,6 +385,7 @@ def test_the_off_argv_carries_the_mode_and_no_mtp_flags(real_rig, arm):
 
 # class: (c) (the arm commit is judged on its worker's manifest: a wrong manifest fails it)
 @pytest.mark.parametrize("arm", ("X", "XO"))
+@pytest.mark.requires_mlx_serve
 def test_a_native16_manifest_fails_a_mode_arm(real_rig, arm):
     real_rig.registry(ARM_TEXTS[arm])
     expected = serve_arm(real_rig, ARM_TEXTS[arm], mtp_on=False)
@@ -392,6 +398,7 @@ def test_a_native16_manifest_fails_a_mode_arm(real_rig, arm):
 
 # class: (c) (zero forced SDPA calls fail the arm through the real driver: the rule is the native leaf's)
 @pytest.mark.parametrize("arm", ("X", "V", "XO"))
+@pytest.mark.requires_mlx_serve
 def test_zero_forced_calls_fail_the_arm_through_the_driver(real_rig, arm):
     real_rig.registry(ARM_TEXTS[arm])
     expected = serve_arm(real_rig, ARM_TEXTS[arm], mtp_on=False)
@@ -414,6 +421,7 @@ def test_zero_forced_calls_fail_the_arm_through_the_driver(real_rig, arm):
         ("max_kv_cache_size", 131072),
     ),
 )
+@pytest.mark.requires_mlx_serve
 def test_a_non_kv_change_beside_the_mode_refuses(real_rig, arm, key, value):
     got = off_run(real_rig, arm)
     assert got.completed(PICK), got.text()  # control
@@ -434,6 +442,7 @@ def test_a_non_kv_change_beside_the_mode_refuses(real_rig, arm, key, value):
     ),
     ids=("tq8", "af4", "unknown-mode", "false", "null", "uniform-pick"),
 )
+@pytest.mark.requires_mlx_serve
 def test_a_bad_mode_arm_refuses_before_any_job(real_rig, text, entry):
     assert off_run(real_rig, "X").completed(PICK)  # control
     real_rig.registry(text)
@@ -595,6 +604,7 @@ def test_predictor_on_without_certified_by_refuses(real_rig, text):
 
 # class: (c) (invariant of the certified-argv binding, only exercisable once X is accepted: a --p369-summary PASS record,
 # argv equal to X's, never certifies a KV delta)
+@pytest.mark.requires_mlx_serve
 def test_a_p369_summary_does_not_certify_an_x_run(real_rig):
     real_rig.registry(X_TEXT)
     serve_arm(real_rig, X_TEXT, mtp_on=True)
@@ -603,6 +613,7 @@ def test_a_p369_summary_does_not_certify_an_x_run(real_rig):
 
 
 # class: (c) (the certifying run on X, bound to its record: completes, ON as committed, certified_by = path + sha256)
+@pytest.mark.requires_mlx_serve
 def test_x_certifying_run_with_a_matching_record_completes_and_reports_certified_by(
     real_rig,
 ):
@@ -632,6 +643,7 @@ def test_x_certifying_run_with_a_matching_record_completes_and_reports_certified
 
 
 # class: (c) (a certified run's reference comparison stays labelled non-comparable)
+@pytest.mark.requires_mlx_serve
 def test_the_certified_run_is_labelled_non_comparable(real_rig, monkeypatch):
     ref = dict(peak_gb=40.0, source="synthetic", source_path="p", fingerprint=dict(FP))
     monkeypatch.setattr(qualify, "load_references", lambda path, **k: {PICK: ref})
@@ -673,6 +685,7 @@ RECORD_A = [
 
 
 @pytest.mark.parametrize("label, changes", RECORD_A, ids=[a for a, _ in RECORD_A])
+@pytest.mark.requires_mlx_serve
 def test_a_record_failing_a_is_refused(real_rig, label, changes):
     argv_on, record = x_certified_rig(real_rig)
     assert certify(real_rig, record).completed(
@@ -687,6 +700,7 @@ def test_a_record_failing_a_is_refused(real_rig, label, changes):
 @pytest.mark.parametrize(
     "kind", ("missing", "not-json", "list", "empty-file", "directory")
 )
+@pytest.mark.requires_mlx_serve
 def test_an_unreadable_or_malformed_record_is_refused(real_rig, kind):
     argv_on, record = x_certified_rig(real_rig)
     assert certify(real_rig, record).completed(PICK)  # control
@@ -716,6 +730,7 @@ def test_an_unreadable_or_malformed_record_is_refused(real_rig, kind):
     ),
     ids=lambda v: v if isinstance(v, str) else "",
 )
+@pytest.mark.requires_mlx_serve
 def test_a_record_of_another_commit_is_refused(real_rig, label, changes):
     argv_on, record = x_certified_rig(real_rig)
     assert certify(real_rig, record).completed(PICK)  # control
@@ -767,6 +782,7 @@ def _argv_mutations(argv):
         )
     ),
 )
+@pytest.mark.requires_mlx_serve
 def test_a_record_with_another_on_argv_is_refused(real_rig, label):
     argv_on, record = x_certified_rig(real_rig)
     assert certify(real_rig, record).completed(PICK)  # control
@@ -776,6 +792,7 @@ def test_a_record_with_another_on_argv_is_refused(real_rig, label):
 
 
 # class: (c) (a record without the manifest beside it carries no argv: refused)
+@pytest.mark.requires_mlx_serve
 def test_a_record_without_a_manifest_is_refused(real_rig):
     argv_on, record = x_certified_rig(real_rig)
     assert certify(real_rig, record).completed(PICK)  # control
@@ -785,6 +802,7 @@ def test_a_record_without_a_manifest_is_refused(real_rig):
 
 
 # class: (c) (the record binds to X only: V's committed MTP-ON arm with X's record, whose ON argv differs, is refused)
+@pytest.mark.requires_mlx_serve
 def test_the_x_record_does_not_certify_v(real_rig):
     argv_on_x, record = x_certified_rig(real_rig)
     real_rig.registry(V_TEXT)
@@ -794,6 +812,7 @@ def test_the_x_record_does_not_certify_v(real_rig):
 
 
 # class: (b) (no other KV arm gains a way to certify: `Qwen3.8-27B-mlx-uniform-4bit`'s AF8 MTP-ON, even with a record carrying ITS argv)
+@pytest.mark.requires_mlx_serve
 def test_certified_by_does_not_open_the_other_arms(real_rig):
     text = kv.arm_text("AF8", UNIFORM)
     real_rig.registry(text)
@@ -810,6 +829,7 @@ def test_certified_by_does_not_open_the_other_arms(real_rig):
 
 
 # class: (c) (the MTP-OFF commit has nothing to certify: --predictor on stays refused on XO, record or not; needs XO accepted)
+@pytest.mark.requires_mlx_serve
 def test_predictor_on_on_the_xo_commit_stays_refused(real_rig):
     real_rig.registry(XO_TEXT)
     serve_arm(real_rig, XO_TEXT, mtp_on=False)
@@ -819,6 +839,7 @@ def test_predictor_on_on_the_xo_commit_stays_refused(real_rig):
 
 
 # class: (c) (an OFF run is no certification: its report carries no certified_by)
+@pytest.mark.requires_mlx_serve
 def test_a_predictor_off_report_has_no_certified_by(real_rig):
     got = off_run(real_rig, "X")
     assert got.completed(PICK) and "certified_by" not in got.report
@@ -827,6 +848,7 @@ def test_a_predictor_off_report_has_no_certified_by(real_rig):
 # ================================================================== --engagement-only: unchanged, now on X / V
 # class: (c)
 @pytest.mark.parametrize("text, arm", ((X_TEXT, "X"), (V_TEXT, "V")), ids=("X", "V"))
+@pytest.mark.requires_mlx_serve
 def test_engagement_only_on_x_and_v_completes_without_a_record(real_rig, text, arm):
     real_rig.registry(text)
     serve_arm(real_rig, text, mtp_on=True)
@@ -848,6 +870,7 @@ def test_engagement_only_on_x_and_v_completes_without_a_record(real_rig, text, a
 
 
 # class: (c) (XO has no drafter: engagement-only on the OFF commit stays refused, as on every OFF arm; control = X)
+@pytest.mark.requires_mlx_serve
 def test_engagement_only_on_the_xo_commit_stays_refused(real_rig):
     real_rig.registry(X_TEXT)
     serve_arm(real_rig, X_TEXT, mtp_on=True)
@@ -857,6 +880,7 @@ def test_engagement_only_on_the_xo_commit_stays_refused(real_rig):
 
 
 # class: (c) (engagement-only keeps its kv-arm gate under a mode: an unknown mode refuses; control = X)
+@pytest.mark.requires_mlx_serve
 def test_engagement_only_refuses_an_unknown_mode(real_rig):
     real_rig.registry(X_TEXT)
     serve_arm(real_rig, X_TEXT, mtp_on=True)
@@ -896,6 +920,7 @@ def diffed(real_rig, monkeypatch):
 
 # class: (a) (fix 1: a tq4_attention arm attested the PRODUCTION pin, not M77's)
 @pytest.mark.parametrize("arm", ("X", "V", "XO"))
+@pytest.mark.requires_mlx_serve
 def test_a_mode_arm_run_defaults_to_m77s_production(diffed, arm):
     rig, refs = diffed
     got = off_run(rig, arm)
@@ -907,6 +932,7 @@ def test_a_mode_arm_run_defaults_to_m77s_production(diffed, arm):
 
 
 # class: (a)
+@pytest.mark.requires_mlx_serve
 def test_an_engagement_run_defaults_to_m77s_production(diffed):
     rig, refs = diffed
     rig.registry(X_TEXT)
@@ -917,6 +943,7 @@ def test_an_engagement_run_defaults_to_m77s_production(diffed):
 
 
 # class: (a)
+@pytest.mark.requires_mlx_serve
 def test_a_certifying_run_defaults_to_m77s_production(diffed):
     rig, refs = diffed
     argv_on, record = x_certified_rig(rig)
@@ -927,6 +954,7 @@ def test_a_certifying_run_defaults_to_m77s_production(diffed):
 
 # class: (b) (an explicit --production-ref still wins on a mode arm)
 @pytest.mark.parametrize("arm", ("X", "XO"))
+@pytest.mark.requires_mlx_serve
 def test_an_explicit_production_ref_wins_on_a_mode_arm(diffed, arm):
     rig, refs = diffed
     got = off_run(rig, arm, "--production-ref", rig.P[:8])
@@ -935,6 +963,7 @@ def test_an_explicit_production_ref_wins_on_a_mode_arm(diffed, arm):
 
 
 # class: (b) (an explicit ref equal to the PRODUCTION default string is still explicit: P wins over M77 on a mode arm)
+@pytest.mark.requires_mlx_serve
 def test_an_explicit_ref_equal_to_the_default_string_is_still_explicit(diffed):
     rig, refs = diffed
     got = off_run(rig, "X", "--production-ref", orchestrate.PRODUCTION)
@@ -943,6 +972,7 @@ def test_an_explicit_ref_equal_to_the_default_string_is_still_explicit(diffed):
 
 
 # class: (b) (existing arms: `Qwen3.8-27B-mlx-uniform-4bit`'s KV arm still attests PRODUCTION; no mode, no change)
+@pytest.mark.requires_mlx_serve
 def test_an_existing_arm_still_defaults_to_production(diffed):
     rig, refs = diffed
     text = kv.arm_text("AF8", UNIFORM)
@@ -989,6 +1019,7 @@ def test_the_real_production_diff_runs_against_m77s_production(diffed):
     ),
     ids=lambda v: v if isinstance(v, str) else "",
 )
+@pytest.mark.requires_mlx_serve
 def test_a_pass_summary_beside_a_replaced_manifest_is_refused(
     real_rig, label, replaced
 ):
@@ -1003,6 +1034,7 @@ def test_a_pass_summary_beside_a_replaced_manifest_is_refused(
 
 
 # class: (a) (the replaced manifest keeps the ON argv, so the argv binding alone would accept it: the argv_off differs)
+@pytest.mark.requires_mlx_serve
 def test_a_replaced_manifest_with_the_same_on_argv_is_refused(real_rig):
     argv_on, record = x_certified_rig(real_rig)
     assert certify(real_rig, record).completed(PICK)  # control
@@ -1031,6 +1063,7 @@ def test_a_replaced_manifest_with_the_same_on_argv_is_refused(real_rig):
     ),
     ids=lambda b: next(iter(b)),
 )
+@pytest.mark.requires_mlx_serve
 def test_a_summary_manifest_block_that_differs_from_the_manifest_is_refused(
     real_rig, block
 ):
@@ -1046,6 +1079,7 @@ def test_a_summary_manifest_block_that_differs_from_the_manifest_is_refused(
 
 # class: (a) (the record's production must be the tuple's: a record on another production, bound consistently, refuses)
 @pytest.mark.parametrize("which", ("rig-production", "unrelated"))
+@pytest.mark.requires_mlx_serve
 def test_a_record_on_another_production_is_refused(real_rig, which):
     argv_on, record = x_certified_rig(real_rig)
     assert certify(real_rig, record).completed(PICK)  # control
@@ -1057,6 +1091,7 @@ def test_a_record_on_another_production_is_refused(real_rig, which):
 
 
 # class: (a) (an explicit --production-ref other than the record's production refuses the certifying run: the record is bound)
+@pytest.mark.requires_mlx_serve
 def test_an_explicit_production_ref_other_than_the_records_refuses(real_rig):
     argv_on, record = x_certified_rig(real_rig)
     assert certify(real_rig, record).completed(PICK)  # control
@@ -1075,6 +1110,7 @@ def test_an_explicit_production_ref_other_than_the_records_refuses(real_rig):
 
 
 # class: (c) (fix 3: the report records the sha256 of BOTH files of the record)
+@pytest.mark.requires_mlx_serve
 def test_the_report_records_both_files_of_the_record(real_rig):
     argv_on, record = x_certified_rig(real_rig)
     got = certify(real_rig, record)

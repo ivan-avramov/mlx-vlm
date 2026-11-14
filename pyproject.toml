@@ -59,3 +59,9 @@ realtime = ["sounddevice>=0.5.0"]
 [tool.isort]
 profile = "black"
 known_first_party = ["mlx_vlm"]
+
+# Fork: M80 — the stack's local gate fails a run in which a test carrying this marker did not pass.
+[tool.pytest.ini_options]
+markers = [
+    "requires_mlx_serve: needs a runnable sibling mlx-serve copy (FORK.parent / 'mlx-serve' with its venv); the stack's local gate fails when one skips",
+]

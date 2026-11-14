@@ -441,6 +441,7 @@ def test_an_approval_on_a_fitting_tuple_smoke_is_inert(monkeypatch):
 
 
 # class: (c) (the CLI: --operator-approved-hours belongs to a tuple full phase; refused elsewhere, before any plan)
+@pytest.mark.requires_mlx_serve
 @pytest.mark.parametrize("use_tuple", (True, False), ids=("tuple-smoke", "pick-smoke"))
 def test_operator_approved_hours_is_refused_outside_a_tuple_full_phase(
     plan, roots, use_tuple
@@ -454,6 +455,7 @@ def test_operator_approved_hours_is_refused_outside_a_tuple_full_phase(
     assert not res.ok and "--model" not in res.out
 
 
+@pytest.mark.requires_mlx_serve
 @pytest.mark.parametrize("hours", ("0", "-1", "nan", "inf", "abc"))
 def test_operator_approved_hours_must_be_finite_and_positive(plan, roots, hours):
     on, off = roots
