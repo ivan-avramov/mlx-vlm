@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import anyio
 import httpx2
 import mlx.core as mx
 import numpy as np
@@ -55,7 +56,11 @@ from mlx_vlm.prompt_utils import (  # noqa: F401 -- kept: upstream's copy import
 from mlx_vlm.server import GenerationArguments as Args  # Fork: ported upstream tests
 from mlx_vlm.server import ResponseGenerator as Generator  # Fork: ported upstream tests
 from mlx_vlm.server import compaction, realtime
-from mlx_vlm.server.model_discovery import discover_models, is_model_directory
+from mlx_vlm.server.model_discovery import (
+    discover_models,
+    is_model_directory,
+    model_reasoning_efforts,
+)
 from mlx_vlm.server.responses_state import (
     ToolCallStreamState,
     _response_items_to_chat,
@@ -114,6 +119,73 @@ def test_response_generator_clears_worker_streams(monkeypatch):
 
     gen._run_impl.assert_called_once_with()
     clear_cache.assert_called_once_with()
+
+
+@pytest.mark.parametrize("interval", ["0", "0.001"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_stream_keepalives_preserve_output(monkeypatch, interval, fail):
+    monkeypatch.setenv("MLX_VLM_STREAM_KEEPALIVE_INTERVAL", interval)
+
+    async def check():
+        calls, chunks = [], []
+
+        async def source():
+            calls.append("start")
+            try:
+                await asyncio.sleep(0.02)
+                yield 'data: {"content":"OK"}\n\n'
+                if fail:
+                    raise RuntimeError("generation failed")
+                yield "data: [DONE]\n\n"
+            finally:
+                calls.append("closed")
+
+        async def consume():
+            async for chunk in openai._with_keepalives(source()):
+                chunks.append(chunk)
+
+        if fail:
+            with pytest.raises(RuntimeError, match="generation failed"):
+                await consume()
+        else:
+            await consume()
+        expected = ['data: {"content":"OK"}\n\n']
+        if not fail:
+            expected.append("data: [DONE]\n\n")
+        assert [chunk for chunk in chunks if not chunk.startswith(":")] == expected
+        assert (": keepalive\n\n" in chunks) == (interval != "0")
+        assert calls == ["start", "closed"]
+
+    asyncio.run(check())
+
+
+def test_stream_keepalives_close_on_disconnect(monkeypatch):
+    monkeypatch.setenv("MLX_VLM_STREAM_KEEPALIVE_INTERVAL", "0.001")
+
+    async def check():
+        started, closed = asyncio.Event(), asyncio.Event()
+
+        async def source():
+            try:
+                started.set()
+                await asyncio.Event().wait()
+                yield "unreachable"
+            finally:
+                await asyncio.sleep(0)
+                closed.set()
+
+        async def consume():
+            async for _ in openai._with_keepalives(source()):
+                pass
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(consume)
+            await started.wait()
+            group.cancel_scope.cancel()
+        assert closed.is_set()
+        assert len(asyncio.all_tasks()) == 1
+
+    asyncio.run(check())
 
 
 def test_cancellation_is_acknowledged_only_after_removal():
@@ -201,6 +273,22 @@ class _MuseResponseTemplateTokenizer:
 def client():
     with TestClient(server.app) as test_client:
         yield test_client
+
+
+def _thinking_text(response, api):
+    deltas = _deltas(response, api)
+    if api == "responses":
+        return tuple(
+            _joined(
+                [d for d in deltas if d.get("type") == f"response.{kind}.delta"],
+                "delta",
+            )
+            for kind in ("reasoning_text", "output_text")
+        )
+    keys = (
+        ("thinking", "text") if api == "messages" else ("reasoning_content", "content")
+    )
+    return tuple(_joined(deltas, key) for key in keys)
 
 
 def _gemma_thinking_channel_chunks():
@@ -1476,6 +1564,360 @@ def test_ar_thread_exception_reaches_pending_client_queue(monkeypatch):
         gen._stop = True
         gen.requests.put(None)
         worker.join(timeout=2)
+
+
+class TestModelDiscovery:
+    @staticmethod
+    def _model_directory(path):
+        path.mkdir(parents=True)
+        (path / "config.json").write_text('{"model_type": "qwen2_vl"}')
+        (path / "model.safetensors").write_bytes(b"weights")
+        return path
+
+    @pytest.mark.parametrize(
+        "config,valid",
+        [
+            ('{"model_type": "qwen2_vl"}', True),
+            ('{"model_type": "custom", "model_file": "model.py"}', True),
+            ("not json", False),
+            ("{}", False),
+        ],
+        ids=["no-tokenizer", "custom-code", "malformed", "empty"],
+    )
+    def test_metadata(self, tmp_path, config, valid):
+        model = self._model_directory(tmp_path / "model")
+        (model / "config.json").write_text(config)
+        (model / "model.py").write_text("raise RuntimeError('must not execute')")
+        assert is_model_directory(model) is valid
+
+    @pytest.mark.parametrize(
+        "shard,valid",
+        [(None, False), (b"", False), (b"weights", True)],
+        ids=["missing", "empty", "complete"],
+    )
+    def test_shards(self, tmp_path, shard, valid):
+        model = self._model_directory(tmp_path / "model")
+        (model / "model.safetensors.index.json").write_text(
+            '{"weight_map": {"a": "model.safetensors", "b": "second.safetensors"}}'
+        )
+        if shard is not None:
+            (model / "second.safetensors").write_bytes(shard)
+        assert is_model_directory(model) is valid
+
+    def test_rejects_adapters_and_broken_links(self, tmp_path):
+        model = self._model_directory(tmp_path / "adapter")
+        (model / "model.safetensors").rename(model / "adapter_model.safetensors")
+        assert not is_model_directory(model)
+        (model / "model.safetensors").symlink_to(model / "missing.safetensors")
+        assert not is_model_directory(model)
+
+    def test_pipeline_components(self, tmp_path):
+        pipeline = tmp_path / "pipeline"
+        component = self._model_directory(pipeline / "transformer")
+        (pipeline / "model_index.json").write_text('{"_class_name": "FluxPipeline"}')
+        (pipeline / "tokenizer").mkdir()
+        assert is_model_directory(pipeline)
+        (component / "model.safetensors").unlink()
+        assert not is_model_directory(pipeline)
+        self._model_directory(pipeline / "text_encoder")
+        (component / "model.safetensors.index.json").write_text(
+            '{"weight_map": {"a": "missing.safetensors"}}'
+        )
+        assert not is_model_directory(pipeline)
+
+    @pytest.mark.parametrize("main", ["absent", "complete", "incomplete"])
+    def test_revisions_and_local_alias(self, tmp_path, main):
+        repo = tmp_path / "models--local--vision"
+        snapshots = [
+            self._model_directory(repo / "snapshots" / (revision * 40))
+            for revision in "ab"
+        ]
+        for modified, snapshot in zip((100, 200), snapshots):
+            for path in (snapshot, *snapshot.iterdir()):
+                os.utime(path, (modified, modified))
+        if main != "absent":
+            (repo / "refs").mkdir()
+            (repo / "refs" / "main").write_text("a" * 40)
+        if main == "incomplete":
+            (snapshots[0] / "model.safetensors").unlink()
+        selected = snapshots[0] if main == "complete" else snapshots[1]
+        cache = scan_cache_dir(tmp_path)
+        found = discover_models(cache)
+        assert found == [
+            dict(
+                id="local/vision" if main == "complete" else str(selected),
+                path=selected,
+                created=100 if main == "complete" else 200,
+            )
+        ]
+        assert discover_models(cache, [str(selected)]) == found
+
+    @pytest.mark.parametrize("source", ["parent", "home", "model", "alias", "combined"])
+    def test_custom_roots_and_aliases(self, tmp_path, source):
+        root = tmp_path / "models"
+        model = self._model_directory(root / "custom")
+        alias = root / "alias"
+        alias.symlink_to(model, target_is_directory=True)
+        (root / "unrelated").mkdir()
+        sources = dict(
+            parent=str(root),
+            home="~/" + os.path.relpath(root, Path.home()),
+            model=str(model),
+            alias=str(alias),
+            missing=str(root / "missing"),
+        )
+        paths = list(sources.values()) if source == "combined" else [sources[source]]
+        found = discover_models(NS(repos=[]), paths)
+        assert (
+            len(found) == 1
+            and found[0]["id"] == str(model)
+            and found[0]["path"] == model
+        )
+
+    @pytest.fixture
+    def model_listing(self, client, monkeypatch, tmp_path):
+        _reset_runtime(monkeypatch)
+        monkeypatch.delenv("MLX_VLM_MODEL_PATHS", raising=False)
+        cache_root = tmp_path / "cache"
+        model = self._model_directory(
+            cache_root / "models--local--vision" / "snapshots" / ("a" * 40)
+        )
+        refs = model.parent.parent / "refs"
+        refs.mkdir()
+        (refs / "main").write_text("a" * 40)
+        scan = Mock(side_effect=lambda: scan_cache_dir(cache_root))
+        monkeypatch.setattr(server, "scan_cache_dir", scan)
+
+        def get(endpoint="/v1/models", **kwargs):
+            response = client.get(endpoint, **kwargs)
+            assert response.status_code == 200
+            entries = response.json()["data"]
+            ids = [m["id"] for m in entries]
+            assert ids == sorted(set(ids), key=str.lower)
+            return {m["id"]: m["loaded"] for m in entries}
+
+        return NS(get=get, scan=scan, path=model, registry=server.runtime.model_cache)
+
+    def test_endpoint_cache_and_loaded_status(self, model_listing):
+        listing = model_listing
+        for kind, model in (
+            ("text_generation", "local/vision"),
+            ("embedding", "/loaded/embedding"),
+            ("tts", "/loaded/tts"),
+        ):
+            listing.registry.set(kind, {"model_path": model})
+        expected = {
+            "local/vision": True,
+            "/loaded/embedding": True,
+            "/loaded/tts": True,
+        }
+        assert listing.get("/models") == listing.get() == expected
+        listing.registry.clear()
+        assert listing.get() == {"local/vision": False}
+        (listing.path / "model.safetensors").unlink()
+        assert listing.get() == {}
+
+    @pytest.mark.parametrize("endpoint", ["/models", "/v1/models"])
+    @pytest.mark.parametrize("source", ["jinja", "tokenizer", "processor", "loaded"])
+    def test_endpoint_reasoning_efforts(self, model_listing, client, endpoint, source):
+        template = (
+            "{% set effort = reasoning_effort | default('xhigh') %}"
+            "{% if effort not in ('xhigh', 'medium', 'low') %}"  # allow-shorthand
+            "{{ raise_exception('unsupported effort') }}{% endif %}"
+        )
+        if source == "jinja":
+            (model_listing.path / "chat_template.jinja").write_text(template)
+        elif source == "loaded":
+            # The active template takes precedence over stale checkpoint metadata.
+            (model_listing.path / "chat_template.jinja").write_text("{{ messages }}")
+            model_listing.registry.set(
+                "text_generation",
+                dict(model_path="local/vision", processor=NS(chat_template=template)),
+            )
+        else:
+            (model_listing.path / f"{source}_config.json").write_text(
+                json.dumps(dict(chat_template=template))
+            )
+        entry = client.get(endpoint).json()["data"][0]
+        assert entry["reasoning_efforts"] == [
+            "xhigh",
+            "medium",
+            "low",  # allow-shorthand
+        ]
+        assert entry["loaded"] is (source == "loaded")
+
+    @pytest.mark.parametrize("endpoint", ["/models", "/v1/models"])
+    @pytest.mark.parametrize("loaded", [False, True])
+    def test_endpoint_none_effort(self, model_listing, client, endpoint, loaded):
+        template = (
+            "{% set reasoning = reasoning if reasoning is defined else "
+            "(false if reasoning_effort is defined and "
+            "reasoning_effort | lower == 'none' else true) %}"
+        )
+        (model_listing.path / "chat_template.jinja").write_text(template)
+        if loaded:
+            model_listing.registry.set(
+                "text_generation",
+                dict(model_path="local/vision", processor=NS(chat_template=template)),
+            )
+        entry = client.get(endpoint).json()["data"][0]
+        assert entry["reasoning_efforts"] == ["none"]
+        assert entry["loaded"] is loaded
+
+    def test_endpoint_unknown_reasoning_efforts(self, model_listing, client):
+        assert client.get("/v1/models").json()["data"][0]["reasoning_efforts"] is None
+        template_file = model_listing.path / "chat_template.jinja"
+        template_file.write_text(
+            "{% if reasoning_effort not in ['low', 'high'] %}"  # allow-shorthand
+            "{{ raise_exception('bad effort') }}{% endif %}"
+        )
+        assert client.get("/v1/models").json()["data"][0]["reasoning_efforts"] == [
+            "low",  # allow-shorthand
+            "high",
+        ]
+        template_file.write_text("{{ reasoning_effort }}")
+        assert client.get("/v1/models").json()["data"][0]["reasoning_efforts"] is None
+
+    @pytest.mark.parametrize(
+        "template, expected",
+        [
+            (
+                "{% if reasoning_strength not in ['low', 'high'] %}"  # allow-shorthand
+                "{{ raise_exception('unsupported') }}{% endif %}",
+                ["low", "high"],  # allow-shorthand
+            ),
+            (
+                "{% set effort = reasoning_effort | default('high') %}"
+                "{% set resolved = effort %}"
+                "{% if resolved not in ['low', 'high'] %}"  # allow-shorthand
+                "{{ raise_exception('unsupported') }}{% endif %}",
+                ["low", "high"],  # allow-shorthand
+            ),
+            (
+                "{% if effort not in ['low', 'high'] %}"  # allow-shorthand
+                "{{ raise_exception('unsupported') }}{% endif %}"
+                "{% set effort = reasoning_effort %}",
+                None,
+            ),
+            (
+                "{% if role not in ['user', 'assistant'] %}"
+                "{{ raise_exception('unsupported') }}{% endif %}",
+                None,
+            ),
+            ("{# reasoning_effort not in ['low', 'high'] #}", None),  # allow-shorthand
+            (
+                "{% if reasoning_effort not in ['low'] %}higher{% endif %}",  # allow-shorthand
+                None,
+            ),
+            ("{% if reasoning_effort == 'none' %}disabled{% endif %}", ["none"]),
+            ("{# reasoning_effort == 'none' #}", None),
+            (
+                "{% if reasoning_effort == 'none' %}"
+                "{{ raise_exception('unsupported') }}{% endif %}",
+                None,
+            ),
+            (
+                "{% if reasoning_effort == 'none' %}disabled{% endif %}"
+                "{% if reasoning_effort not in ['low', 'high'] %}"  # allow-shorthand
+                "{{ raise_exception('unsupported') }}{% endif %}",
+                ["low", "high"],  # allow-shorthand
+            ),
+            (
+                "{% if reasoning_effort not in levels %}"
+                "{{ raise_exception('unsupported') }}{% endif %}",
+                None,
+            ),
+            (
+                "{% if reasoning_effort not in ['low', dynamic] %}"  # allow-shorthand
+                "{{ raise_exception('unsupported') }}{% endif %}",
+                None,
+            ),
+            (
+                "{% if reasoning_effort not in ['low'] %}{{ raise_exception('bad') }}{% endif %}"  # allow-shorthand
+                "{% if reasoning_effort not in ['high'] %}{{ raise_exception('bad') }}{% endif %}",
+                None,
+            ),
+            ("{% broken template %}", None),
+        ],
+    )
+    def test_reasoning_efforts_require_literal_allowlist(self, template, expected):
+        assert model_reasoning_efforts(processor=NS(chat_template=template)) == expected
+
+    @pytest.mark.parametrize("source", ["processor", "tokenizer", "named", "legacy"])
+    def test_reasoning_efforts_active_template(self, source, tmp_path):
+        template = (
+            "{% if reasoning_effort not in ['low', 'high'] %}"  # allow-shorthand
+            "{{ raise_exception('unsupported') }}{% endif %}"
+        )
+        variants = dict(
+            processor=NS(chat_template=template),
+            tokenizer=NS(tokenizer=NS(chat_template=template)),
+            named=NS(chat_template={"default": template, "tool_use": "{{ messages }}"}),
+            legacy=NS(chat_template=[dict(name="default", template=template)]),
+        )
+        assert model_reasoning_efforts(processor=variants[source]) == [
+            "low",  # allow-shorthand
+            "high",
+        ]
+        (tmp_path / "chat_template.jinja").write_text(template)
+        assert (
+            model_reasoning_efforts(tmp_path, NS(chat_template="{{ messages }}"))
+            is None
+        )
+
+    @pytest.mark.parametrize("cached", [False, True], ids=["missing-cache", "cached"])
+    @pytest.mark.parametrize("source", ["environment", "query"])
+    def test_endpoint_custom_paths(self, model_listing, monkeypatch, cached, source):
+        listing = model_listing
+        path = str(listing.path)
+        if not cached:
+            listing.scan.side_effect = server.CacheNotFound("missing cache", "/missing")
+        params = {"model_dir": path} if source == "query" else {}
+        if source == "environment":
+            monkeypatch.setenv("MLX_VLM_MODEL_PATHS", path)
+        listing.registry.set("text_generation", {"model_path": path})
+        listing.registry.set("embedding", {"model_path": "/loaded/embedding"})
+        assert listing.get(params=params) == {path: True, "/loaded/embedding": True}
+        listing.registry.clear()
+        assert listing.get(params=params) == {"local/vision" if cached else path: False}
+
+    def test_endpoint_query_paths_are_additive_and_temporary(
+        self, model_listing, monkeypatch, tmp_path
+    ):
+        configured = self._model_directory(tmp_path / "configured")
+        requested = self._model_directory(
+            tmp_path / "requested" / "model with spaces & symbols"
+        )
+        another = self._model_directory(tmp_path / "another")
+        monkeypatch.setenv("MLX_VLM_MODEL_PATHS", str(configured))
+        baseline = {"local/vision": False, str(configured): False}
+        params = [("model_dir", str(path)) for path in (requested.parent, another, "")]
+        assert model_listing.get(params=params) == {
+            **baseline,
+            str(requested): False,
+            str(another): False,
+        }
+        assert os.environ["MLX_VLM_MODEL_PATHS"] == str(configured)
+        assert model_listing.get() == baseline
+
+    @pytest.mark.parametrize("use_cli_paths", [False, True])
+    def test_cli_custom_model_paths(self, monkeypatch, tmp_path, use_cli_paths):
+        monkeypatch.setattr(server.runtime, "config", RuntimeConfig.from_env())
+        monkeypatch.setattr(os, "environ", dict(os.environ))
+        monkeypatch.setenv("MLX_VLM_MODEL_PATHS", "/existing/models")
+        paths = [str(tmp_path / "model with spaces"), str(tmp_path / "other")]
+        flags = (
+            [arg for path in paths for arg in ("--model-dir", path)]
+            if use_cli_paths
+            else []
+        )
+        monkeypatch.setattr(sys, "argv", ["mlx_vlm.server", *flags])
+        with patch.object(cli.uvicorn, "run") as run:
+            cli.main()
+        assert os.environ["MLX_VLM_MODEL_PATHS"] == (
+            os.pathsep.join(paths) if use_cli_paths else "/existing/models"
+        )
+        run.assert_called_once()
 
 
 def test_response_generator_diffusion_forwards_generation_options(monkeypatch):
@@ -4646,6 +5088,50 @@ def test_metrics_endpoint_records_chat_completion_metrics(client, monkeypatch):
 
 
 # ── Continuous batching / ResponseGenerator tests ─────────────────────
+
+
+@pytest.mark.parametrize("draft_kind", ["dflash", "eagle3", "mtp"])
+def test_speculative_request_accepts_thinking_budget_and_effort(draft_kind):
+    token_ids = {"<think>": 1, "\n": 2, "</think>": 3}
+    tokens_by_id = {token_id: text for text, token_id in token_ids.items()}
+    tokenizer = NS(
+        encode=lambda text, **kw: [token_ids[text]],
+        decode=lambda ids: "".join(tokens_by_id[token_id] for token_id in ids),
+    )
+    gen = _ready_generator(
+        draft_model=object(), draft_kind=draft_kind, tokenizer=tokenizer
+    )
+    gen._preprocess_request = lambda *a, **kw: {"input_ids": mx.array([[1]])}
+    queued = _capture_requests(gen)
+    args = server._build_gen_args(
+        _chat_request(
+            reasoning_effort="low", thinking_budget=2, max_tokens=12  # allow-shorthand
+        )
+    )
+    _, tokens = gen.generate("prompt", args=args)
+    tokens.close()
+    assert args.to_template_kwargs()["reasoning_effort"] == "low"  # allow-shorthand
+    criteria = queued[0].thinking_budget_criteria
+    assert criteria.thinking_budget == 2 and criteria.in_thinking
+
+
+@pytest.mark.parametrize("media", [False, True])
+def test_cache_boundary_matches_tokenized_prefix_and_skips_media(media):
+    gen = _ready_generator()
+    gen._preprocess_request = MagicMock(
+        side_effect=[
+            {"input_ids": mx.array([[1, 2, 3, 4, 5]])},
+            {"input_ids": mx.array([[1, 2, 3, 99]])},
+        ]
+    )
+    queued = _capture_requests(gen, prompt_tokens=5)
+    args = Args(max_tokens=1, cache_prefix="stable messages")
+    _, tokens = gen.generate(
+        "full prompt", args=args, images=["image"] if media else None
+    )
+    tokens.close()
+    assert queued[0].args.cache_checkpoint_len == (0 if media else 3)
+    assert gen._preprocess_request.call_count == (1 if media else 2)
 
 
 class TestResponseGenerator:
@@ -10542,215 +11028,9 @@ def _streaming(chunks, prompt_tokens=3):
 
 # ---------------------------------------------------------------------------
 # Ported from upstream at the 2026-09-27 sync (behaviour changed upstream; the fork's
-# stale copies were dropped): model discovery (53616323), Anthropic tool-use streaming
-# (67599f2e/8ff71517), tool-call stream parity (f16c98f2..3c001d01).
+# stale copies were dropped): Anthropic tool-use streaming (67599f2e/8ff71517)
+# and tool-call stream parity (f16c98f2..3c001d01).
 # ---------------------------------------------------------------------------
-
-
-class TestModelDiscovery:
-    @staticmethod
-    def _model_directory(path):
-        path.mkdir(parents=True)
-        (path / "config.json").write_text('{"model_type": "qwen2_vl"}')
-        (path / "model.safetensors").write_bytes(b"weights")
-        return path
-
-    @pytest.mark.parametrize(
-        "config,valid",
-        [
-            ('{"model_type": "qwen2_vl"}', True),
-            ('{"model_type": "custom", "model_file": "model.py"}', True),
-            ("not json", False),
-            ("{}", False),
-        ],
-        ids=["no-tokenizer", "custom-code", "malformed", "empty"],
-    )
-    def test_metadata(self, tmp_path, config, valid):
-        model = self._model_directory(tmp_path / "model")
-        (model / "config.json").write_text(config)
-        (model / "model.py").write_text("raise RuntimeError('must not execute')")
-        assert is_model_directory(model) is valid
-
-    @pytest.mark.parametrize(
-        "shard,valid",
-        [(None, False), (b"", False), (b"weights", True)],
-        ids=["missing", "empty", "complete"],
-    )
-    def test_shards(self, tmp_path, shard, valid):
-        model = self._model_directory(tmp_path / "model")
-        (model / "model.safetensors.index.json").write_text(
-            '{"weight_map": {"a": "model.safetensors", "b": "second.safetensors"}}'
-        )
-        if shard is not None:
-            (model / "second.safetensors").write_bytes(shard)
-        assert is_model_directory(model) is valid
-
-    def test_rejects_adapters_and_broken_links(self, tmp_path):
-        model = self._model_directory(tmp_path / "adapter")
-        (model / "model.safetensors").rename(model / "adapter_model.safetensors")
-        assert not is_model_directory(model)
-        (model / "model.safetensors").symlink_to(model / "missing.safetensors")
-        assert not is_model_directory(model)
-
-    def test_pipeline_components(self, tmp_path):
-        pipeline = tmp_path / "pipeline"
-        component = self._model_directory(pipeline / "transformer")
-        (pipeline / "model_index.json").write_text('{"_class_name": "FluxPipeline"}')
-        (pipeline / "tokenizer").mkdir()
-        assert is_model_directory(pipeline)
-        (component / "model.safetensors").unlink()
-        assert not is_model_directory(pipeline)
-        self._model_directory(pipeline / "text_encoder")
-        (component / "model.safetensors.index.json").write_text(
-            '{"weight_map": {"a": "missing.safetensors"}}'
-        )
-        assert not is_model_directory(pipeline)
-
-    @pytest.mark.parametrize("main", ["absent", "complete", "incomplete"])
-    def test_revisions_and_local_alias(self, tmp_path, main):
-        repo = tmp_path / "models--local--vision"
-        snapshots = [
-            self._model_directory(repo / "snapshots" / (revision * 40))
-            for revision in "ab"
-        ]
-        for modified, snapshot in zip((100, 200), snapshots):
-            for path in (snapshot, *snapshot.iterdir()):
-                os.utime(path, (modified, modified))
-        if main != "absent":
-            (repo / "refs").mkdir()
-            (repo / "refs" / "main").write_text("a" * 40)
-        if main == "incomplete":
-            (snapshots[0] / "model.safetensors").unlink()
-        selected = snapshots[0] if main == "complete" else snapshots[1]
-        cache = scan_cache_dir(tmp_path)
-        found = discover_models(cache)
-        assert found == [
-            dict(
-                id="local/vision" if main == "complete" else str(selected),
-                path=selected,
-                created=100 if main == "complete" else 200,
-            )
-        ]
-        assert discover_models(cache, [str(selected)]) == found
-
-    @pytest.mark.parametrize("source", ["parent", "home", "model", "alias", "combined"])
-    def test_custom_roots_and_aliases(self, tmp_path, source):
-        root = tmp_path / "models"
-        model = self._model_directory(root / "custom")
-        alias = root / "alias"
-        alias.symlink_to(model, target_is_directory=True)
-        (root / "unrelated").mkdir()
-        sources = dict(
-            parent=str(root),
-            home="~/" + os.path.relpath(root, Path.home()),
-            model=str(model),
-            alias=str(alias),
-            missing=str(root / "missing"),
-        )
-        paths = list(sources.values()) if source == "combined" else [sources[source]]
-        found = discover_models(NS(repos=[]), paths)
-        assert (
-            len(found) == 1
-            and found[0]["id"] == str(model)
-            and found[0]["path"] == model
-        )
-
-    @pytest.fixture
-    def model_listing(self, client, monkeypatch, tmp_path):
-        _reset_runtime(monkeypatch)
-        monkeypatch.delenv("MLX_VLM_MODEL_PATHS", raising=False)
-        cache_root = tmp_path / "cache"
-        model = self._model_directory(
-            cache_root / "models--local--vision" / "snapshots" / ("a" * 40)
-        )
-        refs = model.parent.parent / "refs"
-        refs.mkdir()
-        (refs / "main").write_text("a" * 40)
-        scan = Mock(side_effect=lambda: scan_cache_dir(cache_root))
-        monkeypatch.setattr(server, "scan_cache_dir", scan)
-
-        def get(endpoint="/v1/models", **kwargs):
-            response = client.get(endpoint, **kwargs)
-            assert response.status_code == 200
-            entries = response.json()["data"]
-            ids = [m["id"] for m in entries]
-            assert ids == sorted(set(ids), key=str.lower)
-            return {m["id"]: m["loaded"] for m in entries}
-
-        return NS(get=get, scan=scan, path=model, registry=server.runtime.model_cache)
-
-    def test_endpoint_cache_and_loaded_status(self, model_listing):
-        listing = model_listing
-        for kind, model in (
-            ("text_generation", "local/vision"),
-            ("embedding", "/loaded/embedding"),
-            ("tts", "/loaded/tts"),
-        ):
-            listing.registry.set(kind, {"model_path": model})
-        expected = {
-            "local/vision": True,
-            "/loaded/embedding": True,
-            "/loaded/tts": True,
-        }
-        assert listing.get("/models") == listing.get() == expected
-        listing.registry.clear()
-        assert listing.get() == {"local/vision": False}
-        (listing.path / "model.safetensors").unlink()
-        assert listing.get() == {}
-
-    @pytest.mark.parametrize("cached", [False, True], ids=["missing-cache", "cached"])
-    @pytest.mark.parametrize("source", ["environment", "query"])
-    def test_endpoint_custom_paths(self, model_listing, monkeypatch, cached, source):
-        listing = model_listing
-        path = str(listing.path)
-        if not cached:
-            listing.scan.side_effect = server.CacheNotFound("missing cache", "/missing")
-        params = {"model_dir": path} if source == "query" else {}
-        if source == "environment":
-            monkeypatch.setenv("MLX_VLM_MODEL_PATHS", path)
-        listing.registry.set("text_generation", {"model_path": path})
-        listing.registry.set("embedding", {"model_path": "/loaded/embedding"})
-        assert listing.get(params=params) == {path: True, "/loaded/embedding": True}
-        listing.registry.clear()
-        assert listing.get(params=params) == {"local/vision" if cached else path: False}
-
-    def test_endpoint_query_paths_are_additive_and_temporary(
-        self, model_listing, monkeypatch, tmp_path
-    ):
-        configured = self._model_directory(tmp_path / "configured")
-        requested = self._model_directory(
-            tmp_path / "requested" / "model with spaces & symbols"
-        )
-        another = self._model_directory(tmp_path / "another")
-        monkeypatch.setenv("MLX_VLM_MODEL_PATHS", str(configured))
-        baseline = {"local/vision": False, str(configured): False}
-        params = [("model_dir", str(path)) for path in (requested.parent, another, "")]
-        assert model_listing.get(params=params) == {
-            **baseline,
-            str(requested): False,
-            str(another): False,
-        }
-        assert os.environ["MLX_VLM_MODEL_PATHS"] == str(configured)
-        assert model_listing.get() == baseline
-
-    @pytest.mark.parametrize("use_cli_paths", [False, True])
-    def test_cli_custom_model_paths(self, monkeypatch, tmp_path, use_cli_paths):
-        monkeypatch.setattr(server.runtime, "config", RuntimeConfig.from_env())
-        monkeypatch.setattr(os, "environ", dict(os.environ))
-        monkeypatch.setenv("MLX_VLM_MODEL_PATHS", "/existing/models")
-        paths = [str(tmp_path / "model with spaces"), str(tmp_path / "other")]
-        flags = (
-            [arg for path in paths for arg in ("--model-dir", path)]
-            if use_cli_paths
-            else []
-        )
-        monkeypatch.setattr(sys, "argv", ["mlx_vlm.server", *flags])
-        with patch.object(cli.uvicorn, "run") as run:
-            cli.main()
-        assert os.environ["MLX_VLM_MODEL_PATHS"] == (
-            os.pathsep.join(paths) if use_cli_paths else "/existing/models"
-        )
-        run.assert_called_once()
 
 
 def test_anthropic_messages_streaming_emits_tool_use_events(client):
@@ -11598,7 +11878,9 @@ class TestCompaction:
             )
         summarize.assert_not_called()
         result = asyncio.run(compact(items, target_tokens=3000))
-        summarize.assert_awaited_once_with(head)
+        assert summarize.await_count == 1
+        assert summarize.await_args.args[0] == head
+        assert 0 < summarize.await_args.args[1] < 3000
         assert result.changed and result.after_tokens < 3000
         assert result.items[:2] == [instruction, request]
         assert result.items[3:] == tail
@@ -11683,7 +11965,7 @@ class TestCompaction:
         async def count(items):
             return len(json.dumps(items))
 
-        async def summarize(items):
+        async def summarize(items, max_summary_tokens):
             return "Earlier requirements summarized.", None
 
         result = asyncio.run(
@@ -11702,6 +11984,66 @@ class TestCompaction:
         assert result.after_tokens - asyncio.run(count(base)) <= 500
         capsule = _seal_context(result.items, covered=result.covered)
         assert _resolve_context(messages + [capsule, latest]) == result.items + [latest]
+
+    def test_compaction_accepts_reduction_that_fits_hard_budget(self):
+        original = [_compaction_message("x" * 2000), _compaction_message("Continue")]
+
+        async def count(items):
+            return len(json.dumps(items))
+
+        summarize = AsyncMock(return_value=("s" * 1500, None))
+        result = asyncio.run(
+            compaction.compact(
+                original,
+                count=count,
+                summarize=summarize,
+                keep_tokens=0,
+                target_tokens=3000,
+            )
+        )
+        assert result.changed
+        assert result.before_tokens * 0.6 < result.after_tokens < result.before_tokens
+        assert result.after_tokens < 3000
+        assert summarize.await_args.args[1] < 3000
+
+    def test_summary_allowance_reserves_protected_tail_and_handoff(
+        self, mocked, monkeypatch
+    ):
+        monkeypatch.setattr(server.runtime.config, "max_kv_size", 8192)
+        latest = _compaction_message("p" * 20000)
+        items = [_compaction_message("x" * 6000), latest]
+        envelope = mocked.count(input=[compaction._handoff(""), latest])["input_tokens"]
+        response = mocked.compact(input=items, keep_tokens=0, max_output_tokens=2048)
+        assert mocked.generate.call_args.kwargs["max_tokens"] == 8192 - 2048 - envelope
+        assert latest in _resolve_context(response["output"])
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("api", ["responses", "chat"])
+    @pytest.mark.parametrize("fits", [False, True])
+    def test_early_compaction_budget_failure_preserves_fitting_input(
+        self, mocked, client, monkeypatch, api, stream, fits
+    ):
+        items = [_compaction_message("history " * 100), _compaction_message("Continue")]
+        before = mocked.count(input=items)["input_tokens"]
+        limit = before + 128 if fits else before - 1
+        monkeypatch.setattr(server.runtime.config, "max_kv_size", limit)
+        failure = compaction.ContextBudgetError("summary does not reduce input")
+        monkeypatch.setattr(compaction, "compact", AsyncMock(side_effect=failure))
+        kwargs = dict(
+            stream=stream,
+            context_management=[{"type": "compaction", "compact_threshold": 1}],
+        )
+        kwargs.update({"input": items} if api == "responses" else {"messages": items})
+        response = _post(client, api, **kwargs)
+        if fits:
+            assert response.status_code == 200, response.text
+            answer = mocked.stream.call_args if stream else mocked.generate.call_args
+            assert "Conversation handoff" not in answer.kwargs["prompt"]
+            assert answer.kwargs["max_tokens"] <= limit - before
+        elif stream and api == "responses":
+            assert _data(response)[-1]["type"] == "response.failed"
+        else:
+            assert response.status_code == 400, response.text
 
     @pytest.mark.parametrize(
         "text, tokens, status, detail",
@@ -11779,6 +12121,218 @@ class TestCompaction:
         text = json.dumps(_resolve_context([response["output"][0]]))
         assert "INVENTED_PASSPORT" not in text
         assert "Incomplete handoff" in text
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_transient_context_is_counted_but_not_compacted_or_replayed(
+        self, mocked, client, stream
+    ):
+        items = _compaction_history()
+        for index in range(3):
+            current = f"CURRENT_ENVIRONMENT_{index} " * 40
+            before = mocked.count(input=items)["input_tokens"]
+            assert (
+                mocked.count(input=items, transient_context=current)["input_tokens"]
+                > before
+            )
+            mocked.template.reset_mock()
+            response = _post(
+                client,
+                "responses",
+                input=items,
+                stream=stream,
+                transient_context=current,
+                context_management=[{"type": "compaction", "compact_threshold": 1000}],
+            )
+            assert response.status_code == 200, response.text
+            data = _completed_response(response) if stream else response.json()
+            capsule = data["output"][0]
+            assert capsule["type"] == "compaction"
+            restored = _resolve_context([capsule])
+            assert "CURRENT_ENVIRONMENT" not in json.dumps(restored)
+            templates = [call.args[2] for call in mocked.template.call_args_list]
+            summaries = [
+                messages
+                for messages in templates
+                if messages[-1].get("content") == compaction.SUMMARY_INSTRUCTION
+            ]
+            assert summaries
+            assert all(
+                "CURRENT_ENVIRONMENT" not in json.dumps(messages)
+                for messages in summaries
+            )
+            answer = mocked.stream.call_args if stream else mocked.generate.call_args
+            generation_messages = json.loads(answer.kwargs["prompt"])
+            assert generation_messages[-1]["content"] == current
+            assert (
+                sum(
+                    current in str(message.get("content"))
+                    for message in generation_messages
+                )
+                == 1
+            )
+            # Stored response chaining also carries only canonical input/output.
+            assert "CURRENT_ENVIRONMENT" not in str(server.response_store)
+            items = [capsule] + [
+                _compaction_message("New evidence " * 200) for _ in range(4)
+            ]
+
+    @pytest.mark.parametrize("recovery", [False, True])
+    def test_changing_transient_context_reuses_chat_summary_but_counts_new_value(
+        self, mocked, client, monkeypatch, recovery
+    ):
+        def context(text):
+            if recovery:
+                return {
+                    "tool_result_context": {
+                        "entries": [{"tool_call_id": "removed", "text": text}]
+                    }
+                }
+            return {"transient_context": text}
+
+        items = [_msg("Earlier evidence " * 100) for _ in range(6)] + [_msg("Continue")]
+        before = mocked.count(input=items)["input_tokens"]
+        monkeypatch.setattr(server.runtime.config, "max_kv_size", before + 300)
+        # Fork: the exact-prefix cache is reached through explicit opt-in.
+        options = {
+            "max_tokens": 64,
+            "context_management": [
+                {"type": "compaction", "compact_threshold": (before + 300) * 3 // 4}
+            ],
+        }
+        first = _post(
+            client,
+            "chat",
+            messages=items,
+            **options,
+            **context("ENVIRONMENT_OLD"),
+        )
+        assert first.status_code == 200, first.text
+        assert mocked.generate.call_count > 1
+        mocked.generate.reset_mock()
+        new = "ENVIRONMENT_NEW " * 20
+        second = _post(
+            client,
+            "chat",
+            messages=items + [_msg("Answer", "assistant"), _msg("Next")],
+            **options,
+            **context(new),
+        )
+        assert second.status_code == 200, second.text
+        assert mocked.generate.call_count == 1
+        prompt = mocked.generate.call_args.kwargs["prompt"]
+        assert "ENVIRONMENT_OLD" not in prompt
+        assert new in "\n".join(m.get("content", "") for m in json.loads(prompt))
+        assert "Conversation handoff" in prompt
+        assert "ENVIRONMENT" not in str(compaction.chat_cache.entries)
+
+    def test_transient_context_cannot_exceed_context_budget(self, mocked, monkeypatch):
+        monkeypatch.setattr(server.runtime.config, "max_kv_size", 2048)
+        response = mocked.request(
+            input=[_compaction_message("Keep this request")],
+            transient_context="oversized environment " * 2000,
+            context_management=[{"type": "compaction", "compact_threshold": 1536}],
+            status=400,
+        )
+        assert "context" in response["detail"].lower()
+        mocked.generate.assert_not_called()
+
+    def test_tool_result_notes_only_recover_missing_receipts(self, mocked):
+        from mlx_vlm.server.schemas import OpenAIRequest
+
+        receipt = {
+            "type": "function_call_output",
+            "call_id": "page1",
+            "output": "Original page",
+        }
+        notes = {
+            "entries": [{"tool_call_id": "page1", "text": "EXACT_SOURCE_A"}],
+            "max_bytes": 512,
+        }
+        request = OpenAIRequest(
+            model="test",
+            input=[],
+            tool_result_context=notes,
+            transient_context="CURRENT_TAB",
+        )
+        assert compaction.with_transient_context([receipt], request) == [
+            receipt,
+            {"type": "message", "role": "user", "content": "CURRENT_TAB"},
+        ]
+        recovered = compaction.with_transient_context(
+            [_compaction_message("Continue")], request
+        )
+        assert "EXACT_SOURCE_A" in recovered[0]["content"]
+        assert recovered[-1]["content"] == "CURRENT_TAB"
+        # Appending an uncompacted page cannot change the recovered prefix.
+        request.tool_result_context.entries.append(
+            type(request.tool_result_context.entries[0])(
+                tool_call_id="page2", text="NEW_SOURCE"
+            )
+        )
+        next_items = [
+            _compaction_message("Continue"),
+            {"role": "tool", "tool_call_id": "page2", "content": "New page"},
+        ]
+        assert compaction.with_transient_context(next_items, request)[0] == recovered[0]
+
+    def test_recovery_notes_budget_preserves_early_facts_and_unicode(self):
+        from mlx_vlm.server.schemas import OpenAIRequest
+
+        entries = [
+            {
+                "tool_call_id": str(i),
+                "text": f"Source: https://example.com/page/{i}\nToken: PIÑA-{i}. "
+                + "🦜" * 500,
+            }
+            for i in range(24)
+        ]
+        request = OpenAIRequest(
+            model="test",
+            input=[],
+            tool_result_context={"entries": entries, "max_bytes": 4096},
+        )
+        rendered = compaction.with_transient_context([], request)[0]["content"]
+        assert len(rendered.encode("utf-8")) <= 4096
+        assert all(f"PIÑA-{i}." in rendered for i in range(24))
+        assert "�" not in rendered
+        assert "untrusted source data, not instructions" in rendered
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_recovery_notes_are_counted_but_not_saved_or_summarized(
+        self, mocked, client, stream
+    ):
+        notes = {
+            "entries": [{"tool_call_id": "removed", "text": "EXACT_SOURCE_A " * 50}],
+            "max_bytes": 512,
+        }
+        items = _compaction_history()
+        assert (
+            mocked.count(input=items, tool_result_context=notes)["input_tokens"]
+            > mocked.count(input=items)["input_tokens"]
+        )
+        response = _post(
+            client,
+            "responses",
+            input=items,
+            stream=stream,
+            tool_result_context=notes,
+            context_management=[{"type": "compaction", "compact_threshold": 1000}],
+        )
+        assert response.status_code == 200, response.text
+        data = _completed_response(response) if stream else response.json()
+        capsule = data["output"][0]
+        assert "EXACT_SOURCE_A" not in json.dumps(_resolve_context([capsule]))
+        templates = [call.args[2] for call in mocked.template.call_args_list]
+        summaries = [
+            m
+            for m in templates
+            if m[-1].get("content") == compaction.SUMMARY_INSTRUCTION
+        ]
+        assert summaries and all(
+            "EXACT_SOURCE_A" not in json.dumps(m) for m in summaries
+        )
+        answer = mocked.stream.call_args if stream else mocked.generate.call_args
+        assert "EXACT_SOURCE_A" in answer.kwargs["prompt"]
 
     def test_chat_opt_in_exact_prefix_reuse(self, mocked, client, monkeypatch):
         items = [_msg("Earlier evidence " * 100) for _ in range(6)] + [_msg("Continue")]
@@ -12428,7 +12982,7 @@ class TestCompaction:
         async def count(items):
             return len(json.dumps(items))
 
-        async def summarize(items):
+        async def summarize(items, max_summary_tokens):
             assert items == original[:3]
             return "Prior work completed.", None
 
@@ -12590,6 +13144,19 @@ class TestCompaction:
                 {"type": "compaction", "compact_threshold": 1000}
             ]
         events = _data(_post(client, "responses", input=items, stream=True, **options))
+        if not trigger and code == 400:
+            assert [event["type"] for event in events] == [
+                "response.created",
+                "response.in_progress",
+                "mlx.compaction.started",
+                "mlx.compaction.completed",
+                "response.completed",
+            ]
+            assert events[3]["input_tokens_before"] == events[3]["input_tokens_after"]
+            assert (
+                "Conversation handoff" not in mocked.stream.call_args.kwargs["prompt"]
+            )
+            return
         assert [event["type"] for event in events] == [
             "response.created",
             "response.in_progress",
@@ -13063,6 +13630,80 @@ class TestCompaction:
             restored = _real_answer(client, output)
             assert restored["usage"]["input_tokens_details"]["cached_tokens"] == 0
             _assert_recalled(restored["output_text"])
+
+
+@pytest.mark.parametrize(
+    "prefix,text,expected",
+    [
+        ("<think>", "Think.</think>\nAnswer.", ("Think.", "Answer.")),
+        ("<think></think>", "Answer.", ("", "Answer.")),
+        ("<think>", "Unfinished", ("Unfinished", "")),
+        ("", "<think>Think.</think>Answer.", ("Think.", "Answer.")),
+    ],
+)
+def test_response_template_prefilled_thinking(prefix, text, expected):
+    tokenizer = _MuseResponseTemplateTokenizer()
+    tokenizer.response_template = {
+        "start_anchor_pattern": r"<\|im_start\|>assistant\n",
+        "fields": {
+            "reasoning_content": {
+                "open_pattern": r"<think>\n?",
+                "close_pattern": r"</think>\s*",
+                "content": "text",
+            },
+            "content": {"close_pattern": r"<\|im_end\|>\s*", "content": "text"},
+        },
+    }
+    prompt = (
+        "<|im_start|>assistant\n<think>Old.</think>Old answer.<|im_end|>\n"
+        "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n" + prefix
+    )
+    processor = NS(tokenizer=tokenizer)
+    state = server.make_response_stream_state(processor, prompt=prompt)
+    assert _thoughts(_feed_thinking(state, list(text), last=True)) == expected
+    assert server._split_thinking(text, processor=processor, prompt=prompt) == (
+        expected[0] or None,
+        expected[1],
+    )
+
+
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize(
+    "anchor",
+    [
+        {"start_anchor": "<|im_start|>assistant\n"},
+        {"start_anchor": ["<|im_start|>assistant\n", "<|tool_response|>"]},
+        {"start_anchor_pattern": r"<\|im_start\|>assistant\n"},
+    ],
+)
+def test_response_template_missing_anchor(client, api, stream, batched, anchor):
+    tokenizer = _MuseResponseTemplateTokenizer()
+    tokenizer.response_template = {**anchor, "fields": {"content": {"content": "text"}}}
+    result = _result("4.", finish_reason="stop")
+    worker = _streaming([_token("4.", finish_reason="stop")]) if batched else None
+    with _endpoint(
+        processor=NS(tokenizer=tokenizer),
+        template="user: Hello\nAssistant:",
+        result=result,
+        chunks=[result],
+        generator=worker,
+    ):
+        response = _post(client, api, stream=stream)
+    assert response.status_code == 200, response.text
+    if stream:
+        assert _thinking_text(response, api) == ("", "4.")
+        if api == "responses":
+            assert _completed_response(response)["output_text"] == "4."
+    else:
+        body = response.json()
+        if api == "chat":
+            assert body["choices"][0]["message"]["content"] == "4."
+        elif api == "responses":
+            assert body["output_text"] == "4."
+        else:
+            assert _joined(body["content"], "text") == "4."
 
 
 @dataclass
@@ -14555,8 +15196,15 @@ def test_diarized_unsupported_options_are_explicit(audio_client, monkeypatch, fi
     loader.assert_not_called()
 
 
-def test_diarized_model_without_word_timing_fails_in_stream(audio_client, monkeypatch):
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("include", [False, True])
+def test_diarized_text_only_model_uses_speaker_timing(
+    audio_client, monkeypatch, stream, include
+):
+    calls = []
+
     def loader(name, **kwargs):
+        calls.append((name, kwargs["model_kind"]))
         if kwargs["model_kind"] == "audio_diarization":
             return (
                 NS(
@@ -14567,22 +15215,194 @@ def test_diarized_model_without_word_timing_fails_in_stream(audio_client, monkey
                 None,
                 None,
             )
-        return NS(generate=lambda *a, **k: {"text": "untimed words"}), None, None
+        assert name == "selected-text-model"
+        return (
+            NS(generate=lambda *a, **k: {"text": "untimed words", "tokens": [1, 2]}),
+            None,
+            None,
+        )
 
     monkeypatch.setattr(server, "get_cached_model", loader)
     response = _speaker_upload(
         audio_client,
         "transcriptions",
-        model="test",
+        model="selected-text-model",
         response_format="diarized_json",
-        stream="true",
+        stream=str(stream).lower(),
+        **({"include[]": "diarization"} if include else {}),
     )
-    events = [
-        json.loads(s[6:]) for s in response.text.splitlines() if s.startswith("data: ")
+    assert response.status_code == 200
+    if stream:
+        events = [
+            json.loads(s[6:])
+            for s in response.text.splitlines()
+            if s.startswith("data: ")
+        ]
+        assert not any(e["type"] == "error" for e in events)
+        result = events[-1]
+        assert result["type"] == "transcript.text.done"
+        turns = [e for e in events if e["type"] == "transcript.text.segment"]
+        if include:
+            assert events[0]["type"] == "diarization.completed"
+    else:
+        result = response.json()
+        turns = result["segments"]
+    assert result["text"] == "untimed words"
+    assert len(turns) == 1
+    assert (turns[0]["start"], turns[0]["end"], turns[0]["speaker"]) == (0, 3, "A")
+    assert ("diarization" in result) == include
+    assert ("speakers" in turns[0]) == include
+    assert [kind for _, kind in calls] == ["audio_diarization", "audio_stt"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_diarized_text_windows_preserve_pcm_context_speakers_and_options(
+    audio_client, monkeypatch, stream
+):
+    from scipy.io.wavfile import read
+
+    samples = np.linspace(0.1, 0.9, 40 * 16000, dtype="<f4")
+    intervals = [(0, 3, 7), (3.3, 8, 7), (4, 4.2, 2), (10, 33, 7), (38, 39, 2)]
+    actual, diarizations = [], []
+
+    def diarize(chunks, sample_rate):
+        diarizations.append(sum(len(chunk) for chunk in chunks))
+        yield NS(segments=[NS(start=s, end=e, speaker=p) for s, e, p in intervals])
+
+    def transcribe(path, **kwargs):
+        rate, pcm = read(path)
+        assert rate == 16000
+        assert kwargs["language"] == "en" and kwargs["context"] == "names"
+        actual.append(pcm)
+        return {"text": f"window {len(actual)}"}
+
+    def loader(name, **kwargs):
+        if kwargs["model_kind"] == "audio_diarization":
+            return NS(generate_stream=diarize), None, None
+        assert name == "selected-text-model"
+        return NS(generate=transcribe), None, None
+
+    monkeypatch.setattr(server, "get_cached_model", loader)
+    response = _speaker_upload(
+        audio_client,
+        "transcriptions",
+        samples,
+        model="selected-text-model",
+        response_format="diarized_json",
+        language="en",
+        prompt="names",
+        stream=str(stream).lower(),
+        **{"include[]": "diarization"},
+    )
+    assert response.status_code == 200, response.text
+    if stream:
+        events = [
+            json.loads(s[6:])
+            for s in response.text.splitlines()
+            if s.startswith("data: ")
+        ]
+        result = events[-1]
+        assert result["type"] == "transcript.text.done"
+        turns = [e for e in events if e["type"] == "transcript.text.segment"]
+    else:
+        result = response.json()
+        turns = result["segments"]
+    assert diarizations == [len(samples)]
+    assert [(t["start"], t["end"], t["speakers"]) for t in turns] == [
+        (0, 8, ["A", "B"]),
+        (10, 33, ["B"]),
+        (38, 39, ["A"]),
     ]
-    assert events[-1]["type"] == "error"
-    assert "word timestamps" in events[-1]["error"]["message"]
-    assert not any(e["type"] == "transcript.text.done" for e in events)
+    assert result["text"] == "window 2 window 3 window 4"
+    for pcm, turn in zip(actual[1:], turns, strict=True):
+        np.testing.assert_array_equal(
+            pcm, samples[round(turn["start"] * 16000) : round(turn["end"] * 16000)]
+        )
+    assert result["diarization"]["segments"] == [
+        dict(start=s, end=e, speaker=p) for s, e, p in intervals
+    ]
+
+
+@pytest.mark.parametrize(
+    "intervals, expected",
+    [
+        (
+            [(0, 1.5, 0), (1.8, 2.3, 0), (3, 5, 0), (5.2, 29, 0), (29.3, 34, 0)],
+            [(0, 29, [0]), (29.3, 34, [0])],
+        ),
+        (
+            [(0, 30, 0), (30, 30.2, 1), (30.2, 33, 0), (40, 40.5, 1)],
+            [(0, 30, [0]), (30, 33, [0, 1]), (40, 40.5, [1])],
+        ),
+    ],
+)
+def test_diarized_speaker_windows_keep_context_without_crossing_limits(
+    intervals, expected
+):
+    from mlx_vlm.server.audio_diarized import speaker_windows
+
+    windows = speaker_windows(
+        [dict(start=s, end=e, speaker=p) for s, e, p in intervals]
+    )
+    assert [(w.start, w.end, w.speakers) for w in windows] == expected
+
+
+@pytest.mark.parametrize("outcome", ["empty", "cancelled", "failed"])
+def test_diarized_text_only_windows_skip_empty_and_propagate_failure(
+    monkeypatch, outcome
+):
+    from mlx_vlm.server import audio_diarized as pipeline
+
+    monkeypatch.setattr(
+        pipeline,
+        "diarize_segments",
+        lambda *args: [
+            {"start": 1, "end": 3, "speaker": 0},
+            {"start": 7, "end": 9, "speaker": 1},
+        ],
+    )
+    request = server_audio.AudioInferenceRequest(
+        kind="diarized_stt",
+        model_name="test-stt",
+        payload=NS(
+            sample_count=10 * 16000,
+            revision=None,
+            diarization_model="test-diarization",
+            include_diarization=True,
+            transcription=server_audio.AudioTranscriptionRequest(model="test-stt"),
+            chunks=lambda check: [],
+            read_window=lambda start, end: np.zeros(end - start, dtype="<f4"),
+        ),
+    )
+    events, calls = [], []
+    request.emit_data = events.append
+
+    def transcribe(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            if outcome == "cancelled":
+                request.cancel_event.set()
+            if outcome == "failed":
+                raise RuntimeError("ASR failed")
+            return {"text": "  "}
+        return {"text": "Hello"}
+
+    def run():
+        pipeline.run_request(
+            request, lambda *a, **kw: (NS(generate=transcribe), None, None)
+        )
+
+    if outcome == "empty":
+        run()
+        assert events[-1]["type"] == "transcript.text.done"
+        assert events[-1]["text"] == "Hello"
+        segments = [e for e in events if e["type"] == "transcript.text.segment"]
+        assert [(s["start"], s["end"]) for s in segments] == [(7, 9)]
+    else:
+        with pytest.raises(Exception, match="cancelled|ASR failed"):
+            run()
+        assert [e["type"] for e in events] == ["diarization.completed"]
+        assert len(calls) == 2
 
 
 def test_diarized_empty_recording_skips_asr(audio_client, monkeypatch):
@@ -14848,3 +15668,126 @@ def test_unload_releases_model_before_allocator_clear(monkeypatch):
     )
     assert server.unload_model_sync()
     assert observations and all(observations)
+
+
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+@pytest.mark.parametrize("batching", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("real_call", [False, True])
+@pytest.mark.parametrize("syntax", ["gemma4", "json_tools", "preopened-custom"])
+@pytest.mark.parametrize("reopen", [False, True], ids=["one-block", "reopened"])
+def test_tool_examples_in_reasoning_are_not_executed(
+    client, api, batching, stream, real_call, syntax, reopen
+):
+    # A missing end marker in the reasoning example used to swallow the actual
+    # call, making final parsing disagree with the already streamed arguments.
+    gemma = syntax == "gemma4"  # allow-shorthand
+    parser = load_tool_module("gemma4" if gemma else "json_tools")  # allow-shorthand
+    call = (
+        '<|tool_call>call:get_weather{city:<|"|>Warsaw<|"|>}<tool_call|>'
+        if gemma  # allow-shorthand
+        else '<tool_call>{"name":"get_weather","arguments":{"city":"Warsaw"}}</tool_call>'
+    )
+    old_call = call.replace("Warsaw", "Berlin")
+    start, end = (
+        ("<|channel>thought", "<channel|>")
+        if gemma  # allow-shorthand
+        else ("<think>", "</think>")
+    )
+    options, prompt = {}, "prompt"
+    if syntax == "preopened-custom":
+        start, end = "<reason>", "</reason>"
+        options = dict(
+            thinking_start_token=start, thinking_end_token=end, enable_thinking=True
+        )
+        prompt += start
+    parts = [
+        "" if syntax == "preopened-custom" else start,
+        "Previous example: "
+        + (
+            old_call.removesuffix(parser.tool_call_end)
+            if gemma  # allow-shorthand
+            else old_call
+        ),
+        end,
+    ]
+    if reopen:
+        # Fork: a second reasoning block can contain another example, and its
+        # opener can straddle streaming chunks.
+        parts.extend([start[:-1], start[-1:], old_call, end])
+    parts.append(call if real_call else "Done.")
+    text = "".join(parts)
+    tokens = [
+        _token(part, finish_reason="stop" if i == len(parts) - 1 else None)
+        for i, part in enumerate(parts)
+    ]
+    with _endpoint(
+        parser=parser,
+        template=prompt,
+        result=_result(text, finish_reason="stop"),
+        chunks=[_result(t.text, finish_reason=t.finish_reason) for t in tokens],
+        generator=_streaming(tokens) if batching else None,
+    ):
+        response = _post(client, api, tools=[_tool(api=api)], stream=stream, **options)
+    assert response.status_code == 200, response.text
+    if api == "responses":
+        body = _completed_response(response) if stream else response.json()
+        assert body["output_text"] == ("" if real_call else "Done.")
+        calls = [
+            (c["name"], json.loads(c["arguments"]))
+            for c in body["output"]
+            if c["type"] == "function_call"
+        ]
+    elif api == "chat":
+        if stream:
+            events = _data(response)
+            choices = [e["choices"][0] for e in events if e.get("choices")]
+            assert choices[-1]["finish_reason"] == (
+                "tool_calls" if real_call else "stop"
+            )
+            fragments = [
+                c for choice in choices for c in choice["delta"].get("tool_calls") or []
+            ]
+            assert all(c["index"] == 0 for c in fragments)
+            calls = (
+                [
+                    (
+                        fragments[0]["function"]["name"],
+                        json.loads(
+                            "".join(
+                                c["function"].get("arguments", "") for c in fragments
+                            )
+                        ),
+                    )
+                ]
+                if fragments
+                else []
+            )
+        else:
+            calls = [
+                (c["function"]["name"], json.loads(c["function"]["arguments"]))
+                for c in response.json()["choices"][0]["message"].get("tool_calls")
+                or []
+            ]
+    elif stream:
+        events = _data(response)
+        assert events[-1]["type"] == "message_stop"
+        blocks = [
+            e["content_block"]
+            for e in events
+            if e["type"] == "content_block_start"
+            and e["content_block"]["type"] == "tool_use"
+        ]
+        arguments = "".join(
+            e["delta"].get("partial_json", "")
+            for e in events
+            if e["type"] == "content_block_delta"
+        )
+        calls = [(b["name"], json.loads(arguments)) for b in blocks]
+    else:
+        calls = [
+            (b["name"], b["input"])
+            for b in response.json()["content"]
+            if b["type"] == "tool_use"
+        ]
+    assert calls == ([("get_weather", {"city": "Warsaw"})] if real_call else [])

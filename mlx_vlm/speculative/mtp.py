@@ -14,7 +14,7 @@ from .cache_state import (
     commit_speculative_round,
     iter_leaf_caches,
 )
-from .common import (
+from .common import (  # Fork: MTP uses caller-owned budgets and its own transactional emission.
     _batch_cache_left_padding,
     _dflash_block_total,
     _record_speculative_round,

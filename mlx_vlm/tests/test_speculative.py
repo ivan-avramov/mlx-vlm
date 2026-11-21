@@ -9,6 +9,7 @@ import inspect
 import json
 import math  # Fork: for the one-ULP bound below
 import re
+from copy import deepcopy
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, patch  # Fork: Mock for the ported upstream tests
@@ -32,11 +33,15 @@ import mlx_vlm.models.qwen3_5_moe.language as qwen_moe_language
 import mlx_vlm.speculative.cache_state as speculative_cache_state
 import mlx_vlm.speculative.mtp as mtp_utils
 import mlx_vlm.speculative.ops.linear as verifier_linear
-from mlx_vlm.generate.ar import _make_cache, generate_step
+from mlx_vlm.generate.ar import BatchGenerator, _make_cache, generate_step
 from mlx_vlm.models import (
     quantized_verifier as quantized,  # Fork: ported upstream tests
 )
-from mlx_vlm.models.base import kv_sequence_length
+from mlx_vlm.models.base import (
+    InputEmbeddingsFeatures,
+    LanguageModelOutput,
+    kv_sequence_length,
+)
 from mlx_vlm.models.cache import (
     ArraysCache,
     BatchKVCache,
@@ -62,6 +67,7 @@ from mlx_vlm.quantization.nvfp4 import (  # Fork: ported upstream tests
     ScaledQuantizedLinear,
 )
 from mlx_vlm.quantization.one_bit import OneBitLinear
+from mlx_vlm.speculative import common
 from mlx_vlm.speculative.common import _SpeculativeSamplerRNG
 from mlx_vlm.speculative.dflash import _dflash_verify_greedy
 from mlx_vlm.speculative.drafters import load_drafter  # Fork: ported upstream tests
@@ -125,11 +131,14 @@ from mlx_vlm.speculative.utils import (
 )
 from mlx_vlm.split_mtp import split_mtp
 from mlx_vlm.tests.test_models import (  # Fork: ported upstream tests
+    TINY_DEFAULTS,
+    TINY_MODELS,
     build_config,
     model_case,
+    tiny_config,
 )
 from mlx_vlm.turboquant import BatchTurboQuantKVCache
-from mlx_vlm.utils import get_model_and_args
+from mlx_vlm.utils import StoppingCriteria, ThinkingBudgetCriteria, get_model_and_args
 
 NS = SimpleNamespace  # Fork: upstream's alias, for the ported upstream tests
 parametrize = (
@@ -5622,6 +5631,145 @@ def module(name):
     return importlib.import_module("mlx_vlm." + name)
 
 
+DATA = json.loads(Path(__file__).with_name("model_cases.json").read_text())[
+    "speculative"
+]
+
+
+def values(name=None, **overrides):
+    return deepcopy(TINY_DEFAULTS | (DATA[name] if name else {}) | overrides)
+
+
+def language(family, *, inference=False, **overrides):
+    name = TINY_MODELS[family]["module"]
+    config = tiny_config(family, "inference" if inference else "language", **overrides)
+    if family == "qwen":
+        outer = NS(
+            model_type=name,
+            text_config=config,
+            vision_config=NS(spatial_merge_size=2),
+            image_token_id=30,
+            video_token_id=29,
+            vision_start_token_id=28,
+        )
+        return module(f"models.{name}.language").LanguageModel(config, outer), config
+    return module(f"models.{name}.language").LanguageModel(config), config
+
+
+def dflash_target(family):
+    if family in ("dflash2", "dspark-qwen"):
+        model, _ = language("qwen")
+        model.set_dtype(mx.bfloat16)
+
+        def embeddings(input_ids, pixel_values=None, mask=None, **kwargs):
+            positions, deltas = model.get_rope_index(input_ids, attention_mask=mask)
+            return InputEmbeddingsFeatures(
+                inputs_embeds=model.model.embed_tokens(input_ids),
+                position_ids=positions,
+                rope_deltas=deltas,
+            )
+
+        return NS(language_model=model, get_input_embeddings=embeddings)
+    if family.startswith("dspark-lfm"):
+        config = values(family.removeprefix("dspark-"))
+        arch = module("models." + config["model_type"])
+    else:
+        arch = module("models.muse_glimmer")
+        config = dict(
+            text_config=values(
+                "glimmer",
+                layer_types=["sliding_attention", "full_attention"],
+                layer_rope_theta=[10000.0, 0],
+            ),
+            vision_config=DATA["glimmer_vision"],
+            image_token_id=7,
+            video_token_id=6,
+            out_hidden_size=32,
+            projector_hidden_size=16,
+        )
+    return arch.Model(build_config(arch, config))
+
+
+def dflash_config(family):
+    config = values("glimmer" if family == "glimmer" else "dflash")
+    config.update(deepcopy(DATA["dflash_variants"][family]))
+    if family.startswith("dspark-lfm"):
+        del config["num_target_layers"]
+    return config
+
+
+def dflash_drafter(family):
+    config = dflash_config(family)
+    arch, name = get_model_and_args(config)
+    expected = (
+        "dflash2"
+        if family == "dflash2"
+        else "muse_glimmer_assistant" if family == "glimmer" else "dspark"
+    )
+    assert name == expected
+    return arch.Model(arch.ModelConfig.from_dict(config))
+
+
+class TransactionTarget:
+    def __init__(self, token):
+        self.token, self.transaction = token, None
+
+    def __call__(self, inputs, cache, **kwargs):
+        batch, length = inputs.shape
+        self.transaction = speculative_cache_state.start_speculative_cache(
+            cache, length
+        )
+        states = cache[0][0][:, None] + mx.arange(1, length + 1)[None, :, None]
+        cache[0][0] = states[:, -1]
+        cache[0].record_speculative_states(0, states[:, :-1], states[:, -1])
+        kv = mx.zeros((batch, 1, length, 1))
+        cache[1].update_and_fetch(kv, kv)
+        return LanguageModelOutput(
+            logits=mx.broadcast_to(mx.eye(8)[self.token], (batch, length, 8)),
+            hidden_states=[mx.zeros((batch, length, 4))],
+            shared_kv_states={},
+            gdn_states=self.transaction,
+        )
+
+    def speculative_verify_logits(self, inputs, cache, sampler):
+        output = self(inputs, cache)
+        try:
+            return (
+                output.hidden_states[0],
+                {},
+                output.gdn_states,
+                sampler(output.logits),
+            )
+        except BaseException:
+            output.gdn_states.abort()
+            raise
+
+    def rollback_speculative_cache(self, *args):
+        raise AssertionError("transactions must own cache commit")
+
+
+class TransactionDrafter:
+    prefer_requested_block_size = True
+
+    def __init__(self):
+        self.config = NS(block_size=2, target_layer_ids=[0])
+        self.accept_lens, self.draft_lens = [], []
+
+    def reset(self, model, left_padding=None):
+        return []
+
+    def make_cache(self):
+        return []
+
+    def set_shared_kv(self, *args, **kwargs):
+        pass
+
+    def draft_block(
+        self, bonus, hidden, cache, block_size, sampler, token_dtype, **kwargs
+    ):
+        return mx.full((hidden.shape[0], block_size - 1), 4, dtype=token_dtype)
+
+
 def equal(actual, expected, **tolerance):
     comparisons = []
 
@@ -5644,6 +5792,10 @@ def equal(actual, expected, **tolerance):
     mx.eval(comparisons)
     for index, comparison in enumerate(comparisons):
         assert comparison.item(), f"comparison {index}"
+
+
+def greedy(logits):
+    return mx.argmax(logits, axis=-1)
 
 
 @parametrize("bits", [4, 5])
@@ -5693,6 +5845,219 @@ def test_glm_quantized_head_parity(bits, dtype, batch):
     )
     assert actual is not None
     equal(actual, expected)
+
+
+def thinking_criteria(budget, *, enabled=True, preopened=True):
+    tokenizer = NS(
+        encode=lambda text, **kw: [{"<think>": 1, "\n": 2, "</think>": 3}[text]]
+    )
+    return ThinkingBudgetCriteria(
+        tokenizer,
+        budget,
+        thinking_start_token="<think>",
+        enable_thinking=enabled,
+        prompt_preopens_thinking=preopened,
+    )
+
+
+def test_thinking_budget_uniform_truncation_counts_only_retained_tokens():
+    criteria = [thinking_criteria(1), thinking_criteria(5)]
+    assert common._apply_thinking_budget(
+        [7, 7], [list(range(50, 58))] * 2, criteria, [0, 1], uniform=True
+    ) == ([2, 2], [[50, 51, 2], [50, 51, 52]])
+    assert criteria[1].thinking_token_count == 3
+    assert criteria[1].pop_forced_token_id() is None
+
+    # The first row's pending closing token shortens the second row again.
+    assert common._apply_thinking_budget(
+        [4, 4], [list(range(53, 58))] * 2, criteria, [0, 1], uniform=True
+    ) == ([0, 0], [[3], [53]])
+    assert not criteria[0].in_thinking
+    assert criteria[1].thinking_token_count == 4
+    assert criteria[1].pop_forced_token_id() is None
+
+    # The remaining row closes only after spending its own retained budget.
+    assert common._apply_thinking_budget([3], [[54, 55, 56, 57]], criteria, [1]) == (
+        [2],
+        [[54, 55, 2]],
+    )
+    assert common._apply_thinking_budget([1], [[56, 57]], criteria, [1]) == (
+        [0],
+        [[3]],
+    )
+    assert not criteria[1].in_thinking
+
+
+@parametrize("kind", ["dflash", "eagle3"])
+@parametrize("batch,uniform", [(1, False), (2, False), (2, True)])
+@parametrize(
+    "budget,token,enabled",
+    [
+        (0, 4, True),
+        (2, 4, True),
+        (20, 4, True),
+        (0, 3, True),
+        (0, 2, True),
+        (0, 4, False),
+    ],
+)
+@parametrize("greedy_sampling", [True, False])
+def test_thinking_budget_rounds(
+    kind, batch, uniform, budget, token, enabled, greedy_sampling
+):
+    target = TransactionTarget(token)
+    target.requires_uniform_batch_acceptance = uniform
+    drafter = TransactionDrafter()
+    drafter.config.block_size = 5
+    caches = [ArraysCache(1), BatchKVCache([0] * batch) if batch > 1 else KVCache()]
+    caches[0][0] = mx.zeros((batch, 1))
+    initial = mx.zeros((batch, 1, 2, 1))
+    caches[1].update_and_fetch(initial, initial)
+    criteria = [
+        thinking_criteria(budget + row * 3, enabled=enabled) for row in range(batch)
+    ]
+    expected = []
+    references = []
+    for row in range(batch):
+        reference = thinking_criteria(budget + row * 3, enabled=enabled)
+        tokens = [token]
+        reference(token)
+        for _ in range(11):
+            forced = reference.pop_forced_token_id()
+            next_token = token if forced is None else forced
+            tokens.append(next_token)
+            reference(next_token)
+        expected.append(tokens)
+        references.append(reference)
+
+    rounds = getattr(
+        speculative_utils, f"_{kind}_rounds" + ("_batch" if batch > 1 else "")
+    )
+    options = dict(
+        first_bonus=token if batch == 1 else mx.full((batch,), token, dtype=mx.int32),
+        max_tokens=12,
+        sampler=greedy,
+        greedy_sampling=greedy_sampling,
+        draft_block_size=5,
+        thinking_budget_criteria=criteria[0] if batch == 1 else criteria,
+    )
+    actual = [[token] for _ in range(batch)]
+    iterator = rounds(target, drafter, caches, mx.zeros((batch, 1, 4)), **options)
+    for tokens, _ in iterator:
+        for row, value in enumerate([tokens] if batch == 1 else tokens):
+            if value is not None:
+                actual[row].append(value)
+    assert actual == expected
+    for state, reference in zip(criteria, references):
+        assert state.in_thinking == reference.in_thinking
+        assert state.thinking_token_count == reference.thinking_token_count
+
+
+@parametrize("kind", ["dflash", "eagle3"])
+@parametrize("budget", [0, 2])
+def test_thinking_budget_trims_cache_before_forced_bonus(kind, budget):
+    target, drafter = TransactionTarget(4), TransactionDrafter()
+    drafter.config.block_size = 5
+    caches = [ArraysCache(1), KVCache()]
+    caches[0][0] = mx.zeros((1, 1))
+    initial = mx.zeros((1, 1, 2, 1))
+    caches[1].update_and_fetch(initial, initial)
+    options = dict(
+        first_bonus=4,
+        max_tokens=12,
+        sampler=greedy,
+        draft_block_size=5,
+        thinking_budget_criteria=thinking_criteria(budget),
+    )
+    iterator = getattr(speculative_utils, f"_{kind}_rounds")(
+        target, drafter, caches, mx.zeros((1, 1, 4)), **options
+    )
+    assert next(iterator)[0] == (2 if budget == 0 else 4)
+    # The forced newline is the uncached bonus. Only the preceding tokens
+    # (including the old bonus) may remain in either cache.
+    assert drafter.accept_lens == [budget]
+    assert caches[1].offset == 2 + budget + 1
+    assert caches[0][0].item() == budget + 1
+    iterator.close()
+
+
+def test_thinking_budget_tracks_generated_opening_and_filtered_rows():
+    states = [
+        thinking_criteria(0, preopened=False),
+        thinking_criteria(1, preopened=False),
+    ]
+    for state, token in zip(states, [4, 1]):
+        state(token)
+    counts, rows = common._apply_thinking_budget([3], [[4, 4, 4, 4]], states, [1])
+    assert counts == [2] and rows == [[4, 4, 2]]
+    assert states[0].thinking_token_count == 0
+    counts, rows = common._apply_thinking_budget([2], [[4, 4, 4]], states, [1])
+    assert counts == [0] and rows == [[3]]
+    assert not states[1].in_thinking
+
+
+@parametrize("batch", [False, True])
+def test_thinking_budget_generation_matches_autoregressive(batch):
+    mx.random.seed(37)
+    target, drafter = dflash_target("dflash2"), dflash_drafter("dflash2")
+    results = []
+    for use_draft in (False, True):
+        options = (
+            dict(draft_model=drafter, draft_kind="dflash", draft_block_size=5)
+            if use_draft
+            else {}
+        )
+        if batch:
+            processor = NS(stopping_criteria=StoppingCriteria([99]))
+            generator = BatchGenerator(
+                target.language_model,
+                processor,
+                max_tokens=16,
+                greedy_sampling=True,
+                **options,
+            )
+            try:
+                prompts = [[4, 5, 6], [7, 8]]
+                uids = generator.insert(
+                    prompts,
+                    prompt_kwargs=[
+                        target.get_input_embeddings(mx.array([ids])).to_dict()
+                        for ids in prompts
+                    ],
+                    thinking_budget_criteria=[
+                        thinking_criteria(0),
+                        thinking_criteria(4),
+                    ],
+                )
+                tokens = {uid: [] for uid in uids}
+                while generator.has_work:
+                    _, responses = generator.next()
+                    for response in responses:
+                        if response.token is not None:
+                            tokens[response.uid].append(response.token)
+                results.append(list(tokens.values()))
+            finally:
+                generator.close()
+        else:
+            criteria = thinking_criteria(2)
+            tokens = []
+            for token, _ in generate_step(
+                mx.array([[4, 5, 6]]),
+                target,
+                None,
+                None,
+                max_tokens=16,
+                temperature=0,
+                thinking_budget_criteria=criteria,
+                **options,
+            ):
+                tokens.append(token)
+                if not use_draft:
+                    criteria(token)
+            results.append([tokens])
+    assert results[0] == results[1]
+    assert all(3 in row for row in results[1])
+    assert drafter.draft_lens
 
 
 def nemotron_target_and_drafter():
@@ -5921,7 +6286,29 @@ def test_speculative_prefill_filter_keeps_hidden_chunks_aligned():
     assert prefill.chunks == []
 
 
-def test_qwen3_5_cancelled_prefill_row_preserves_survivor_output():
+@parametrize("padding", [[5, 0], [5, 5]])
+def test_padded_prefill_chunks(padding):
+    lm, cfg = language("qwen")
+    recurrent = ArraysCache(2)
+    recurrent.left_padding = mx.array(padding)
+    caches = [recurrent, BatchKVCache(padding)]
+    for step in range(2):
+        ids = [[0, 0, 0 if step == 0 else 4], [1, 2, 3]]
+        if padding[1] == 5:
+            ids[1] = ids[0]
+        hidden = lm.model(mx.array(ids), cache=caches)
+        mx.eval(hidden, caches[1].state)
+        assert hidden.shape == (2, 3, cfg.hidden_size)
+        assert mx.isfinite(hidden).all().item()
+        assert caches[1].offset.tolist() == [3 * (step + 1) - p for p in padding]
+        expected_padding = (
+            padding if padding[1] == 0 else [max(5 - 3 * (step + 1), 0)] * 2
+        )
+        assert caches[1].left_padding.tolist() == expected_padding
+
+
+@parametrize("chunk_size", [1, 3])
+def test_qwen3_5_cancelled_prefill_row_preserves_survivor_output(chunk_size):
     model, _ = _qwen3_5_hybrid_batch_model()
     cache = [ArraysCache(2, left_padding=[5, 0]), BatchKVCache([5, 0])]
     model(mx.array([[0, 0, 0], [1, 2, 3]], dtype=mx.int32), cache=cache)
@@ -5929,7 +6316,9 @@ def test_qwen3_5_cancelled_prefill_row_preserves_survivor_output():
         layer_cache.filter(mx.array([0]))
 
     singleton_cache = [ArraysCache(size=2), KVCache()]
-    actual = model(mx.array([[0, 0, 4]], dtype=mx.int32), cache=cache)
+    pending = mx.array([[0, 0, 4]], dtype=mx.int32)
+    for start in range(0, pending.shape[1], chunk_size):
+        actual = model(pending[:, start : start + chunk_size], cache=cache)
     expected = model(mx.array([[4]], dtype=mx.int32), cache=singleton_cache)
     assert mx.array_equal(actual[:, -1:], expected).item()
 

@@ -807,6 +807,10 @@ def test_suffix_structured_fallback():
     assert _suffix_structured_fallback("suffix", None, None) is False
     # batched-only drafters remain ungated even with processors present
     assert _suffix_structured_fallback("dflash", None, [object()]) is False
+    # The neutral-penalty fast path must not switch a request into speculation.
+    assert _suffix_structured_fallback("suffix", None, [], repetition_penalty=1.0)
+    assert _suffix_structured_fallback("mtp", None, [], repetition_penalty=1.0)
+    assert not _suffix_structured_fallback("dflash", None, [], repetition_penalty=1.0)
     # processors takes precedence as the authoritative signal
     assert _suffix_structured_fallback("suffix", [], [object()]) is True
 

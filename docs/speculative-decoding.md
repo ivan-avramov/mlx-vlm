@@ -5,6 +5,14 @@ several tokens, the target verifies the whole block, and MLX-VLM accepts the
 matching prefix plus one target token. Rejected cache entries are then removed
 before the next round.
 
+DFlash and Eagle3 enforce per-request `thinking_budget` during verification in
+single-sequence generation and continuous server batches. A forced closing token
+becomes the next bonus and discards any remaining tokens sampled from the old
+prefix before cache commit. Cached Chat Completions keep the fork's single-sequence
+MTP budget and commit behavior. Continuous server batching uses the fork's plain
+fallback or refusal for MTP. `reasoning_effort` controls the model's chat template
+independently of the token budget.
+
 ```text
 target prefill and hidden capture
               ↓

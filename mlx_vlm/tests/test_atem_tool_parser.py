@@ -72,9 +72,14 @@ second line</atem:parameter>
     ]
 
 
-def test_process_tool_calls_converts_atem_to_openai_shape():
+@pytest.mark.parametrize(
+    "reasoning",
+    ["to=self<|message|>I should check the weather.<|eom|>", ""],
+    ids=["raw", "reasoning-separated"],
+)
+def test_process_tool_calls_converts_atem_to_openai_shape(reasoning):
     result = process_tool_calls(
-        """to=self<|message|>I should check the weather.<|eom|><|start|>assistant to=weather.get_weather<|message|><atem:function_calls>
+        f"""{reasoning}<|start|>assistant to=weather.get_weather<|message|><atem:function_calls>
 <atem:invoke name="weather.get_weather">
 <atem:parameter name="city">Warsaw</atem:parameter>
 </atem:invoke>

@@ -26,7 +26,7 @@ cat handoff.md 2>/dev/null                                   # the one handoff, 
 grep -cE '^mlx_vlm' .symbol-exclusions .deletion-exclusions .fork-marker-allowlist \
     .dead-helper-exclusions .body-divergence-exclusions .registry-exclusions \
     .call-argument-exclusions .upstream-test-copy-failures
-# expect 230, 668, 3, 0, 47, 39, 16, 22 (2026-11-20, sync bf02cd02) — see "Exclusion baselines" below
+# expect 218, 668, 3, 0, 46, 33, 16, 67 (2026-11-20, sync ff788e98) — see "Exclusion baselines" below
 grep -cE '^mlx_vlm.*# baseline: pre-existing divergence, unreviewed' .symbol-exclusions
 # expect 0 — every remaining exclusion carries a real reason
 ```
@@ -40,20 +40,20 @@ in a subshell, `(cd mlx_vlm && ../.venv/bin/python -m pytest -q ./tests)`. After
 
 Nine gating audits, each with its own reviewed baseline. **These are the progress
 signal, not any report's count.** Counts below are entry lines (`grep -cE '^mlx_vlm'`)
-as of the 2026-11-20 sync to upstream `bf02cd02`; every entry carries a reviewed reason
+as of the 2026-11-20 sync to upstream `ff788e98`; every entry carries a reviewed reason
 and zero carry the "pre-existing divergence, unreviewed" tag. Re-count after every merge
 and update this table in the merge commit when a number moves.
 
 | file | baseline | meaning |
 |---|---|---|
-| `.symbol-exclusions` | **230** | upstream symbols we deliberately lack; zero unreviewed |
+| `.symbol-exclusions` | **218** | upstream symbols we deliberately lack; zero unreviewed |
 | `.deletion-exclusions` | **668** | upstream deletions we deliberately kept (fork-owned copies and their helpers) |
 | `.fork-marker-allowlist` | **3** | fork-owned test copies pinned by blob (`test_generate.py`, `test_server.py`, `test_speculative.py`; C104) |
 | `.dead-helper-exclusions` | **0** | upstream-called helpers unreachable here |
-| `.body-divergence-exclusions` | **47** | misalignments claimed deliberate, each reviewed |
-| `.registry-exclusions` | **39** | API replacements, re-exports and retired fields, all reviewed |
+| `.body-divergence-exclusions` | **46** | misalignments claimed deliberate, each reviewed |
+| `.registry-exclusions` | **33** | API replacements, re-exports and retired fields, all reviewed |
 | `.call-argument-exclusions` | **16** | calls passing fewer args, reviewed (`[**]` / `[arity]` tagged) |
-| `.upstream-test-copy-failures` | **22** | upstream's copies of the C104 test files: failures that are fork divergence or upstream bugs (50 parametrized ids) |
+| `.upstream-test-copy-failures` | **67** | upstream's copies of the C104 test files: failures that are fork divergence or upstream bugs (95 parametrized ids) |
 
 An empty file is **not** a reason to delete it — each keeps its header and RESOLVED
 notes, and the next merge that adds a fork hunk to a shared file will need an entry.

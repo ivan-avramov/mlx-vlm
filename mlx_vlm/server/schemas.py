@@ -403,6 +403,18 @@ class CompactionControl(BaseModel):
     compact_threshold: int = Field(..., gt=0)
 
 
+class ToolResultNote(BaseModel):
+    tool_call_id: str = Field(..., min_length=1)
+    text: str = Field(..., max_length=8192)
+
+
+class ToolResultContext(BaseModel):
+    """Exact client excerpts, rendered only when their tool result is absent."""
+
+    entries: List[ToolResultNote] = Field(default_factory=list, max_length=256)
+    max_bytes: int = Field(8192, ge=512, le=8192)
+
+
 class OpenAIRequest(ImageProcessingRequest):
     """
     OpenAI-compatible request structure.
@@ -412,6 +424,11 @@ class OpenAIRequest(ImageProcessingRequest):
     input: Union[str, List[Any]] = Field(
         ..., description="Input text or list of chat messages."
     )
+    transient_context: Optional[str] = Field(
+        None,
+        description="Request-local text appended as user context for generation and token counting, excluded from stored history and compaction summaries. Resend the current value on each request.",
+    )
+    tool_result_context: Optional[ToolResultContext] = None
     model: str = Field(..., description="The model to use for generation.")
     adapter_path: Optional[str] = Field(
         None, description="The path to the adapter weights."
@@ -970,6 +987,11 @@ class StreamOptions(BaseModel):
 
 class ChatRequest(GenerationRequest):
     messages: List[ChatMessage]
+    transient_context: Optional[str] = Field(
+        None,
+        description="Request-local text appended as user context for generation and token counting, excluded from compaction summaries and cached conversation prefixes.",
+    )
+    tool_result_context: Optional[ToolResultContext] = None
     # Fork: accepted as-is and NOT validated here. Chat compaction is a server switch
     # (MLX_VLM_CHAT_COMPACTION / --chat-compaction, default off): off, the field is
     # ignored whatever it holds (as before the v0.7.6 sync); on, the endpoint validates
@@ -1286,6 +1308,14 @@ class ModelInfo(BaseModel):
     created: int
     loaded: bool = Field(
         default=False, description="Whether the model is loaded in this server process."
+    )
+    reasoning_efforts: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "Reasoning effort values explicitly allowed by the active/default chat "
+            "template. Null when the values cannot be determined. Independent of "
+            "the runtime thinking_budget."
+        ),
     )
 
 

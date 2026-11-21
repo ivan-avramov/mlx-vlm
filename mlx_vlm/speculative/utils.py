@@ -1,3 +1,4 @@
+from copy import copy
 from typing import Any, Callable, Generator, List, Optional, Tuple
 
 import mlx.core as mx
@@ -214,9 +215,8 @@ def run_speculative_server_rounds(
     row_ids: Optional[List[int]] = None,
     thinking_budget_criteria: Optional[List[Any]] = None,
 ) -> Generator[Tuple[List[Optional[int]], None], None, None]:
-    # Fork: dispatches draft_kind == "suffix" to the fork's drafter-free
-    # n-gram / prompt-lookup speculation (863441c9), which upstream does not
-    # have at all. Every other branch is upstream's, unchanged.
+    # Fork: dispatches suffix to prompt-lookup speculation and rejects
+    # batched MTP, which cannot preserve per-row terminal state.
     batch_size = int(first_bonus.shape[0]) if first_bonus.ndim > 0 else 1
     _validate_speculative_sampling(draft_model, greedy_sampling)
 
@@ -257,6 +257,7 @@ def run_speculative_server_rounds(
                     prompt_cache,
                     hidden,
                     prompt_tokens=prompt_tokens,
+                    thinking_budget_criteria=(thinking_budget_criteria or [None])[0],
                     first_bonus=int(first_bonus.reshape(-1).item()),
                     max_tokens=max_tokens,
                     sampler=sampler,
@@ -273,6 +274,7 @@ def run_speculative_server_rounds(
             prompt_cache,
             hidden,
             prompt_tokens=prompt_tokens,
+            thinking_budget_criteria=thinking_budget_criteria,
             first_bonus=first_bonus,
             max_tokens=max_tokens,
             sampler=sampler,
@@ -284,18 +286,6 @@ def run_speculative_server_rounds(
         )
         return
 
-    # Fork (O40): a budget with a kind whose round loop cannot enforce it must
-    # refuse loudly — an ignored budget is an unmeasured truncation.
-    if (
-        thinking_budget_criteria
-        and any(c is not None for c in thinking_budget_criteria)
-        and draft_kind != "mtp"
-    ):
-        raise ValueError(
-            f"thinking_budget is not supported with draft kind {draft_kind!r} on the "
-            "batched server path (only mtp implements the budget round loop)."
-        )
-
     if draft_kind == "mtp":
         _refuse_batched_mtp()  # Fork (P369 round-4 F12)
 
@@ -306,6 +296,7 @@ def run_speculative_server_rounds(
                 draft_model,
                 prompt_cache,
                 hidden,
+                thinking_budget_criteria=(thinking_budget_criteria or [None])[0],
                 first_bonus=int(first_bonus.reshape(-1).item()),
                 max_tokens=max_tokens,
                 sampler=sampler,
@@ -323,6 +314,7 @@ def run_speculative_server_rounds(
             draft_model,
             prompt_cache,
             hidden,
+            thinking_budget_criteria=thinking_budget_criteria,
             first_bonus=first_bonus,
             max_tokens=max_tokens,
             sampler=sampler,
@@ -357,10 +349,8 @@ def run_speculative_rounds(
     thinking_budget_criteria: Optional[Any] = None,
     stop_check: Optional[Callable[[int], bool]] = None,
 ) -> Generator[Tuple[Any, mx.array], None, None]:
-    # Fork: dispatches draft_kind == "suffix" to the fork's drafter-free
-    # n-gram / prompt-lookup speculation (863441c9), which upstream does not
-    # have at all. The mtp B == 1 branch also takes the caller's pure stop
-    # predicate (P369/M4); every other branch is upstream's, unchanged.
+    # Fork: dispatches suffix to prompt-lookup speculation. MTP preserves
+    # the caller's stop predicate and terminal commit at B == 1, and refuses B > 1.
     B = input_ids.shape[0]
     _validate_speculative_sampling(draft_model, sampler_is_greedy)
 
@@ -454,6 +444,7 @@ def run_speculative_rounds(
                 prompt_cache,
                 hidden,
                 prompt_tokens=input_ids,
+                thinking_budget_criteria=thinking_budget_criteria,
                 first_bonus=bonus,
                 max_tokens=max_tokens,
                 sampler=sampler,
@@ -478,6 +469,9 @@ def run_speculative_rounds(
                 prompt_cache,
                 hidden,
                 prompt_tokens=input_ids,
+                thinking_budget_criteria=[
+                    copy(thinking_budget_criteria) for _ in range(B)
+                ],
                 first_bonus=first_bonus,
                 max_tokens=max_tokens,
                 sampler=sampler,
@@ -503,6 +497,7 @@ def run_speculative_rounds(
             draft_model,
             prompt_cache,
             hidden,
+            thinking_budget_criteria=thinking_budget_criteria,
             first_bonus=bonus,
             max_tokens=max_tokens,
             sampler=sampler,
@@ -519,6 +514,7 @@ def run_speculative_rounds(
             draft_model,
             prompt_cache,
             hidden,
+            thinking_budget_criteria=[copy(thinking_budget_criteria) for _ in range(B)],
             first_bonus=first_bonus,
             max_tokens=max_tokens,
             sampler=sampler,

@@ -1257,7 +1257,7 @@ def stream_generate(
             exact_checkpoint_lengths = [
                 n - reused_prefix_len
                 for n in apc_coordinator.checkpoint_lengths(
-                    full_input_ids_list, multimodal_token_ids
+                    full_input_ids_list, multimodal_token_ids, extra_hash=apc_extra_hash
                 )
                 if n > reused_prefix_len
             ]
@@ -1320,8 +1320,12 @@ def stream_generate(
 
             generated_tokens.append(token)
 
-            # Check thinking budget and force token if needed
-            if thinking_criteria is not None:
+            # Fork: MTP and suffix still advance their real criteria here.
+            # Only DFlash/Eagle3 own advancement inside their round loops.
+            if thinking_criteria is not None and not (
+                kwargs.get("draft_model") is not None
+                and kwargs.get("draft_kind", "dflash") in ("dflash", "eagle3")
+            ):
                 thinking_criteria(token)
 
             # Stop generation if the token is in the eos_token_ids

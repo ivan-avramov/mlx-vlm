@@ -3,11 +3,14 @@
 import json
 import re
 
-# Muse emits a self-reasoning turn before routing an ATEM call. Starting at the
-# reasoning envelope lets the shared server remove the complete protocol block
-# from assistant content after parsing the invocation.
-tool_call_start = "to=self<|message|>"
+# Fork: keep the invocation marker separate from Muse's optional reasoning and
+# routing header so the server can isolate reasoning before extracting tool calls.
+tool_call_start = "<atem:function_calls>"
 tool_call_end = "</atem:function_calls>"
+tool_call_prefix_pattern = (  # Fork: strip the envelope beside a closed call.
+    r"(?:to=self<\|message\|>(?:(?!to=self<\|message\|>|<\|eom\|>).)*<\|eom\|>\s*)?"
+    r"(?:<\|start\|>assistant to=[^\s<>]+<\|message\|>\s*)?"
+)
 
 _INVOKE_PATTERN = re.compile(
     r'<atem:invoke\b[^>]*?\bname="(?P<name>[^"]+)">(?P<body>.*?)' r"</atem:invoke>",

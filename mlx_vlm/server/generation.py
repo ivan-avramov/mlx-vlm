@@ -350,22 +350,19 @@ def _inline_draft_kwargs(draft_kind, draft_model, args) -> dict:
 
 
 def _drafter_conflict(draft_kind, draft_model_loaded, args, *, cached: bool):
-    """generate()'s reject gate for drafter/feature conflicts; returns an error message
-    or None. thinking_budget is honored by suffix (any path, forces the close at the
-    cap) and by mtp on the CACHED path (inline round loop, test_mtp_thinking_budget);
-    the batched paths have no criteria support yet, so budget + a non-suffix drafter
-    still errors there. Structured output on the cached path falls back to plain
-    decode (see _inline_draft_kwargs); on the batched path it still errors for
-    non-suffix drafters."""
+    """Reject feature combinations that the selected worker path cannot honor.
+
+    Fork: cached MTP and suffix fall back to plain decode for structured output.
+    Eagle3 and DFlash support thinking budgets through continuous batching, and
+    keep the existing cached-path rejection because that path cannot run them.
+    """
     if not draft_model_loaded:
         return None
     if draft_kind == "suffix" or (draft_kind == "mtp" and cached):
         return None
     if getattr(args, "logits_processors", None) is not None:
         return "Structured response_format is not supported with speculative decoding."
-    # mtp honors the budget on the batched path too (B==1 round loop; a coalesced
-    # B>1 budget batch refuses loudly downstream rather than truncating silently).
-    if draft_kind != "mtp" and getattr(args, "thinking_budget", None) is not None:
+    if cached and getattr(args, "thinking_budget", None) is not None:
         return (
             "thinking_budget is not supported with speculative decoding in the server."
         )
@@ -1053,6 +1050,9 @@ class GenerationArguments:
     min_pixels: Optional[int] = None
     max_pixels: Optional[int] = None
     resize_shape: Optional[Tuple[int, int]] = None
+    # Internal rendered boundary, never accepted as an unchecked token offset.
+    cache_prefix: Optional[str] = None
+    cache_checkpoint_len: int = 0
 
     def __post_init__(self):
         self.temperature = clamp_temperature(self.temperature)
@@ -1760,11 +1760,7 @@ class ResponseGenerator:
         """
         self.wait_until_ready()
         args = args or GenerationArguments(max_tokens=get_server_max_tokens())
-        # Drafter/feature conflicts (O40): suffix coexists with thinking_budget and
-        # structured output on any path; mtp does on the CACHED path (inline round
-        # loop honors the budget; structured output falls back to plain decode).
-        # Batched paths have no criteria support yet, so those combinations still
-        # error — see _drafter_conflict.
+        # Fork: retain path-specific structured output and drafter policy.
         _conflict = _drafter_conflict(
             getattr(self, "draft_kind", None),
             self.draft_model is not None,
@@ -1785,6 +1781,15 @@ class ResponseGenerator:
             raw_inputs = self._preprocess_request(
                 prompt, images, audio, videos, **args.preprocessing_kwargs()
             )
+            args.cache_checkpoint_len = 0
+            if args.cache_prefix and not (images or audio or videos):
+                prefix_inputs = self._preprocess_request(args.cache_prefix)
+                full_ids = raw_inputs["input_ids"].reshape(-1).tolist()
+                prefix_ids = prefix_inputs["input_ids"].reshape(-1).tolist()
+                for actual, expected in zip(full_ids, prefix_ids):
+                    if actual != expected:
+                        break
+                    args.cache_checkpoint_len += 1
             thinking_budget_criteria = self._make_thinking_budget_criteria(
                 args, raw_inputs.get("input_ids")
             )
@@ -2884,6 +2889,8 @@ class ResponseGenerator:
                         apc_semantic_hash=request.apc_semantic_hash,
                     )
                     has_embeds = bool(gen_kwargs.get("inputs_embeds") is not None)
+                    if args.cache_checkpoint_len:
+                        gen_kwargs["_apc_checkpoint_len"] = args.cache_checkpoint_len
                     # Preserve tenant isolation for manually queued requests
                     # that predate server-side semantic hash computation.
                     if request.apc_semantic_hash is None and getattr(

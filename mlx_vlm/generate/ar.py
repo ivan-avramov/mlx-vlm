@@ -218,7 +218,9 @@ def normalize_resize_shape(values):
 # Fork: suffix decoding is grammar-blind, so structured output falls back to plain
 # decode rather than letting the drafter propose tokens the grammar will reject
 # (863441c9). Upstream has no suffix drafter.
-def _suffix_structured_fallback(draft_kind, logits_processors, processors=None) -> bool:
+def _suffix_structured_fallback(
+    draft_kind, logits_processors, processors=None, *, repetition_penalty=None
+) -> bool:
     """Whether to skip speculation and decode plainly for this request.
 
     Drafter-free suffix decoding can't apply *any* logits processor — the verify
@@ -247,7 +249,9 @@ def _suffix_structured_fallback(draft_kind, logits_processors, processors=None) 
     """
     if draft_kind not in ("suffix", "mtp"):
         return False
-    if processors:
+    # Fork: an explicitly requested unit penalty used to select plain decode.
+    # Preserve that route when the new no-op filter removes its processor.
+    if processors or repetition_penalty == 1.0:
         return True
     return bool(logits_processors)
 
@@ -481,7 +485,7 @@ def generate_step(
     # prefill setup, so a request that will decode plainly asks for no drafter
     # captures and presents no drafter to the chunked-prefill / offload policies.
     if draft_model is not None and _suffix_structured_fallback(
-        draft_kind, logits_processors, processors
+        draft_kind, logits_processors, processors, repetition_penalty=repetition_penalty
     ):
         draft_model = None
     speculative_prefill = SpeculativePrefill(draft_kind, draft_model)
@@ -846,7 +850,7 @@ def generate_step(
     # Speculative decoding (suffix falls back to plain decode under a structured
     # grammar so response_format is honored — see _suffix_structured_fallback).
     if draft_model is not None and not _suffix_structured_fallback(
-        draft_kind, logits_processors, processors
+        draft_kind, logits_processors, processors, repetition_penalty=repetition_penalty
     ):
         last_outputs = speculative_prefill.finish(last_outputs)
         yield from run_speculative_rounds(
@@ -954,6 +958,7 @@ _SEQUENCE_ALIGNED_PROMPT_KWARGS = {
 }
 
 APC_PRIVATE_PROMPT_KEYS = (
+    "_apc_checkpoint_len",
     "_apc_tenant",
     "_apc_image_hash",
     "_apc_semantic_hash",
@@ -2045,17 +2050,17 @@ class SpeculativeGenerationBatch:
         self.draft_block_size = draft_block_size
         self.token_dtype = token_dtype
         self.greedy_sampling = greedy_sampling
+        self.thinking_budget_criteria = thinking_budget_criteria or []
         self._num_tokens = [0] * len(uids)
         self._finished = [False] * len(uids)
         self._sent_first = False
         self._rounds_iter = None
-        # Fork (O40): per-row thinking-budget criteria. This wrapper DRIVES each
-        # criteria's __call__ on every emitted token (that is what keeps
-        # budget_exceeded current — the round loop only reads it) and hands the
-        # list to run_speculative_server_rounds for round-top enforcement.
-        self.thinking_budget_criteria = thinking_budget_criteria or []
 
     def _drive_criteria(self, row: int, token: int) -> None:
+        # Fork (O40): the wrapper advances caller-owned criteria. DFlash and
+        # Eagle3 advance their own criteria while accepting tokens.
+        if self.draft_kind in ("dflash", "eagle3"):
+            return
         if row < len(self.thinking_budget_criteria):
             criteria = self.thinking_budget_criteria[row]
             if criteria is not None:
@@ -2858,8 +2863,8 @@ class PromptProcessingBatch:
                 draft_block_size=self.draft_block_size,
                 token_dtype=self._input_ids.dtype,
                 greedy_sampling=self.greedy_sampling,
-                # Fork (O40): budget criteria ride into the speculative wrapper
-                # (per-row; enforced at B==1 by the mtp round loop).
+                # Fork: the wrapper preserves caller-owned budget advancement
+                # for the existing suffix path.
                 thinking_budget_criteria=list(self.thinking_budget_criteria),
             )
             compute_logprobs = False
@@ -3218,10 +3223,17 @@ class BatchGenerator:
             max_prefix_tokens=len(ids_list) - 1,
         )
 
-    def _apc_exact_checkpoint_lengths(self, ids_list: List[int]) -> List[int]:
+    def _apc_exact_checkpoint_lengths(
+        self, ids_list: List[int], extra_hash: int = 0, stable_prefix_len: int = 0
+    ) -> List[int]:
         coordinator = getattr(self, "apc", None)
         if coordinator is not None:
-            return coordinator.checkpoint_lengths(ids_list, self._apc_media_token_ids())
+            return coordinator.checkpoint_lengths(
+                ids_list,
+                self._apc_media_token_ids(),
+                extra_hash=extra_hash,
+                stable_prefix_len=stable_prefix_len,
+            )
         boundary = self._apc_exact_checkpoint_len(ids_list)
         return [boundary] if boundary > 0 else []
 
@@ -3403,7 +3415,11 @@ class BatchGenerator:
                 ),
                 "apc_blocks": picks[i].get("matched_blocks", []) if picks[i] else [],
                 "checkpoint_len": self._apc_exact_checkpoint_len(full_ids[i]),
-                "checkpoint_lengths": self._apc_exact_checkpoint_lengths(full_ids[i]),
+                "checkpoint_lengths": self._apc_exact_checkpoint_lengths(
+                    full_ids[i],
+                    self._apc_extra_hash(prompt_kwargs_list[i] or {}),
+                    (prompt_kwargs_list[i] or {}).get("_apc_checkpoint_len", 0),
+                ),
             }
             for i in range(len(sequences))
         ]
@@ -3467,7 +3483,9 @@ class BatchGenerator:
                     "apc_blocks": [],
                     "checkpoint_len": self._apc_exact_checkpoint_len(list(ids_list)),
                     "checkpoint_lengths": self._apc_exact_checkpoint_lengths(
-                        list(ids_list)
+                        list(ids_list),
+                        extra_hash,
+                        (kw or {}).get("_apc_checkpoint_len", 0),
                     ),
                 }
             )

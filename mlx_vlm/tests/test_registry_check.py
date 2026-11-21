@@ -388,19 +388,19 @@ class TestExclusionsFileParsing:
         with pytest.raises(SystemExit):
             cur.load_exclusions()
 
-    def test_the_repo_baseline_is_the_five_reviewed_divergences(self, cur):
+    def test_the_repo_baseline_is_the_seven_reviewed_divergences(self, cur):
         """Pins the baseline, like the other audits' tests do.
 
         Five entries cover fork API replacements (`generation_stream` three
         times, `_check_configured_context_budget`, and `server/app.py::
         load_processor`, the mistral3 text-only embedding loader's replacement
         of that import); a sixth retires the attention mixin's storage constant
-        now owned by concrete cache classes. Restored top_p_sampling is no longer
-        excluded. Any new entry requires review.
+        now owned by concrete cache classes. The seventh is MTP's transactional
+        emission with caller-owned thinking criteria. Any new entry requires review.
         """
         # Fork: 2026-10-06 audit baseline adds C104 entries -- test-file imports used only
         # by upstream tests the fork-owned copies do not carry. They stay confined to
-        # test files and carry a `REVIEWED: C104` reason; the six runtime ones are pinned.
+        # test files and carry a `REVIEWED: C104` reason; the runtime ones are pinned.
         parsed = cur.load_exclusions()
         c104 = [e for e in parsed if e[2].startswith("REVIEWED: C104 unported @")]
         assert c104 and all(p.startswith("mlx_vlm/tests/") for p, _s, _r in c104)
@@ -418,9 +418,13 @@ class TestExclusionsFileParsing:
             assert symbol in found, (path, symbol, "excused but not missing")
         parsed = [e for e in parsed if e not in c104]
 
-        assert len(parsed) == 6
+        assert len(parsed) == 7
         assert all(reason.startswith("REVIEWED:") for _p, _s, reason in parsed)
-        symbols = sorted(symbol for _p, symbol, _r in parsed)
+        mtp_entry = ("mlx_vlm/speculative/mtp.py", "_apply_thinking_budget")
+        assert sum((path, symbol) == mtp_entry for path, symbol, _ in parsed) == 1
+        symbols = sorted(
+            symbol for path, symbol, _ in parsed if (path, symbol) != mtp_entry
+        )
         assert symbols == [
             "_TurboQuantAttentionMixin::cache_step",
             "_check_configured_context_budget",

@@ -25,15 +25,12 @@ def process_tool_calls(
     remaining = model_output
 
     if tool_module.tool_call_start in model_output:
-        if tool_module.tool_call_end == "":
-            pattern = re.compile(
-                f"{re.escape(tool_module.tool_call_start)}.*?(?:\n|$)", re.DOTALL
-            )
-        else:
-            pattern = re.compile(
-                f"{re.escape(tool_module.tool_call_start)}.*?{re.escape(tool_module.tool_call_end)}",
-                re.DOTALL,
-            )
+        # Fork: ATEM's routing header can precede the call marker. Remove it
+        # with the closed call while giving the parser only the call itself.
+        start = re.escape(tool_module.tool_call_start)
+        end = re.escape(tool_module.tool_call_end) or r"(?:\n|$)"
+        prefix = getattr(tool_module, "tool_call_prefix_pattern", "")
+        pattern = re.compile(f"{prefix}({start}.*?{end})", re.DOTALL)
 
         matches = re.findall(pattern, model_output)
         if matches:

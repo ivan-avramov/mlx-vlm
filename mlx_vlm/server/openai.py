@@ -4,16 +4,20 @@ import binascii
 import gc
 import json
 import logging
+import math
+import os
 import random
 import time
 import uuid
 from collections import OrderedDict  # Fork: _PREFILL_FLAG_CACHE LRU below
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from datetime import datetime
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
+import anyio
 import mlx.core as mx
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -36,7 +40,6 @@ from ..tools import (
     _infer_tool_parser_from_processor,
     _prepare_chat_tool_choice,
     load_tool_module,
-    process_tool_calls,
 )
 from ..tools.streaming import ToolCallDeltaState
 from ..utils import prepare_inputs, sanitize_strict_json  # Fork: sanitize_strict_json
@@ -74,6 +77,7 @@ from .responses_state import (  # Fork: _CONTENT_MARKERS is fork-only (08723a3f'
     _store_response,
     finish_content_streams,
     make_response_stream_state,
+    parse_assistant_tool_calls,
     prompt_has_open_thinking,
     response_store,
     response_store_lock,
@@ -134,6 +138,37 @@ _AUDIO_REFERENCE_SUFFIXES = (".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".
 _MISSING_INPUT_DETAIL = (
     "Request must include at least one non-empty message content or media input."
 )
+
+
+async def _with_keepalives(source):
+    """Send idle SSE comments while keeping the same pending producer read."""
+    interval = float(os.environ.get("MLX_VLM_STREAM_KEEPALIVE_INTERVAL", "15"))
+    if not math.isfinite(interval) or interval < 0:
+        raise ValueError("MLX_VLM_STREAM_KEEPALIVE_INTERVAL must be finite and >= 0")
+    pending = None
+    try:
+        while True:
+            if pending is None:
+                pending = asyncio.create_task(anext(source))
+            ready, _ = await asyncio.wait({pending}, timeout=interval or None)
+            if not ready:
+                yield ": keepalive\n\n"
+                continue
+            task, pending = pending, None
+            try:
+                yield task.result()
+            except StopAsyncIteration:
+                break
+    finally:
+        # Let the existing stream cleanup run even in Starlette's cancel scope.
+        with anyio.CancelScope(shield=True):
+            try:
+                if pending is not None:
+                    pending.cancel()
+                    with suppress(asyncio.CancelledError, StopAsyncIteration):
+                        await pending
+            finally:
+                await source.aclose()
 
 
 def _has_non_empty_text(value: Any) -> bool:
@@ -488,6 +523,8 @@ def _canonical_assistant_suffix(
     thinking_start_token=None,
     thinking_end_token=None,
     processor=None,
+    prompt="",
+    starts_in_thinking=False,
 ):
     """Fork (M48): token ids of the template's HISTORY rendering of the assistant
     turn just generated, FROM the retention boundary — the bytes the client will
@@ -507,7 +544,12 @@ def _canonical_assistant_suffix(
         return None
     splitter = _split_thinking or _default_split_thinking
     _reasoning, content = splitter(
-        answer_text, thinking_start_token, thinking_end_token, False, processor
+        answer_text,
+        thinking_start_token,
+        thinking_end_token,
+        starts_in_thinking,
+        processor,
+        prompt=prompt,
     )
     content = (content or "").strip("\n")
     if not content.strip():
@@ -530,7 +572,9 @@ def _canonical_assistant_suffix(
     return [int(t) for t in ids[boundary:end]]
 
 
-def _default_split_thinking(text, start, end, starts_in_thinking, processor):
+def _default_split_thinking(
+    text, start, end, starts_in_thinking, processor, *, prompt=""
+):
     from .responses_state import _split_thinking as _rs_split
 
     return _rs_split(
@@ -539,6 +583,7 @@ def _default_split_thinking(text, start, end, starts_in_thinking, processor):
         thinking_end_token=end,
         starts_in_thinking=starts_in_thinking,
         processor=processor,
+        prompt=prompt,
     )
 
 
@@ -1187,7 +1232,9 @@ async def responses_input_tokens_endpoint(request: Request):
             prompt_items, model=openai_request.model, tenant=_read_tenant_id(request)
         )
         prompt_items, _ = compaction.split_trigger(prompt_items)
-        chat_messages, images = _response_items_to_chat(prompt_items)
+        chat_messages, images = _response_items_to_chat(
+            compaction.with_transient_context(prompt_items, openai_request)
+        )
         _normalize_instruction_messages(
             chat_messages,
             openai_request.instructions,
@@ -1567,7 +1614,9 @@ async def responses_endpoint(request: Request):
                     *compaction_args, **compaction_options
                 )
             )
-        chat_messages, images = _response_items_to_chat(prompt_items)
+        chat_messages, images = _response_items_to_chat(
+            compaction.with_transient_context(prompt_items, openai_request)
+        )
         instructions = _normalize_instruction_messages(
             chat_messages,
             openai_request.instructions,
@@ -1601,7 +1650,9 @@ async def responses_endpoint(request: Request):
             template_kwargs["tool_choice"] = openai_request.tool_choice
 
         def render_prompt(items):
-            messages, images = _response_items_to_chat(items)
+            messages, images = _response_items_to_chat(
+                compaction.with_transient_context(items, openai_request)
+            )
             _normalize_instruction_messages(messages, openai_request.instructions)
             _ensure_effective_input(messages, images=images)
             prompt = apply_chat_template(
@@ -1612,6 +1663,24 @@ async def responses_endpoint(request: Request):
                 tools=chat_tools or None,
                 **template_kwargs,
             )
+            gen_args.cache_prefix = None
+            if openai_request.transient_context and not images:
+                stable_messages, _ = _response_items_to_chat(
+                    compaction.with_transient_context(
+                        items, openai_request, include_suffix=False
+                    )
+                )
+                _normalize_instruction_messages(
+                    stable_messages, openai_request.instructions
+                )
+                gen_args.cache_prefix = apply_chat_template(
+                    processor,
+                    config,
+                    stable_messages,
+                    add_generation_prompt=False,
+                    tools=chat_tools or None,
+                    **template_kwargs,
+                )
             thinking = prompt_has_open_thinking(
                 prompt,
                 gen_args.enable_thinking,
@@ -1738,6 +1807,7 @@ async def responses_endpoint(request: Request):
                         starts_in_thinking,
                         gen_args.thinking_start_token,
                         gen_args.thinking_end_token,
+                        allow_reopen=True,  # Fork: suppress tool markup in later reasoning.
                     )
                     function_item_ids = {}
 
@@ -1861,6 +1931,8 @@ async def responses_endpoint(request: Request):
                         starts_in_thinking,
                         gen_args.thinking_start_token,
                         gen_args.thinking_end_token,
+                        prompt=formatted_prompt,
+                        allow_reopen=tool_module is not None and bool(chat_tools),
                     )
                     reasoning_item_id = f"rs_{uuid.uuid4().hex}"
                     streamed_reasoning = ""
@@ -2007,6 +2079,7 @@ async def responses_endpoint(request: Request):
                             processor=processor,
                             starts_in_thinking=starts_in_thinking,
                             tool_delta_state=tool_delta_state,
+                            prompt=formatted_prompt,
                         )
                     )
                     for item in output_items:
@@ -2195,7 +2268,7 @@ async def responses_endpoint(request: Request):
                     logger.debug("Responses stream closed.")
 
             return StreamingResponse(
-                stream_generator(),
+                _with_keepalives(stream_generator()),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -2296,6 +2369,7 @@ async def responses_endpoint(request: Request):
                         gen_args.thinking_end_token,
                         processor=processor,
                         starts_in_thinking=starts_in_thinking,
+                        prompt=formatted_prompt,
                     )
                 )
                 if finish_reason != "length" and output_finish_reason == "tool_calls":
@@ -2524,6 +2598,13 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 _chat_message_to_prompt(message.model_dump(exclude_none=True))
             )
 
+        stable_messages = compaction.with_transient_context(
+            processed_messages, request, include_suffix=False
+        )
+        processed_messages = compaction.with_transient_context(
+            processed_messages, request
+        )
+
         _normalize_instruction_messages(processed_messages)
         _ensure_effective_input(processed_messages, images=images, audio=audio)
 
@@ -2597,6 +2678,21 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
             tools=tools,
             **template_kwargs,
         )
+        if request.transient_context and not (images or audio or videos):
+            _normalize_instruction_messages(stable_messages)
+            # Fork: match required/specific tool-policy instructions in
+            # both renderings so the verified prefix reaches canonical history.
+            stable_messages, _, _ = _prepare_chat_tool_choice(
+                stable_messages, request.tools, request.tool_choice
+            )
+            gen_args.cache_prefix = apply_chat_template(
+                processor,
+                config,
+                stable_messages,
+                add_generation_prompt=False,
+                tools=tools,
+                **template_kwargs,
+            )
 
         logger.debug(
             "chat/completions request: model=%s images=%d audio=%d videos=%d "
@@ -2629,6 +2725,15 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
             gen_args.thinking_end_token,
         )
 
+        parse_tools = partial(
+            parse_assistant_tool_calls,
+            tool_module=tool_module,
+            tools=tools,
+            starts_in_thinking=thinking_prefilled,
+            thinking_start_token=gen_args.thinking_start_token,
+            thinking_end_token=gen_args.thinking_end_token,
+        )
+
         # Mark the session's cache as asymmetric so stream_generate can anchor
         # the cache at end-of-user on multi-turn thinking conversations.
         if prompt_cache_state is not None:
@@ -2641,15 +2746,22 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
             # Fork (M48): retention plan for this request — the token boundary the
             # next request will reproduce, plus a predictor of the client's echo of
             # this turn. Media requests get no plan (their prompt ids carry expanded
-            # media tokens); tool-call turns are excluded inside the predictor.
+            # media tokens). Request-local evidence also gets no plan, because
+            # the client echoes its assistant turn without that temporary input.
             session_retention = None
-            if not (images or audio or videos):
+            if not (
+                images
+                or audio
+                or videos
+                or request.transient_context
+                or request.tool_result_context
+            ):
                 from ..generate.common import SessionRetention
 
                 _tk = getattr(processor, "tokenizer", processor)
                 _msgs = list(processed_messages)
                 _tkw = dict(template_kwargs)
-                _tools, _tool_module = tools, tool_module
+                _tools = tools
                 _start, _end = (
                     gen_args.thinking_start_token,
                     gen_args.thinking_end_token,
@@ -2688,9 +2800,8 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         answer_text, prompt_ids, _tk=_tk, _b=_boundary
                     ):
                         calls_present = False
-                        if _tool_module is not None:
-                            tc = process_tool_calls(answer_text, _tool_module, _tools)
-                            calls_present = bool(tc is not None and tc.calls)
+                        if tool_module is not None:
+                            calls_present = bool(parse_tools(answer_text).calls)
                         return _canonical_assistant_suffix(
                             answer_text=answer_text,
                             prompt_ids=prompt_ids,
@@ -2703,6 +2814,8 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             thinking_start_token=_start,
                             thinking_end_token=_end,
                             processor=processor,
+                            prompt=formatted_prompt,
+                            starts_in_thinking=thinking_prefilled,
                         )
 
                     session_retention = SessionRetention(
@@ -2746,14 +2859,10 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     # Response templates consume structured tool regions. Split
                     # reasoning separately so the tool parser still sees their markup.
                     tool_thinking_state = ThinkingStreamState(
-                        prompt_has_open_thinking(
-                            formatted_prompt,
-                            gen_args.enable_thinking,
-                            gen_args.thinking_start_token,
-                            gen_args.thinking_end_token,
-                        ),
+                        thinking_prefilled,
                         gen_args.thinking_start_token,
                         gen_args.thinking_end_token,
+                        allow_reopen=True,  # Fork: suppress tool markup in later reasoning.
                     )
 
                     # Use ResponseGenerator if available, otherwise fall back to stream_generate
@@ -2820,6 +2929,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             ),
                             gen_args.thinking_start_token,
                             gen_args.thinking_end_token,
+                            prompt=formatted_prompt,
                         )
                         use_response_template = isinstance(
                             thinking_state, ResponseTemplateStreamState
@@ -2971,7 +3081,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         # Parse tool calls from full output and emit final chunk
                         terminal_emitted = False
                         if tool_module is not None:
-                            tc = process_tool_calls(full_output, tool_module, tools)
+                            tc = parse_tools(full_output)
                             remaining_calls = tool_delta_state.finish(tc.calls)
                             if tc.calls:
                                 tool_calls_made = True
@@ -3041,6 +3151,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             ),
                             gen_args.thinking_start_token,
                             gen_args.thinking_end_token,
+                            prompt=formatted_prompt,
                         )
                         tool_call_state = ToolCallStreamState(
                             tool_module.tool_call_start if tool_module else None,
@@ -3116,7 +3227,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             yield f"data: {chunk_data.to_sse_json()}\n\n"
 
                         tc = (
-                            process_tool_calls(output_text, tool_module, tools)
+                            parse_tools(output_text)
                             if tool_module is not None
                             else None
                         )
@@ -3258,7 +3369,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     logger.debug("Chat completion stream closed.")
 
             return StreamingResponse(
-                stream_generator(),
+                _with_keepalives(stream_generator()),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -3403,6 +3514,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         gen_args.thinking_end_token,
                     ),
                     processor=processor,
+                    prompt=formatted_prompt,
                 )
 
                 # Count raw generated tokens minus thinking tag tokens (clamped,
@@ -3424,19 +3536,11 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 # Parse tool calls from generated output
                 parsed_tool_calls = None
                 if tool_module is not None:
-                    tc = process_tool_calls(
-                        model_output=full_text,
-                        tool_module=tool_module,
-                        tools=tools,
-                    )
+                    tc = parse_tools(full_text)
                     if tc.calls:
                         parsed_tool_calls = tc.calls
-                        # Clean thinking tags and control tokens from remaining text
-                        _, clean_remaining = _split_thinking(
-                            tc.remaining_text or "",
-                            gen_args.thinking_start_token,
-                            gen_args.thinking_end_token,
-                        )
+                        # Reasoning was already removed before tool parsing.
+                        clean_remaining = tc.remaining_text or ""
                         content = (
                             strip_protocol_markers(
                                 clean_remaining,
