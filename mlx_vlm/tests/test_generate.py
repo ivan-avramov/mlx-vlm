@@ -3047,6 +3047,7 @@ def test_generate_cli_smoke(capsys):
         prefill_step_size=128,
         enable_thinking=True,
         thinking_mode=None,
+        reasoning_effort=None,
         thinking_budget=None,
         thinking_start_token="<think>",
         thinking_end_token="</think>",
@@ -3128,6 +3129,7 @@ def test_generate_cli_forwards_video_to_template_and_generate(capsys):
         prefill_step_size=None,
         enable_thinking=False,
         thinking_mode=None,
+        reasoning_effort=None,
         thinking_budget=None,
         thinking_start_token="<think>",
         thinking_end_token="</think>",
@@ -3290,6 +3292,7 @@ def test_generate_cli_video_frames_fallback_without_video_processor(capsys):
         prefill_step_size=None,
         enable_thinking=False,
         thinking_mode=None,
+        reasoning_effort=None,
         thinking_budget=None,
         thinking_start_token="<think>",
         thinking_end_token="</think>",
@@ -4121,6 +4124,14 @@ def test_typical_p_low_precision_logprobs_match_float32(dtype, typical_p):
     kept = actual > -mx.inf
     assert kept.sum().item() < vocab_size
     assert mx.array_equal(kept, expected > -mx.inf).item()
+
+
+def test_top_k_equal_to_vocab_size_keeps_all_tokens():
+    logprobs = mx.log(mx.array([[0.1, 0.2, 0.3, 0.4]]))
+    filtered = sampling.apply_top_k(logprobs, 4)
+    assert mx.array_equal(filtered, logprobs).item()
+    with pytest.raises(ValueError):
+        sampling.apply_top_k(logprobs, 5)
 
 
 def test_prompt_shorter_than_prefill_step_size_is_still_chunked():

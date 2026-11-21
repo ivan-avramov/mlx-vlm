@@ -39,6 +39,7 @@ from mlx_vlm.models.cache import (
 from mlx_vlm.models.epicache import EpiCacheKVCache  # Fork: optional cache contract.
 from mlx_vlm.models.hy_v4.cache import HyV4KVCache
 from mlx_vlm.models.minimax_m3_vl.language import MiniMaxM3KVCache
+from mlx_vlm.models.mistral_large4.language import LatentCache
 from mlx_vlm.models.qwen4_exp.language import QSAKVCache
 from mlx_vlm.models.unlimited_ocr.language import RingSlidingKVCache
 from mlx_vlm.models.z1t.language import Z1TCache
@@ -89,6 +90,7 @@ def _cache_samples():
         "ChunkedKVCache": ChunkedKVCache(chunk_size=16),
         "HyV4KVCache": HyV4KVCache(),
         "KVCache": KVCache(),
+        "LatentCache": LatentCache(),
         "MiniMaxM3KVCache": MiniMaxM3KVCache(),
         "PoolingCache": PoolingCache(ratio=2),
         "QSAKVCache": QSAKVCache(),
@@ -191,6 +193,12 @@ def _populated_cache(name: str, token_count: int):
         cache.keys = mx.ones(shape)
         cache.values = mx.ones(shape) * 2
         cache.offset = token_count
+        return cache
+    if name == "LatentCache":
+        cache = LatentCache()
+        cache.update_latent(mx.ones(shape), mx.full((1, 1, token_count, 2), 2.0))
+        cache.update_index(mx.full((1, token_count, 3), 3.0))
+        cache.advance(token_count)
         return cache
     if name == "RotatingKVCache":
         cache = RotatingKVCache(max_size=token_count * 2)
@@ -385,6 +393,13 @@ def test_cache_hit_for_each_model_cache_contract(cache_names, monkeypatch):
         else:
             assert hit["warm_cache"] is not None, cache_names
             assert stats["exact_hits"] == 1, cache_names
+            for original, restored in zip(caches, hit["warm_cache"], strict=True):
+                if isinstance(original, LatentCache):
+                    assert isinstance(restored, LatentCache)
+                    assert restored.meta_state == original.meta_state
+                    assert len(restored.state) == len(original.state) == 3
+                    for actual, expected in zip(restored.state, original.state):
+                        assert mx.array_equal(actual, expected).item()
         coordinator.release_hit(hit)
     finally:
         manager.close()
