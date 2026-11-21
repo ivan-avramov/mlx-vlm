@@ -35,6 +35,7 @@ from mlx_vlm.models.base import (  # Fork: ported upstream tests
     LanguageModelOutput,
 )
 from mlx_vlm.models.cache import (
+    ArraysCache,
     BatchKVCache,
     BatchPoolingCache,
     BatchRotatingKVCache,
@@ -3492,6 +3493,50 @@ class TestPrefixCacheReuseTrim:
             c.start_position = start_position
         return c
 
+    @pytest.mark.parametrize(
+        "incoming, reused",
+        [([1, 2, 9], 0), ([1, 2, 3, 9], 3)],
+        ids=["edited-prefix", "full-extension"],
+    )
+    def test_hybrid_with_untrimmable_state_is_not_reusable(
+        self, incoming, reused, monkeypatch
+    ):
+        # The fork requires a snapshot for partial recurrent-state rewind.
+        kv = KVCache()
+        kv.keys = kv.values = mx.zeros((1, 2, 3, 4))
+        kv.offset = 3
+        warm_cache = [kv, ArraysCache(1)]
+        state = common_module.PromptCacheState(rewind_enabled=False)
+        state.update([1, 2, 3], warm_cache)
+        cold_cache = []
+        model = SimpleNamespace(config=MockConfig(), language_model=SimpleNamespace())
+        processor = SimpleNamespace(stopping_criteria=lambda token: False)
+
+        def decode(input_ids, *args, **kwargs):
+            assert input_ids.tolist() == [incoming[reused:]]
+            assert kwargs["prompt_cache"] is (warm_cache if reused else cold_cache)
+            return iter(())
+
+        monkeypatch.setattr(dispatch_module, "generate_step", decode)
+        monkeypatch.setattr(
+            dispatch_module, "wired_limit", lambda *args: contextlib.nullcontext()
+        )
+        monkeypatch.setattr(
+            dispatch_module, "make_streaming_detokenizer", lambda _: MagicMock()
+        )
+        (result,) = list(
+            dispatch_module.stream_generate(
+                model,
+                processor,
+                "",
+                input_ids=mx.array([incoming], dtype=mx.int32),
+                prompt_cache=cold_cache,
+                prompt_cache_state=state,
+                max_tokens=1,
+            )
+        )
+        assert result.cached_tokens == reused
+
     def test_wrapped_buffered_rotating_declines_evicted_rewind(self):
         # from_cache() sets start_position = offset - keep; tokens 0..19 are gone.
         c = self._ring(36, start_position=20)
@@ -4301,3 +4346,54 @@ def test_prompt_processing_requests_only_required_trailing_logits(
     expected_keep = 1 if not right_padded or batch_size == 1 or chunks is None else 3
     assert final_kwargs["logits_to_keep"] == expected_keep
     assert gen_batch._next_tokens.tolist() == [row[-1] for row in input_ids]
+
+
+def test_generate_audio_prepares_inputs_once_and_saves_wav(monkeypatch, tmp_path):
+    audio_module = __import__("mlx_vlm.generate.audio", fromlist=[""])
+    result = audio_module.AudioGenerationResult(
+        text="hi", audio=mx.zeros(240), audio_tokens=mx.zeros((12, 1))
+    )
+    model = SimpleNamespace(
+        config=SimpleNamespace(model_type="lfm3_audio"),
+        joint_audio_text_generation=True,
+        generate_audio=MagicMock(return_value=result),
+    )
+    features = mx.ones((1, 128, 8))
+    prepare = MagicMock(
+        return_value=dict(
+            input_ids=mx.array([[1, 2]]),
+            attention_mask=mx.ones((1, 2)),
+            input_features=features,
+        )
+    )
+    monkeypatch.setattr(audio_module, "prepare_inputs", prepare)
+    monkeypatch.setattr(
+        audio_module, "wired_limit", lambda *a: contextlib.nullcontext()
+    )
+    processor = SimpleNamespace(tokenizer=object())
+    out = audio_module.generate_audio(
+        model,
+        processor,
+        "prompt",
+        audio=["input.wav"],
+        output_audio_path=tmp_path / "out.wav",
+        temperature=0.0,
+        generation_mode="audio",
+    )
+    assert prepare.call_count == 1
+    assert prepare.call_args.kwargs["audio"] == ["input.wav"]
+    call = model.generate_audio.call_args.kwargs
+    assert call["input_ids"].tolist() == [[1, 2]]
+    assert call["tokenizer"] is processor.tokenizer
+    assert call["input_features"] is features
+    assert "attention_mask" not in call
+    assert call["temperature"] == 0.0
+    assert call["generation_mode"] == "audio"
+    assert out.text == "hi"
+    assert out.path.is_file()
+    with pytest.raises(ValueError, match=r"\.wav"):
+        audio_module.generate_audio(
+            model, processor, "prompt", output_audio_path="out.mp3"
+        )
+    with pytest.raises(ValueError, match="does not support audio generation"):
+        audio_module.generate_audio(SimpleNamespace(), processor, "prompt")

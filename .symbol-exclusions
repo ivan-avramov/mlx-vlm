@@ -112,6 +112,7 @@ mlx_vlm/tests/test_generate.py::test_wrapped_buffered_rotating_declined_and_surv
 # --- mlx_vlm/tests/test_sample_utils.py
 
 # --- mlx_vlm/tests/test_server.py
+mlx_vlm/tests/test_server.py::test_chat_default_threshold_and_exact_prefix_reuse  # C104: fork requires explicit opt-in; test_chat_opt_in_exact_prefix_reuse covers warm replay and edited-history miss with a request threshold. test_chat_request_contracts.py covers absent opt-in.
 
 # --- mlx_vlm/tests/test_speculative.py
 # CONVERGED 2026-08-09: all 11 entries retired by union-merging with upstream. Only

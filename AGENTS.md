@@ -26,7 +26,7 @@ cat handoff.md 2>/dev/null                                   # the one handoff, 
 grep -cE '^mlx_vlm' .symbol-exclusions .deletion-exclusions .fork-marker-allowlist \
     .dead-helper-exclusions .body-divergence-exclusions .registry-exclusions \
     .call-argument-exclusions .upstream-test-copy-failures
-# expect 230, 668, 3, 0, 47, 39, 16, 19 (2026-10-26, sync 2ceff4c1) — see "Exclusion baselines" below
+# expect 230, 668, 3, 0, 47, 39, 16, 22 (2026-11-20, sync bf02cd02) — see "Exclusion baselines" below
 grep -cE '^mlx_vlm.*# baseline: pre-existing divergence, unreviewed' .symbol-exclusions
 # expect 0 — every remaining exclusion carries a real reason
 ```
@@ -40,7 +40,7 @@ in a subshell, `(cd mlx_vlm && ../.venv/bin/python -m pytest -q ./tests)`. After
 
 Nine gating audits, each with its own reviewed baseline. **These are the progress
 signal, not any report's count.** Counts below are entry lines (`grep -cE '^mlx_vlm'`)
-as of the 2026-10-26 sync to upstream `2ceff4c1`; every entry carries a reviewed reason
+as of the 2026-11-20 sync to upstream `bf02cd02`; every entry carries a reviewed reason
 and zero carry the "pre-existing divergence, unreviewed" tag. Re-count after every merge
 and update this table in the merge commit when a number moves.
 
@@ -53,7 +53,7 @@ and update this table in the merge commit when a number moves.
 | `.body-divergence-exclusions` | **47** | misalignments claimed deliberate, each reviewed |
 | `.registry-exclusions` | **39** | API replacements, re-exports and retired fields, all reviewed |
 | `.call-argument-exclusions` | **16** | calls passing fewer args, reviewed (`[**]` / `[arity]` tagged) |
-| `.upstream-test-copy-failures` | **19** | upstream's copies of the C104 test files: failures that are fork divergence or upstream bugs (49 parametrized ids) |
+| `.upstream-test-copy-failures` | **22** | upstream's copies of the C104 test files: failures that are fork divergence or upstream bugs (50 parametrized ids) |
 
 An empty file is **not** a reason to delete it — each keeps its header and RESOLVED
 notes, and the next merge that adds a fork hunk to a shared file will need an entry.
