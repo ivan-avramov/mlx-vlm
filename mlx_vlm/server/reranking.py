@@ -26,6 +26,7 @@ SYSTEM_PROMPT = (
     "Judge whether the Document meets the requirements based on the Query and the "
     'Instruct provided. Note that the answer can only be "yes" or "no".'
 )
+TEXT_PREFIX = "<|im_start|>system\n" + SYSTEM_PROMPT + "<|im_end|>\n<|im_start|>user\n"
 TEXT_SUFFIX = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 DEFAULT_MAX_LENGTH = 8192
 
@@ -113,7 +114,8 @@ def _token_id(tokenizer, token: str) -> int:
     token_id = tokenizer.convert_tokens_to_ids(token)
     unknown_id = getattr(tokenizer, "unk_token_id", None)
     if token_id is None or token_id == unknown_id:
-        ids = tokenizer(token, add_special_tokens=False).input_ids
+        # Fork: normalize wrapper and array results.
+        ids = _input_ids(tokenizer(token, add_special_tokens=False))
         if len(ids) != 1:
             raise ValueError(f"The reranker tokenizer does not define `{token}`.")
         token_id = ids[0]
@@ -121,6 +123,7 @@ def _token_id(tokenizer, token: str) -> int:
 
 
 def _input_ids(value) -> List[int]:
+    # Fork: retain normalization for the whole-prompt tokenizer calls.
     if hasattr(value, "input_ids"):
         value = value.input_ids
     elif isinstance(value, dict) and "input_ids" in value:
@@ -160,19 +163,6 @@ def _attention_mask(attention_mask):
     return causal[None, None, :, :] & key_mask & query_mask
 
 
-def _text_messages(query: RerankItem, document: RerankItem, instruction: str):
-    return [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {
-            "role": "user",
-            "content": (
-                f"<Instruct>: {instruction}\n\n<Query>: {query.text}"
-                f"\n\n<Document>: {document.text}"
-            ),
-        },
-    ]
-
-
 def _padded_tokens(tokenizer, sequences: List[List[int]]):
     pad_id = tokenizer.pad_token_id
     if pad_id is None:
@@ -187,26 +177,23 @@ def _padded_tokens(tokenizer, sequences: List[List[int]]):
 
 
 def _text_prompt(query: RerankItem, document: RerankItem, instruction: str) -> str:
-    # Fork: the prompt is rendered from the published Qwen3-Reranker format rather than
-    # through the checkpoint's chat template. Qwen/Qwen3-Reranker-* now ships a
-    # chat_template.jinja that reads roles "query" and "document" (for sentence-
-    # transformers), so the generic system/user messages render an empty query and
-    # document and every pair scores the same (docs/upstream-bugs.md 7).
-    messages = _text_messages(query, document, instruction)
+    # Fork: retain the published document separators and whole-prefix tokenization.
     return (
-        f"<|im_start|>system\n{messages[0]['content']}<|im_end|>\n"
-        f"<|im_start|>user\n{messages[1]['content']}"
+        TEXT_PREFIX
+        + f"<Instruct>: {instruction}\n\n<Query>: {query.text}\n\n<Document>: {document.text}"
     )
 
 
 def _score_text_batch(model, processor, query, documents, instruction):
     tokenizer = _tokenizer(processor)
-    suffix = tokenizer.encode(TEXT_SUFFIX, add_special_tokens=False)
+    suffix = _input_ids(tokenizer.encode(TEXT_SUFFIX, add_special_tokens=False))
     sequences = []
     for document in documents:
         # Fork: see _text_prompt; the chat template is not used here.
-        tokens = tokenizer.encode(
-            _text_prompt(query, document, instruction), add_special_tokens=False
+        tokens = _input_ids(
+            tokenizer.encode(
+                _text_prompt(query, document, instruction), add_special_tokens=False
+            )
         )
         sequences.append(tokens[: DEFAULT_MAX_LENGTH - len(suffix)] + suffix)
     input_ids, attention_mask = _padded_tokens(tokenizer, sequences)

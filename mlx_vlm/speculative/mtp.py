@@ -5,6 +5,7 @@ from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
+from .. import apc
 from ..models import cache
 from ..models.linear import native_batch_linear
 from ..models.quantized_verifier import decode_quantized_argmax
@@ -14,7 +15,8 @@ from .cache_state import (
     commit_speculative_round,
     iter_leaf_caches,
 )
-from .common import (  # Fork: MTP uses caller-owned budgets and its own transactional emission.
+from .common import (  # Fork: legacy MTP keeps caller-owned budget advancement.
+    _apply_thinking_budget,
     _batch_cache_left_padding,
     _dflash_block_total,
     _filter_rope_deltas,
@@ -35,14 +37,31 @@ class _MTPVerifyResult:
     shared_kv_states: dict
     target_tokens: Optional[mx.array] = None
     rollback_state: Any = None
+    committed_shared_kv: Optional[dict] = None
 
     def abort(self):
         abort_speculative_round(self.rollback_state)
 
-    def commit(self, model, caches, accepted, block_size):
+    def commit(self, model, caches, accepted, block_size, *, capture_shared_kv=False):
+        # Fork: only the new row-owned batch rebuilds the shared cache view.
+        shared_kv = (
+            getattr(model, "shared_kv_from_cache", None) if capture_shared_kv else None
+        )
+        if callable(shared_kv):
+            # This model rebuilds its assistant view from committed caches.
+            # Do not pin the rejected verification window during rollback.
+            self.shared_kv_states = {}
         commit_speculative_round(
             model, caches, self.rollback_state, accepted, block_size
         )
+        if callable(shared_kv):
+            self.committed_shared_kv = shared_kv(caches)
+
+
+def _release_shared_kv(draft):
+    release = getattr(draft, "release_shared_kv", None)
+    if callable(release):
+        release()
 
 
 def _mtp_shared_kv_from_prompt_cache(
@@ -585,6 +604,341 @@ def _buffer_mtp_target_cache(
 
     for idx, entry in enumerate(prompt_cache):
         prompt_cache[idx] = buffer_entry(entry)
+
+
+@dataclass
+class _MTPRow:
+    draft: nn.Module
+    rng: _SpeculativeSamplerRNG
+    hidden: mx.array
+    bonus: int
+    position: int
+
+    @property
+    def state(self):
+        draft_state = getattr(self.draft, "draft_eval_state", lambda: [])()
+        return (
+            self.hidden,
+            draft_state,
+            getattr(self.draft, "_shared_kv", None),
+            self.rng._target_rng_state,
+            self.rng._draft_rng_state,
+        )
+
+
+class MTPBatch:
+    # Fork: only this row-owned path requests committed shared-KV reconstruction.
+    """Request-owned MTP drafters sharing one target verification batch.
+
+    Model weights are shared; resettable drafter fields and caches belong to
+    individual rows. Every step commits both target and draft state before
+    returning, so rows can leave or rejoin at a verification boundary.
+    """
+
+    def __init__(
+        self,
+        model,
+        draft,
+        cache,
+        hidden,
+        bonus,
+        block_size,
+        sampler,
+        dtype,
+        greedy,
+        *,
+        shared_kv_states=None,
+        prompt_tokens=None,
+        rope_deltas=None,
+    ):
+        self.model = getattr(model, "language_model", model)
+        self.draft = draft
+        self.cache = cache
+        self.sampler, self.dtype, self.greedy = sampler, dtype, greedy
+        self.block_size = _dflash_block_total(draft, block_size)
+        self.requested_block_size = block_size
+        self.configured_block_size = int(
+            getattr(draft.config, "block_size", self.block_size)
+        )
+        self.positioned = _sampler_supports_positioned_target(sampler)
+        self.rope_deltas = rope_deltas
+        _, positions = _mtp_cache_positions(cache, len(bonus))
+        padding = _batch_cache_left_padding(cache)
+        shared_kv = getattr(self.model, "shared_kv_from_cache", None)
+        if callable(shared_kv):
+            shared_kv_states = shared_kv(cache)
+            padding = None
+        self.rows = []
+        for i, (token, position) in enumerate(zip(bonus.tolist(), positions)):
+            # nn.Module's shallow copy shares weight modules, while reset
+            # replaces the request's mutable caches, seeds and counters.
+            row_draft = copy.copy(draft)
+            row_draft.reset(model)
+            rng = _SpeculativeSamplerRNG(
+                row_draft, enabled=not greedy and not self.positioned
+            )
+            length = min(position, hidden.shape[1])
+            row_hidden = hidden[i : i + 1, -length:]
+            prefill = getattr(row_draft, "prefill_from_target_hidden", None)
+            # Chunked/APC prefill can supply only the suffix. Draft-prefilling
+            # it as a whole prompt would reset positions to zero. Start from
+            # the final target hidden state at its actual cache position instead.
+            if (
+                callable(prefill)
+                and prompt_tokens is not None
+                and length == position
+                and prompt_tokens.shape[1] >= position
+            ):
+                rng.draft_call(
+                    prefill,
+                    prompt_tokens[i : i + 1, -length:],
+                    row_hidden,
+                    token,
+                    sampler,
+                    dtype,
+                    **_mtp_draft_kwargs(row_draft, greedy, sampler),
+                )
+            row = _MTPRow(
+                row_draft,
+                rng,
+                _mtp_draft_hidden(self.model, row_hidden[:, -1:]),
+                token,
+                position,
+            )
+            self._bind_shared(row, shared_kv_states or {}, i, padding)
+            self.rows.append(row)
+
+    @property
+    def state(self):
+        return self.cache, self.rope_deltas, [row.state for row in self.rows]
+
+    @staticmethod
+    def _bind_shared(row, shared, index, padding, rejected=0):
+        shared = _slice_shared_kv_after_reject(
+            {
+                key: (k[index : index + 1], v[index : index + 1])
+                for key, (k, v) in shared.items()
+            },
+            rejected,
+        )
+        row.draft.set_shared_kv(
+            shared,
+            kv_offset=row.position,
+            position=_mtp_draft_position(row.position),
+            kv_valid_len=row.position,
+            left_padding=None if padding is None else padding[index : index + 1],
+        )
+
+    def snapshot(self, index):
+        caches = apc.snapshot_prompt_cache_row(self.cache, index)
+        if caches is None:
+            raise ValueError("This model does not support continuation cache snapshots")
+        caches, _ = apc.make_warm_batch_exact_cache_multi(
+            [caches], [self.rows[index].position]
+        )
+        if caches is None:
+            raise ValueError("This model does not support continuation cache merging")
+        result = copy.copy(self)
+        result.cache = caches
+        # Transfer the row's private drafter, including its pending seed and
+        # sampler state; the caller immediately removes it from this batch.
+        result.rows = [self.rows[index]]
+        row = result.rows[0]
+        row.hidden = mx.contiguous(row.hidden)
+        shared = getattr(row.draft, "_shared_kv", None)
+        if shared:
+            row.draft._shared_kv = {
+                key: (mx.contiguous(keys), mx.contiguous(values))
+                for key, (keys, values) in shared.items()
+            }
+        result.rope_deltas = (
+            None
+            if self.rope_deltas is None
+            else mx.contiguous(self.rope_deltas[index : index + 1])
+        )
+        mx.eval([c.state for c in result.cache], [r.state for r in result.rows])
+        return result
+
+    def extend(self, other):
+        mx.eval([c.state for c in self.cache], [c.state for c in other.cache])
+        for current, incoming in zip(self.cache, other.cache):
+            current.extend(incoming)
+        if self.rope_deltas is not None or other.rope_deltas is not None:
+            left = self.rope_deltas
+            right = other.rope_deltas
+            if left is None:
+                left = mx.zeros((len(self.rows), *right.shape[1:]), right.dtype)
+            if right is None:
+                right = mx.zeros((len(other.rows), *left.shape[1:]), left.dtype)
+            self.rope_deltas = mx.concatenate([left, right])
+        self.rows.extend(other.rows)
+
+    def filter(self, keep):
+        if len(keep) == len(self.rows):
+            return
+        if keep:
+            mx.eval([c.state for c in self.cache])
+            indices = mx.array(keep, mx.int32)
+            for entry in self.cache:
+                entry.filter(indices)
+            if self.rope_deltas is not None:
+                self.rope_deltas = self.rope_deltas[indices]
+        else:
+            self.cache.clear()
+            self.rope_deltas = None
+        self.rows = [self.rows[i] for i in keep]
+
+    def step(self, budgets, positions, thinking_budget_criteria=None):
+        if not budgets or min(budgets) <= 0:
+            raise ValueError("Only live requests with remaining tokens can decode")
+        ceiling = self.block_size
+        if (
+            len(self.rows) > 1
+            and not self.greedy
+            and self.requested_block_size is None
+            and getattr(self.draft.config, "runtime_block_size", None) is None
+        ):
+            ceiling = min(
+                ceiling,
+                getattr(self.draft, "default_batched_sampling_block_size", ceiling),
+            )
+        block_size = min(
+            _mtp_next_block_size(
+                row.draft, ceiling, self.configured_block_size, min(budgets) + 1
+            )
+            for row in self.rows
+        )
+        if self.rope_deltas is not None:
+            self.model._rope_deltas = self.rope_deltas
+            self.model._position_ids = None
+        padding = _batch_cache_left_padding(self.cache)
+        verify = None
+        try:
+            proposals = mx.concatenate(
+                [
+                    row.rng.draft_tokens(
+                        row.draft.draft_block,
+                        row.bonus,
+                        row.hidden,
+                        None,
+                        block_size,
+                        self.sampler,
+                        self.dtype,
+                        **_mtp_draft_kwargs(row.draft, self.greedy, self.sampler),
+                    )
+                    for row in self.rows
+                ]
+            )
+            for row in self.rows:
+                _release_shared_kv(row.draft)
+            inputs = mx.concatenate(
+                [
+                    mx.array([row.bonus for row in self.rows], self.dtype)[:, None],
+                    proposals,
+                ],
+                axis=1,
+            )
+            verify = _mtp_verify_target(
+                self.model,
+                inputs,
+                self.cache,
+                self.sampler,
+                sample_target_tokens=self.greedy,
+            )
+            self.rows[0].rng.target_eval(verify.hidden, verify.target_tokens)
+            uniform = _mtp_use_uniform_deferred_walk(
+                self.draft,
+                n_active=len(self.rows),
+                greedy_sampling=self.greedy,
+                sampler=self.sampler,
+                target_model=self.model,
+            )
+            if verify.target_tokens is not None:
+                accepted, tokens = _speculative_walk_batch(
+                    proposals, verify.target_tokens, budgets
+                )
+                if uniform and len(set(accepted)) > 1:
+                    accepted, tokens = _speculative_walk_batch_uniform_acceptance(
+                        proposals, verify.target_tokens, accepted, budgets
+                    )
+            else:
+                walk = (
+                    _speculative_walk_batch_deferred_uniform
+                    if uniform
+                    else _speculative_walk_batch_deferred_greedy
+                )
+                accepted, tokens = walk(
+                    self.model,
+                    verify.hidden,
+                    proposals,
+                    self.sampler,
+                    budgets,
+                    row_ids=[0] * len(self.rows),
+                    base_positions=positions,
+                )
+            accepted = [
+                min(count, len(values) - 1) for count, values in zip(accepted, tokens)
+            ]
+            if uniform:
+                # A nearly finished row can emit less than the common accepted
+                # prefix. Keep every cache at that shorter commit boundary.
+                retained = min(accepted)
+                accepted = [retained] * len(accepted)
+                tokens = [values[: retained + 1] for values in tokens]
+            accepted, tokens = _apply_thinking_budget(
+                accepted,
+                tokens,
+                thinking_budget_criteria,
+                list(range(len(self.rows))),
+                uniform=uniform,
+            )
+            for i, (row, count, values) in enumerate(zip(self.rows, accepted, tokens)):
+                row.rng.target_sampled(sync_draft=not self.positioned)
+                commit = getattr(row.draft, "accept_verified_tokens", None)
+                if callable(commit):
+                    row.rng.draft_call(
+                        commit,
+                        verify.hidden[i : i + 1],
+                        proposals[i : i + 1],
+                        count,
+                        values,
+                        self.sampler,
+                        self.dtype,
+                        **_mtp_draft_kwargs(row.draft, self.greedy, self.sampler),
+                    )
+            verify.commit(
+                self.model, self.cache, accepted, block_size, capture_shared_kv=True
+            )
+        except BaseException:
+            if verify is not None:
+                verify.abort()
+            for row in self.rows:
+                abort = getattr(row.draft, "abort_draft_round", None)
+                if callable(abort):
+                    abort()
+            raise
+        for i, (row, count, values) in enumerate(zip(self.rows, accepted, tokens)):
+            row.hidden = _mtp_draft_hidden(
+                self.model, verify.hidden[i : i + 1, count : count + 1]
+            )
+            row.bonus = values[-1]
+            row.position += count + 1
+            self._bind_shared(
+                row,
+                (
+                    verify.shared_kv_states
+                    if verify.committed_shared_kv is None
+                    else verify.committed_shared_kv
+                ),
+                i,
+                padding if verify.committed_shared_kv is None else None,
+                block_size - count - 1 if verify.committed_shared_kv is None else 0,
+            )
+            _record_speculative_round(row.draft, count, block_size - 1)
+        _record_speculative_round(
+            self.draft, sum(accepted) / len(accepted), block_size - 1
+        )
+        return tokens
 
 
 # Fork (P369/M3, M4): plain decoding's emission decision for one verified block,

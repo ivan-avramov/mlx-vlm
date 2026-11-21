@@ -62,6 +62,7 @@ from .common import (  # Fork: the snapshot-ring helpers (_capture/_restore_*, _
     wired_limit,
 )
 from .image import DEFAULT_IMAGE_SIZE, DEFAULT_IMAGE_TASK, run_image_generation_cli
+from .three_d import run_3d_generation_cli
 from .video_generation import DEFAULT_VIDEO_STEPS, run_video_generation_cli
 
 # Fork: MLX_VLM_LOG_NAME (5e9b9503) so an embedding host can re-root the logger
@@ -119,7 +120,7 @@ def parse_arguments():
     # the --draft-block-size help text extended to describe its meaning for that
     # kind. Every other flag here is upstream's, byte-identical.
     parser = argparse.ArgumentParser(
-        description="Generate text, an image, a video, or audio with a supported model."
+        description="Generate text, images, video, audio, or 3D with a supported model."
     )
     parser.add_argument(
         "--model",
@@ -130,18 +131,18 @@ def parse_arguments():
     parser.add_argument(
         "--output-modality",
         type=str,
-        choices=("text", "image", "video", "audio"),
+        choices=("text", "image", "video", "audio", "3d"),
         default="text",
         help=(
             "Generate text with a VLM, an image with a supported image model, "
-            "a video with a supported video model, or speech with an omni model."
+            "a video, speech with an omni model, or 3D Gaussian splats from an image."
         ),
     )
     parser.add_argument(
         "--output",
         type=str,
         default=None,
-        help="Output path for image, video, or audio generation (.wav for audio).",
+        help="Output path for image, video, audio (.wav), or 3D (.ply) generation.",
     )
     parser.add_argument(
         "--ref-audio",
@@ -171,7 +172,7 @@ def parse_arguments():
         type=int,
         default=None,
         help=(
-            "Number of inference steps. Uses the model default for images "
+            "Number of inference steps. Uses the model default for images and 3D "
             f"and {DEFAULT_VIDEO_STEPS} for videos when omitted."
         ),
     )
@@ -219,7 +220,7 @@ def parse_arguments():
         "--guidance",
         type=float,
         default=None,
-        help="Classifier-free guidance for image generation/editing.",
+        help="Classifier-free guidance for image generation/editing or 3D generation.",
     )
     parser.add_argument(
         "--prompt-expansion-model",
@@ -1891,6 +1892,9 @@ def main():
         return
     if output_modality == "video":
         run_video_generation_cli(args)
+        return
+    if output_modality == "3d":
+        run_3d_generation_cli(args)
         return
     if output_modality == "audio":
         if getattr(args, "output", None) is None:

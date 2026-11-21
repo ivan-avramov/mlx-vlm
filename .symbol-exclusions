@@ -67,7 +67,6 @@ mlx_vlm/generate/dispatch.py::_prefix_cache_trim_amount  # deliberate divergence
 # --- mlx_vlm/server/generation.py
 mlx_vlm/server/generation.py::_PositionedTargetSampler  # REVIEWED 2026-09-13 C26: shared implementation imported from generate/ar.py; guard test_server_and_ar_share_the_positioned_sampler prevents duplicate drift.
 mlx_vlm/server/generation.py::__call__  # REVIEWED 2026-09-13 C26: shared implementation imported from generate/ar.py; guard test_server_and_ar_share_the_positioned_sampler prevents duplicate drift.
-mlx_vlm/server/generation.py::_apply_top_k  # REVIEWED 2026-09-13 C26: shared implementation imported from generate/ar.py; guard test_server_and_ar_share_the_positioned_sampler prevents duplicate drift.
 mlx_vlm/server/generation.py::_position_keys  # REVIEWED 2026-09-13 C26: shared implementation imported from generate/ar.py; guard test_server_and_ar_share_the_positioned_sampler prevents duplicate drift.
 mlx_vlm/server/generation.py::_position_seed  # REVIEWED 2026-09-13 C26: shared implementation imported from generate/ar.py; guard test_server_and_ar_share_the_positioned_sampler prevents duplicate drift.
 mlx_vlm/server/generation.py::_sample_one  # REVIEWED 2026-09-13 C26: shared implementation imported from generate/ar.py; guard test_server_and_ar_share_the_positioned_sampler prevents duplicate drift.
@@ -149,10 +148,8 @@ mlx_vlm/tests/test_generate.py::Detokenizer  # C104 unported: helper/fixture of 
 mlx_vlm/tests/test_generate.py::FakeJsonCompiler  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/tests/test_structured.py)
 mlx_vlm/tests/test_generate.py::RecordingProcessor  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/tests/test_structured.py)
 mlx_vlm/tests/test_generate.py::_StopGenerator  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_generate.py::_generation_batch  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_generate.py::_input_shape  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_generate.py::_np_p_less_keep  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/tests/test_sample_utils.py)
-mlx_vlm/tests/test_generate.py::_np_typical_keep  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/tests/test_sample_utils.py)
 mlx_vlm/tests/test_generate.py::apply_template  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_generate.py::clone  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/structured.py,mlx_vlm/tests/test_cache.py,mlx_vlm/tests/test_structured.py)
 mlx_vlm/tests/test_generate.py::compile  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/tests/test_structured.py)
@@ -184,27 +181,18 @@ mlx_vlm/tests/test_generate.py::test_top_p_preserves_tied_maxima_and_dtype  # C1
 mlx_vlm/tests/test_generate.py::test_top_p_sampling_shape  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_generate.py::test_video_sampling_options_are_row_safe_and_not_generation_kwargs  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_generate.py::thinking_processor  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_server.py::_Batch  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_server.py::_Detokenizer  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/tests/test_diffusion_models.py)
 mlx_vlm/tests/test_server.py::_HarmonyResponseTemplateTokenizer  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_server.py::_IdleBatch  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::_apc_budget  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::_assert_chat_and_responses_messages  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::_chat_events  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_server.py::_drain  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_server.py::_enqueue  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::_harmony_processor  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::_normalized  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_server.py::_running  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::_step_tokens  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_server.py::_worker_setup  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::TestResponseGenerator.test_tokenizer_and_budget_criteria_share_lock.criteria  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy [scope-qualified at the v0.7.6 sync]
 mlx_vlm/tests/test_server.py::endpoint_options  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_server.py::fake_initialize  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::finish_request  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/tests/test_apc_settings.py)
 mlx_vlm/tests/test_server.py::test_anthropic_tool_image_payloads_follow_normalized_message_order.image  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/generate/image.py) [scope-qualified at the v0.7.6 sync]
 mlx_vlm/tests/test_server.py::image_part  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_server.py::make_batch  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/tests/test_generate.py)
 mlx_vlm/tests/test_server.py::run_worker  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/tests/test_apc_settings.py)
 mlx_vlm/tests/test_server.py::score  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/turboquant.py)
 mlx_vlm/tests/test_server.py::test_anthropic_image_normalization  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
@@ -239,7 +227,6 @@ mlx_vlm/tests/test_server.py::test_harmony_split_joins_reasoning_channels  # C10
 mlx_vlm/tests/test_server.py::test_image_editing_forwards_model_options  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_image_generation_and_editing  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_incomplete_thinking_markers  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_server.py::test_input_ids  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_interleaved_images_survive_endpoint_templating  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_invalid_apc_values_are_rejected_without_reload  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06) (same name also defined in mlx_vlm/tests/test_apc_settings.py)
 mlx_vlm/tests/test_server.py::test_invalid_tool_choice  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
@@ -342,3 +329,5 @@ mlx_vlm/tests/test_speculative.py::test_load_bundled_qwen_mtp  # C104 unported: 
 mlx_vlm/tests/test_speculative.py::test_load_bundled_qwen_mtp_rejects_missing_weights  # C104 unported: upstream test PASSES against fork (stage-A merge of e182243b, run 2026-10-25)
 mlx_vlm/tests/test_speculative.py::test_load_registered_native_drafter  # C104 unported: upstream test PASSES against fork (stage-A merge of e182243b, run 2026-10-25)
 mlx_vlm/tests/test_speculative.py::test_standalone_drafter_with_mtp_backbone  # C104 unported: upstream test PASSES against fork (stage-A merge of e182243b, run 2026-10-25)
+mlx_vlm/server/generation.py::_apply_filters  # C26: implemented on the shared positioned sampler in generate/ar.py.
+mlx_vlm/tests/test_server.py::test_run_mixes_resumable_and_ordinary_requests_in_one_batch  # Ordinary requests keep their existing engine. test_run_schedules_resumable_and_ordinary_requests tests both cohorts on the same worker.

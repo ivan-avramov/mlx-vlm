@@ -91,6 +91,9 @@
 # tests/test_dropped_upstream_guards.py::TestGenArgsUnion, each verified to fail
 # when its hunk is removed.
 
+# --- mlx_vlm/server/reranking.py
+mlx_vlm/server/reranking.py::_input_ids  # FORK: a71439f6 dropped it when upstream split prompt encoding. The fork's whole-prompt _score_text_batch and _token_id use it for wrapped and array tokenizer results; test_text_prompt_built_without_chat_template and TestReranking.test_input_ids_accept_tokenizer_return_types verify both contracts.
+
 # --- mlx_vlm/server/generation.py
 # RESOLVED 2026-08-10: 29b6c00b (#1508) restored, and _generate_masked_diffusion plus
 # its nested flush/on_block DELETED as stale. The conclusive test from AGENTS.md:

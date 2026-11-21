@@ -388,15 +388,15 @@ class TestExclusionsFileParsing:
         with pytest.raises(SystemExit):
             cur.load_exclusions()
 
-    def test_the_repo_baseline_is_the_seven_reviewed_divergences(self, cur):
+    def test_the_repo_baseline_is_the_ten_reviewed_divergences(self, cur):
         """Pins the baseline, like the other audits' tests do.
 
         Five entries cover fork API replacements (`generation_stream` three
         times, `_check_configured_context_budget`, and `server/app.py::
         load_processor`, the mistral3 text-only embedding loader's replacement
         of that import); a sixth retires the attention mixin's storage constant
-        now owned by concrete cache classes. The seventh is MTP's transactional
-        emission with caller-owned thinking criteria. Any new entry requires review.
+        now owned by concrete cache classes. Four sampling filters now resolve through
+        the shared positioned sampler. Any new entry requires review.
         """
         # Fork: 2026-10-06 audit baseline adds C104 entries -- test-file imports used only
         # by upstream tests the fork-owned copies do not carry. They stay confined to
@@ -418,12 +418,25 @@ class TestExclusionsFileParsing:
             assert symbol in found, (path, symbol, "excused but not missing")
         parsed = [e for e in parsed if e not in c104]
 
-        assert len(parsed) == 7
+        assert len(parsed) == 10
         assert all(reason.startswith("REVIEWED:") for _p, _s, reason in parsed)
-        mtp_entry = ("mlx_vlm/speculative/mtp.py", "_apply_thinking_budget")
-        assert sum((path, symbol) == mtp_entry for path, symbol, _ in parsed) == 1
+        shared_filters = {
+            ("mlx_vlm/server/generation.py", symbol)
+            for symbol in (
+                "apply_p_less",
+                "apply_top_n_sigma",
+                "apply_top_p",
+                "apply_typical_p",
+            )
+        }
+        moved = [
+            (path, symbol)
+            for path, symbol, _ in parsed
+            if (path, symbol) in shared_filters
+        ]
+        assert len(moved) == 4 and set(moved) == shared_filters
         symbols = sorted(
-            symbol for path, symbol, _ in parsed if (path, symbol) != mtp_entry
+            symbol for path, symbol, _ in parsed if (path, symbol) not in shared_filters
         )
         assert symbols == [
             "_TurboQuantAttentionMixin::cache_step",

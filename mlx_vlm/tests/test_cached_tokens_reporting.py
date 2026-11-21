@@ -457,21 +457,40 @@ class TestEveryStreamingTokenSiteIsAccountedFor:
         """No speculative bypass may silently inherit the old zero-reuse default."""
         source = Path(server_generation.__file__).read_text()
         tree = ast.parse(source)
-        methods = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
-        assert "_run_speculative" not in methods
-        calls = [n for n in ast.walk(methods["_run_impl"]) if isinstance(n, ast.Call)]
-        batch_calls = [
+        (generator,) = (
             n
-            for n in calls
-            if isinstance(n.func, ast.Name) and n.func.id == "BatchGenerator"
-        ]
-        assert len(batch_calls) == 1
-        assert {"draft_model", "draft_kind"} <= {
-            kw.arg for kw in batch_calls[0].keywords
-        }
-        assert any(
-            isinstance(n.func, ast.Attribute) and n.func.attr == "_step" for n in calls
+            for n in tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "ResponseGenerator"
         )
+        methods = {n.name: n for n in generator.body if isinstance(n, ast.FunctionDef)}
+        assert "_run_speculative" not in methods
+        batch_calls = [
+            (method.name, call)
+            for method in methods.values()
+            for call in ast.walk(method)
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "BatchGenerator"
+        ]
+        assert [owner for owner, _ in batch_calls] == ["_start_batch_request"]
+        assert {"draft_model", "draft_kind"} <= {
+            kw.arg for kw in batch_calls[0][1].keywords
+        }
+
+        def self_calls(method):
+            return [
+                call.func.attr
+                for call in ast.walk(methods[method])
+                if isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name)
+                and call.func.value.id == "self"
+            ]
+
+        worker = self_calls("_run_impl")
+        assert worker.count("_start_batch_request") == 2  # Ordinary and continuation.
+        assert worker.count("_step") == worker.count("_step_group") == 1
+        assert self_calls("_step_group").count("_step") == 1
 
 
 class TestTheContinuousBatchingPathAlreadyCarriedIt:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import faulthandler
 import importlib
 import inspect
 import itertools  # Fork: seed-corpus product in the MoE precision test
@@ -10,13 +11,15 @@ import json
 import logging
 import math
 import os
-import random  # Fork: ring test ports drawn below the ephemeral range (P503)
+import secrets
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import textwrap
+import time
 import unittest
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
@@ -2971,20 +2974,51 @@ def _make_distributed_test_model(family, dtype):
 
 
 def _distributed_model_worker(family, dtype_name):
+    # Report a stalled rank when the CI run is cancelled, without a time limit.
+    faulthandler.register(signal.SIGTERM, chain=True)
+
+    def stage(name):
+        print(
+            f"[rank {os.environ.get('MLX_RANK')}] {name}", file=sys.stderr, flush=True
+        )
+
+    stage("initializing ring")
     group = mx.distributed.init(strict=True, backend="ring")
+    barrier_dir = Path(os.environ["MLX_TEST_BARRIER_DIR"])
+
+    def host_barrier(name):
+        # All test ranks share this directory. Waiting here must not enqueue
+        # MLX work: even a CPU collective can stall a peer's shared-GPU work.
+        (barrier_dir / f"{name}-{group.rank()}").touch()
+        while any(
+            not (barrier_dir / f"{name}-{rank}").exists()
+            for rank in range(group.size())
+        ):
+            time.sleep(0.001)
+
     options = TINY_MODELS[family]["distributed"]
     dtype = getattr(mx, dtype_name)
-    mx.random.seed(19)
-    reference = _make_distributed_test_model(family, dtype)
-    mx.eval(reference.parameters())
-    weights = dict(tree_flatten(reference.parameters()))
-    sharded = _make_distributed_test_model(family, dtype)
-    sharded.load_weights(list(weights.items()), strict=True)
-    sharded.shard(group)
-    if error := options.get("reshard_error"):
-        with pytest.raises(ValueError, match=error):
+    # These local ranks share one GPU. Initialize them in order so weight
+    # evaluation/compilation does not race another rank's first GPU work.
+    # The distributed forward passes below still run concurrently.
+    for rank in range(group.size()):
+        if group.rank() == rank:
+            stage("building models")
+            mx.random.seed(19)
+            reference = _make_distributed_test_model(family, dtype)
+            stage("evaluating reference weights")
+            mx.eval(reference.parameters())
+            weights = dict(tree_flatten(reference.parameters()))
+            sharded = _make_distributed_test_model(family, dtype)
+            sharded.load_weights(list(weights.items()), strict=True)
             sharded.shard(group)
-    mx.eval(sharded.parameters())
+            if error := options.get("reshard_error"):
+                with pytest.raises(ValueError, match=error):
+                    sharded.shard(group)
+            stage("evaluating sharded weights")
+            mx.eval(sharded.parameters())
+            stage("models ready")
+        host_barrier(f"models-ready-{rank}")
     local_weights = dict(tree_flatten(sharded.parameters()))
     for pattern in options["sharded_weights"]:
         names = [name for name in weights if fnmatchcase(name, pattern)]
@@ -3003,17 +3037,19 @@ def _distributed_model_worker(family, dtype_name):
         for step, tokens in enumerate(
             ([1, 7, 9, 3, 11, 15, 2, 6, 8, 10, 12, 14], [13], [17], [19], [2, 4, 6])
         ):
+            stage(f"batch={batch} step={step} reference")
             ids = mx.array(
                 [[(t + row) % vocab_size for t in tokens] for row in range(batch)]
             )
             expected = reference(ids, cache=expected_cache).logits
             mx.eval(expected)
-            # Finish independent reference work on every rank before queuing
-            # distributed work on the shared GPU. Keep test-only collectives
-            # on the CPU so a faster rank cannot block another rank's GPU work.
-            mx.distributed.all_sum(mx.array(0), group=group, stream=mx.cpu).item()
+            stage(f"batch={batch} step={step} barrier")
+            host_barrier(f"reference-{batch}-{step}")
+            stage(f"batch={batch} step={step} sharded")
             actual = sharded(ids, cache=actual_cache).logits
             mx.eval(actual)
+            host_barrier(f"actual-{batch}-{step}")
+            stage(f"batch={batch} step={step} gather")
             gathered = mx.distributed.all_gather(actual, group=group, stream=mx.cpu)
             mx.eval(gathered)
             ranks_agree = all(
@@ -3033,6 +3069,7 @@ def _distributed_model_worker(family, dtype_name):
                     ).item(),
                 )
             )
+    host_barrier("checks")
     passed = mx.distributed.all_sum(
         mx.array(int(all(r["passed"] and r["ranks_agree"] for r in records))),
         group=group,
@@ -3043,6 +3080,7 @@ def _distributed_model_worker(family, dtype_name):
         flush=True,
     )
     assert passed == group.size(), records
+    stage("completed")
 
 
 _EPHEMERAL_FIRST = 49152  # Fork: (P503) IANA dynamic range start (macOS net.inet.ip.portrange.first; Linux starts higher)
@@ -3050,19 +3088,15 @@ _EPHEMERAL_FIRST = 49152  # Fork: (P503) IANA dynamic range start (macOS net.ine
 
 def _run_distributed_model_test(family, dtype, world_size):
     repo = Path(__file__).resolve().parents[2]
-    # The ring launcher needs one consecutive port per rank. Probe the entire
-    # range while holding the sockets so a four-rank case cannot reuse a port.
-    # Fork: (P503) never start in the OS ephemeral range (bind(0) picks from it): the
-    # ranks' own outgoing connections draw source ports from that range and can take a
-    # later rank's listening port between the probe and the launch (EADDRINUSE, 48).
-    rng = random.Random()
+    # Select a whole block outside the ephemeral range. Binding only the first
+    # port to zero leaves the allocator free to hand the remaining ports to a
+    # concurrent launch or an outgoing ring connection.
     for _ in range(100):
         with ExitStack() as stack:
             sockets = [stack.enter_context(socket.socket()) for _ in range(world_size)]
-            port = rng.randrange(20000, _EPHEMERAL_FIRST - world_size)
+            port = 10000 + world_size * secrets.randbelow((30000 - 10000) // world_size)
             try:
-                sockets[0].bind(("127.0.0.1", port))
-                for rank, sock in enumerate(sockets[1:], 1):
+                for rank, sock in enumerate(sockets):
                     sock.bind(("127.0.0.1", port + rank))
             except OSError:
                 continue
@@ -3089,23 +3123,19 @@ def _run_distributed_model_test(family, dtype, world_size):
         family,
         dtype,
     ]
-    process = subprocess.Popen(
-        command,
-        cwd=repo,
-        env=dict(os.environ, PYTHONPATH=str(repo)),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        output, _ = process.communicate(timeout=180)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        output, _ = process.communicate()
-        pytest.fail(
-            f"Distributed test timed out: {family}/{dtype}/{world_size}\n{output}"
+    with tempfile.TemporaryDirectory(prefix="mlx-vlm-distributed-") as barrier_dir:
+        process = subprocess.Popen(
+            command,
+            cwd=repo,
+            env=dict(
+                os.environ,
+                PYTHONPATH=str(repo),
+                MLX_TEST_BARRIER_DIR=barrier_dir,
+            ),
+            stdout=subprocess.PIPE,
+            text=True,
         )
+        output, _ = process.communicate()
     assert process.returncode == 0, output
     records = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
     assert len(records) == world_size, output
@@ -5266,6 +5296,103 @@ class TestUnlimitedOCR2Dash:
         page = [self.PAGE] + [self.IMAGE] * 6
         return [1, 2, 3] + page * 3 + [4, 5, 6, 2, 3]
 
+    @pytest.mark.parametrize("disk", [False, True])
+    def test_apc_reuses_dash_checkpoint_during_generation(
+        self, tmp_path, disk, monkeypatch
+    ):
+        from mlx_vlm.apc import APCManager, DiskBlockStore
+        from mlx_vlm.generate.ar import BatchGenerator
+        from mlx_vlm.utils import StoppingCriteria
+
+        model = self.language_model()
+        ids = self.prompt()
+        processor = NS(stopping_criteria=StoppingCriteria([]))
+        manager = APCManager(
+            num_blocks=16,
+            block_size=8,
+            disk=DiskBlockStore(tmp_path, namespace="dash") if disk else None,
+            overrides={"memory_max_gb": 1 / 1024, "memory_reserve_gb": 0},
+        )
+        # Exercise checkpoint reuse within 1 MiB, independently of other CI
+        # workers' RAM use. Memory-pressure admission is covered in test_cache.
+        monkeypatch.setattr(manager, "_memory_headroom", lambda: 1 << 20)
+        monkeypatch.setattr(manager, "_disk_min_free_ram_bytes", 0)
+        if disk:
+            manager._exact_cache_max = 0
+
+        def generate(tokens, apc):
+            # Production supplies the full prompt for page bookkeeping before
+            # prefill; the cached prefix may precede a new, longer text suffix.
+            model._prompt_ids = mx.array([tokens])
+            embeds = model.model.embed_tokens(mx.array([tokens]))
+            runner = BatchGenerator(
+                model,
+                processor,
+                max_tokens=6,
+                prefill_batch_size=1,
+                completion_batch_size=1,
+                prefill_step_size=8,
+                apc_manager=apc,
+                manage_wired_limit=False,
+            )
+            try:
+                assert (runner.apc is not None) == (apc is not None)
+                # Same document/media identity; text tokens are hashed separately.
+                runner.insert(
+                    [tokens],
+                    prompt_kwargs=[
+                        {
+                            "inputs_embeds": embeds,
+                            "_apc_semantic_hash": 42,
+                        }
+                    ],
+                )
+                output = []
+                for _ in range(40):
+                    _, results = runner.next()
+                    output.extend(result.token for result in results)
+                    if len(output) == 6:
+                        break
+                assert len(output) == 6
+                return output
+            finally:
+                runner.close()
+
+        try:
+            expected = generate(ids, None)
+            assert generate(ids, manager) == expected
+            assert generate(ids, manager) == expected
+            assert manager.stats.restored_tokens == len(ids) - 1
+            extended = ids + [2, 3, 4]
+            assert generate(extended, manager) == generate(extended, None)
+            assert manager.stats.restored_tokens >= 2 * (len(ids) - 1)
+            if disk:
+                assert manager.stats.disk_hits >= 2
+        finally:
+            manager.close()
+
+    @pytest.mark.parametrize("bits", [None, 4])
+    def test_dash_snapshot_continues_decode(self, bits):
+        from mlx_vlm.apc import snapshot_prompt_cache_row
+
+        model = self.language_model(hidden_size=64 if bits else 16)
+        ids = mx.array([self.prompt()])
+        model._prompt_ids = ids
+        cache = model.make_cache()
+        model(ids, cache=cache)
+        if bits:
+            cache = [c.to_quantized(group_size=32, bits=bits) for c in cache]
+        # Stop after crossing a page marker and during an incomplete block.
+        for token in (self.PAGE, 4, 5):
+            mx.eval(model(mx.array([[token]]), cache=cache).logits)
+        restored = snapshot_prompt_cache_row(cache)
+        assert all(a is not b for a, b in zip(cache, restored))
+        for token in (6, self.PAGE, 3, 2):
+            expected = model(mx.array([[token]]), cache=cache).logits
+            actual = model(mx.array([[token]]), cache=restored).logits
+            assert mx.allclose(actual, expected, atol=1e-5, rtol=1e-5).item()
+        assert all(c.dash_state is restored[0].dash_state for c in restored)
+
     @pytest.mark.parametrize("bits", [None, 4, 8])
     @pytest.mark.parametrize("heads", [2, 4])
     def test_decode_gather_matches_dense_mask(self, bits, heads):
@@ -6183,3 +6310,71 @@ def test_lfm3_omni_quantized_checkpoint_roundtrip(tmp_path, lfm3_omni):
     restored = load_model(tmp_path)
     actual = restored(ids, **kwargs).logits
     np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+
+class TestEncoderActivations:
+    """Checkpoint activation names select the matching values and gradients."""
+
+    @staticmethod
+    def _layer(family, hidden_act):
+        module = importlib.import_module(f"mlx_vlm.models.{family}.{family}")
+        config = module.ModelConfig(
+            model_type=family,
+            vocab_size=8,
+            hidden_size=4,
+            num_hidden_layers=1,
+            num_attention_heads=1,
+            intermediate_size=4,
+            max_position_embeddings=16,
+            hidden_act=hidden_act,
+        )
+        name = "BertIntermediate" if family == "bert" else "XLMRobertaIntermediate"
+        return getattr(module, name)(config)
+
+    @staticmethod
+    def _reference(value, name):
+        if name == "relu":
+            return max(0.0, value), float(value > 0)
+        if name == "silu":
+            sigmoid = 1.0 / (1.0 + math.exp(-value))
+            return value * sigmoid, sigmoid + value * sigmoid * (1.0 - sigmoid)
+        if name == "gelu_new":
+            scale = math.sqrt(2.0 / math.pi)
+            inner = scale * (value + 0.044715 * value**3)
+            tangent = math.tanh(inner)
+            return (
+                0.5 * value * (1.0 + tangent),
+                0.5 * (1.0 + tangent)
+                + 0.5
+                * value
+                * (1.0 - tangent**2)
+                * scale
+                * (1.0 + 3 * 0.044715 * value**2),
+            )
+        cdf = 0.5 * (1.0 + math.erf(value / math.sqrt(2.0)))
+        pdf = math.exp(-0.5 * value**2) / math.sqrt(2.0 * math.pi)
+        return value * cdf, cdf + value * pdf
+
+    @pytest.mark.parametrize("hidden_act", ["gelu", "relu", "silu", "gelu_new"])
+    @pytest.mark.parametrize("family", ["bert", "xlm_roberta"])
+    def test_configured_activation(self, family, hidden_act):
+        layer = self._layer(family, hidden_act)
+        layer.dense.weight = mx.eye(4)
+        layer.dense.bias = mx.zeros(4)
+        values = [-2.0, -0.5, 0.5, 2.0]
+        inputs = mx.array([values])
+        expected, expected_gradient = zip(
+            *[self._reference(value, hidden_act) for value in values]
+        )
+        output = layer(inputs)
+        gradient = mx.grad(lambda x: mx.sum(layer(x)))(inputs)
+        mx.eval(output, gradient)
+        np.testing.assert_allclose(np.asarray(output), [expected], rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(
+            np.asarray(gradient), [expected_gradient], rtol=1e-5, atol=1e-6
+        )
+
+    @pytest.mark.parametrize("family", ["bert", "xlm_roberta"])
+    def test_unknown_activation_is_rejected(self, family):
+        with pytest.raises(ValueError, match="not-an-activation"):
+            self._layer(family, "not-an-activation")

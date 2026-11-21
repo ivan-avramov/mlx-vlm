@@ -1248,45 +1248,58 @@ class TestServerGenerationLogging:
         ), "from_metrics must prefer the instantaneous rate over generation_tps"
 
     def test_every_logging_helper_is_called_as_often_as_upstream(self):
-        """A *second* dropped call site is invisible to `check_dead_helpers.py`.
-
-        That check is per-symbol, so one caller satisfies it forever. It is how
-        `8422ece8` read as closed twice while `commit_prefix_blocks` and
-        `apc_lookup_plan` still had a missing call site each. These five helpers are
-        wired into the fork's own rewritten GPU worker loops (`_run`, `_step`,
-        `_run_speculative`, `_run_diffusion`), so they are exactly the shape that
-        goes missing in a resolution — count them against upstream directly.
-        """
-        import re
+        """Guard each worker call site, including the fork's separate cached route."""
+        import ast
         import subprocess
+        from collections import Counter
+        from pathlib import Path
 
-        helpers = (
+        helpers = {
             "_log_prefill_started",
             "_log_prefill_progress",
             "_log_prefill_completed",
             "_log_decode_progress",
             "_request_log_id",
+        }
+
+        def sites(source):
+            (generator,) = (
+                node
+                for node in ast.parse(source).body
+                if isinstance(node, ast.ClassDef) and node.name == "ResponseGenerator"
+            )
+            return Counter(
+                (method.name, call.func.attr)
+                for method in generator.body
+                if isinstance(method, ast.FunctionDef)
+                for call in ast.walk(method)
+                if isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name)
+                and call.func.value.id == "self"
+                and call.func.attr in helpers
+            )
+
+        sync_ref = Path(_repo_root(), ".upstream-sync-ref").read_text()
+        ref = next(
+            line.split("#", 1)[0].strip()
+            for line in sync_ref.splitlines()
+            if line.split("#", 1)[0].strip()
         )
-        ours = open(_generation_path()).read()
         upstream = subprocess.run(
-            ["git", "show", "upstream/main:mlx_vlm/server/generation.py"],
+            ["git", "show", f"{ref}:mlx_vlm/server/generation.py"],
             capture_output=True,
             text=True,
             cwd=_repo_root(),
         ).stdout
         if not upstream:
-            import pytest
+            pytest.skip(f"upstream sync ref {ref} unavailable")
 
-            pytest.skip("upstream/main not fetched")
-
-        for helper in helpers:
-            pattern = re.compile(rf"self\.{helper}\(")
-            mine = len(pattern.findall(ours))
-            theirs = len(pattern.findall(upstream))
-            assert mine == theirs, (
-                f"{helper}: {mine} call site(s) here vs {theirs} upstream — "
-                "a dropped call site the per-symbol check cannot see"
-            )
+        # The ordinary dispatch logs before choosing the cached or batched backend.
+        expected = sites(upstream) + Counter({("_run_impl", "_log_prefill_started"): 1})
+        actual = sites(Path(_generation_path()).read_text())
+        missing, extra = expected - actual, actual - expected
+        assert actual == expected, f"Missing sites: {missing}. Extra sites: {extra}."
 
     def test_every_log_message_literal_appears_as_often_as_upstream(self):
         """The sibling guard above counts HELPERS, and that is why it missed two.

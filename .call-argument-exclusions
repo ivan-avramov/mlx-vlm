@@ -93,3 +93,7 @@ mlx_vlm/tests/test_server.py::_sse_events::split  # C104 fork-owned test copy: t
 mlx_vlm/tests/test_server.py::test_response_generator_diffusion_forwards_generation_options::dict  # C104 fork-owned test copy: test-only call differs from upstream's rewritten test body
 mlx_vlm/tests/test_server.py::TestResponseGenerator::NS  # C104 fork-owned test copy: test-only call differs from upstream's rewritten test body (v0.7.6 sync)
 mlx_vlm/server/schemas.py::ChatRequest::Field  # REVIEWED 2026-10-06 (v0.7.6 sync, cold review): ChatRequest.context_management is deliberately Optional[Any] with no Field(max_length=1); validation (incl. max one entry) moves to the endpoint behind MLX_VLM_CHAT_COMPACTION (request_normalization.validate_chat_context_management)
+mlx_vlm/server/continuation.py::start_generation::generate  # The ordinary worker still receives args as its fourth positional argument and the original cache keywords.
+mlx_vlm/server/generation.py::ResponseGenerator::insert  # resumable enters kwargs only for an explicit continuation. Ordinary calls keep their existing insert shape.
+mlx_vlm/tests/test_server.py::TestReranking::ones  # C104: the retained reranker fixture uses default dtype; the new full-prompt fixture is a separate test.
+mlx_vlm/tests/test_server.py::TestReranking::range  # C104: the retained reranker fixture uses an implicit zero start; the new full-prompt fixture is a separate test.
