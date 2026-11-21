@@ -476,6 +476,7 @@ def loader(monkeypatch, ta):
             adapter_path=None,
             draft_kind_override=override,
             draft_model_path=None,
+            _effective_draft_block_size=lambda: None,
             apc_manager=None,
             kv_bits=kv_bits,
             kv_quant_scheme="turboquant",

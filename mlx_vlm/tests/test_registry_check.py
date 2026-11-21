@@ -388,16 +388,8 @@ class TestExclusionsFileParsing:
         with pytest.raises(SystemExit):
             cur.load_exclusions()
 
-    def test_the_repo_baseline_is_the_ten_reviewed_divergences(self, cur):
-        """Pins the baseline, like the other audits' tests do.
-
-        Five entries cover fork API replacements (`generation_stream` three
-        times, `_check_configured_context_budget`, and `server/app.py::
-        load_processor`, the mistral3 text-only embedding loader's replacement
-        of that import); a sixth retires the attention mixin's storage constant
-        now owned by concrete cache classes. Four sampling filters now resolve through
-        the shared positioned sampler. Any new entry requires review.
-        """
+    def test_the_repo_baseline_pins_the_reviewed_divergences(self, cur):
+        """Pin the particular reviewed runtime differences and live C104 gaps."""
         # Fork: 2026-10-06 audit baseline adds C104 entries -- test-file imports used only
         # by upstream tests the fork-owned copies do not carry. They stay confined to
         # test files and carry a `REVIEWED: C104` reason; the runtime ones are pinned.
@@ -418,31 +410,25 @@ class TestExclusionsFileParsing:
             assert symbol in found, (path, symbol, "excused but not missing")
         parsed = [e for e in parsed if e not in c104]
 
-        assert len(parsed) == 10
-        assert all(reason.startswith("REVIEWED:") for _p, _s, reason in parsed)
-        shared_filters = {
-            ("mlx_vlm/server/generation.py", symbol)
-            for symbol in (
-                "apply_p_less",
-                "apply_top_n_sigma",
-                "apply_top_p",
-                "apply_typical_p",
-            )
+        expected = {
+            ("mlx_vlm/generate/__init__.py", "generation_stream"),
+            ("mlx_vlm/generate/ar.py", "generation_stream"),
+            ("mlx_vlm/generate/audio.py", "generation_stream"),
+            ("mlx_vlm/generate/diffusion.py", "generation_stream"),
+            ("mlx_vlm/generate/dispatch.py", "generation_stream"),
+            ("mlx_vlm/models/quantized_verifier.py", "native_affine_batch_linear"),
+            ("mlx_vlm/server/__init__.py", "_check_configured_context_budget"),
+            ("mlx_vlm/server/app.py", "load_processor"),
+            ("mlx_vlm/server/generation.py", "apply_p_less"),
+            ("mlx_vlm/server/generation.py", "apply_top_n_sigma"),
+            ("mlx_vlm/server/generation.py", "apply_top_p"),
+            ("mlx_vlm/server/generation.py", "apply_typical_p"),
+            ("mlx_vlm/server/generation.py", "generation_stream"),
+            ("mlx_vlm/speculative/dflash.py", "generation_stream"),
+            ("mlx_vlm/speculative/eagle3.py", "generation_stream"),
+            ("mlx_vlm/speculative/mtp.py", "generation_stream"),
+            ("mlx_vlm/turboquant.py", "_TurboQuantAttentionMixin::cache_step"),
         }
-        moved = [
-            (path, symbol)
-            for path, symbol, _ in parsed
-            if (path, symbol) in shared_filters
-        ]
-        assert len(moved) == 4 and set(moved) == shared_filters
-        symbols = sorted(
-            symbol for path, symbol, _ in parsed if (path, symbol) not in shared_filters
-        )
-        assert symbols == [
-            "_TurboQuantAttentionMixin::cache_step",
-            "_check_configured_context_budget",
-            "generation_stream",
-            "generation_stream",
-            "generation_stream",
-            "load_processor",
-        ]
+        assert len(parsed) == len(expected)
+        assert all(reason.startswith("REVIEWED:") for _path, _symbol, reason in parsed)
+        assert {(path, symbol) for path, symbol, _reason in parsed} == expected

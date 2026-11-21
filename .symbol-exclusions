@@ -182,7 +182,6 @@ mlx_vlm/tests/test_generate.py::test_top_p_sampling_shape  # C104 unported: upst
 mlx_vlm/tests/test_generate.py::test_video_sampling_options_are_row_safe_and_not_generation_kwargs  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_generate.py::thinking_processor  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::_HarmonyResponseTemplateTokenizer  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_server.py::_apc_budget  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::_assert_chat_and_responses_messages  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::_chat_events  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::_harmony_processor  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
@@ -201,7 +200,6 @@ mlx_vlm/tests/test_server.py::test_anthropic_system_normalization  # C104 unport
 mlx_vlm/tests/test_server.py::test_anthropic_tool_image_payloads_follow_normalized_message_order  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_anthropic_tool_result_normalization  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_anthropic_unfinished_call_matches_stream  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_server.py::test_apc_patch_reaches_next_model_request  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06) (same name also defined in mlx_vlm/tests/test_apc_settings.py)
 mlx_vlm/tests/test_server.py::test_apc_zero_null_and_replace_override_environment  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06) (same name also defined in mlx_vlm/tests/test_apc_settings.py)
 mlx_vlm/tests/test_server.py::test_assistant_reasoning_normalization  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_attach_harmony_template  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
@@ -240,7 +238,6 @@ mlx_vlm/tests/test_server.py::test_mutable_images_have_distinct_semantic_hashes 
 mlx_vlm/tests/test_server.py::test_new_sampler_recreates_idle_batch  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_normalization  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_packaged_template  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_server.py::test_prefill_progress_logging  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_queue_timeout_settings  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_response_format_schema  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_response_template_thinking_stream  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
@@ -255,7 +252,6 @@ mlx_vlm/tests/test_server.py::test_structured_processors_wait_for_thinking  # C1
 mlx_vlm/tests/test_server.py::test_temperature_clamp_reaches_batch_sampler  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_thinking_stream_markers  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_thinking_text  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_server.py::test_token_queue_timeout  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_tokenizer_and_budget_criteria_share_lock  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_tool_choice  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_unknown_function_output_blocks_remain_text  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
@@ -264,65 +260,33 @@ mlx_vlm/tests/test_server.py::work  # C104 unported: helper/fixture of upstream 
 mlx_vlm/tests/test_speculative.py::Backbone  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/models/rt_detr_v2/vision.py)
 mlx_vlm/tests/test_speculative.py::Target  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_speculative.py::bf16_parameters  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_speculative.py::compare  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_speculative.py::draft  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_speculative.py::fail  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/tests/test_prealloc_retire_trim.py,mlx_vlm/tests/test_prompt_cache_lifetime.py,mlx_vlm/tests/test_speculative_transactions.py,mlx_vlm/tests/test_turboquant.py,mlx_vlm/tests/test_turboquant_rht_value_kernels.py)
 mlx_vlm/tests/test_speculative.py::formats  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_speculative.py::test_argmax_fallback_does_not_append_twice.forward  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/models/bonsai/klein_fast/blocks.py,mlx_vlm/models/bonsai/klein_fast/megakernel.py,mlx_vlm/tests/test_image_generation_models.py,mlx_vlm/tests/test_speculative_transactions.py) [scope-qualified at the v0.7.6 sync]
-mlx_vlm/tests/test_speculative.py::test_chunked_verification_failure_restores_initial_cache.forward  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/models/bonsai/klein_fast/blocks.py,mlx_vlm/models/bonsai/klein_fast/megakernel.py,mlx_vlm/tests/test_image_generation_models.py,mlx_vlm/tests/test_speculative_transactions.py) [scope-qualified at the v0.7.6 sync]
 mlx_vlm/tests/test_speculative.py::native_speculative_checkpoint  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_speculative.py::sample  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/models/minimax_h3/audio_vae.py,mlx_vlm/models/minimax_h3/visual_vae.py,mlx_vlm/models/sam3d_objects/pipeline.py,mlx_vlm/tests/test_audio_models.py,mlx_vlm/tests/test_cache.py)
-mlx_vlm/tests/test_speculative.py::sampling_spies  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_speculative.py::set_shared  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_speculative.py::split_checkpoint  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_speculative.py::test_acceptance_walk_and_budgets  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_adaptive_block_policy  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_argmax_fallback_does_not_append_twice  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_batch_sampling_policy  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_batched_drafter_commit_and_filter  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_checkpoint_routing_and_validation  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_chunked_prefill_retains_all_drafter_features  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_chunked_verification_failure_restores_initial_cache  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_deepseek_dspark_split_load_and_draft  # C104 unported: upstream test PASSES against fork (body changed upstream in this sync; re-verified vs 4623cf9d, run 2026-10-25)
 mlx_vlm/tests/test_speculative.py::test_deferred_acceptance  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_drafter_masks  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_dspark_samples_correct_proposal_positions  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_eagle3_draft_replay  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_eagle_hot_verifier_includes_eos  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_filter_batch_keeps_padding_and_positions  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_fused_projection_parity  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_gemma_dspark_contract_and_attention  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_generation_and_request_reset  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_glm_mtp_native_weight_fusion  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_glm_rejection_restores_draft_pool  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_laguna_checkpoint_contract  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_laguna_rollback_and_feature_capture  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_lfm_ragged_rollback_matches_committed_prefixes  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_local_mask_tracks_cache_width  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_minimax_index_cache_rollback  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_mixed_positions_keep_shared_kv_and_round_aligned  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_mtp_generation  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_native_checkpoint_layouts  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_quantized_cache_rollback  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_quantized_linear_and_argmax  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_quantized_moe_hyperconnection  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_qwen_quantized_cache_ragged_rollback  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_rotating_cache_commit_abort  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_rotating_ragged_commit_masks_rejected_tokens  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_round_commit_close_and_abort  # C104 unported: upstream test passes against fork 664c2ead (run 2026-10-06) except its 3 `mtp` parametrizations, which fail BY DESIGN since P369 F12 (batched MTP decoding refused; re-verified 2026-10-25 vs e182243b)
 mlx_vlm/tests/test_speculative.py::test_sampler_rng_isolation  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_shared_kv_metadata_and_rotating_prompt_cache  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_shared_kv_padding  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_single_mtp_sampling_stops_at_rejection  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_sparse_logits  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_speculative_dispatch_errors_and_hidden_state  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_speculative_lifetime_counters_survive_reset  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06) (same name also defined in mlx_vlm/tests/test_server.py)
 mlx_vlm/tests/test_speculative.py::test_split_and_requantize_checkpoint  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_temporal_cache_boundaries_and_failed_transactions  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_temporal_layers_commit_each_row_prefix  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_verify_commit_matches_decode  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_wide_quantized_verifier  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_speculative.py::test_verify_commit_matches_decode.verify  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/models/qwen3_5/speculative_verifier.py) [scope-qualified at the v0.7.6 sync]
 mlx_vlm/tests/test_speculative.py::test_bundled_qwen_mtp_kind_and_standalone_loading  # C104 unported: upstream test PASSES against fork (stage-A merge of e182243b, run 2026-10-25)
 mlx_vlm/tests/test_speculative.py::test_custom_drafter_with_mtp_backbone  # C104 unported: upstream test PASSES against fork (stage-A merge of e182243b, run 2026-10-25)
 mlx_vlm/tests/test_speculative.py::test_load_bundled_qwen_mtp  # C104 unported: upstream test PASSES against fork (stage-A merge of e182243b, run 2026-10-25)
@@ -331,3 +295,8 @@ mlx_vlm/tests/test_speculative.py::test_load_registered_native_drafter  # C104 u
 mlx_vlm/tests/test_speculative.py::test_standalone_drafter_with_mtp_backbone  # C104 unported: upstream test PASSES against fork (stage-A merge of e182243b, run 2026-10-25)
 mlx_vlm/server/generation.py::_apply_filters  # C26: implemented on the shared positioned sampler in generate/ar.py.
 mlx_vlm/tests/test_server.py::test_run_mixes_resumable_and_ordinary_requests_in_one_batch  # Ordinary requests keep their existing engine. test_run_schedules_resumable_and_ordinary_requests tests both cohorts on the same worker.
+
+# cad00fff readiness adaptation: the router observes primary preload completion or startup failure.
+mlx_vlm/tests/test_server.py::test_startup_preload_serves_progress_and_recovers  # REVIEWED: test_primary_preload_holds_readiness_and_fails_startup exercises progress with lifespans gated and preserves primary failure propagation
+mlx_vlm/tests/test_server.py::finished  # REVIEWED: awaiting lifespan entry or its exception replaces polling the preload task from a ready listener
+mlx_vlm/tests/test_server.py::wait_for_preloads  # REVIEWED: optional preloads finish before lifespan entry returns, and the test now asserts their error in the HTTP response

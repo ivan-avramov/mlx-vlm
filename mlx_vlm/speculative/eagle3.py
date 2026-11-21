@@ -3,15 +3,15 @@ from typing import Any, Callable, Generator, List, Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
+from .._generation_stream import generation_stream_scope  # Fork: active worker stream
 from .cache_state import abort_speculative_round, commit_speculative_round
-from .common import (
+from .common import (  # Fork: use the active stream scope above.
     _apply_thinking_budget,
     _batch_cache_left_padding,
     _filter_rope_deltas,
     _record_speculative_round,
     _requires_uniform_batch_acceptance,
     _SpeculativeSamplerRNG,
-    generation_stream,
 )
 
 
@@ -427,7 +427,7 @@ def _eagle3_rounds(
 
         gdn_states = None
         try:
-            with mx.stream(generation_stream):
+            with generation_stream_scope():  # Fork: share the active generation stream.
                 verify_input = mx.concatenate(
                     [mx.array([[b]], dtype=token_dtype), draft_tokens],
                     axis=1,
@@ -479,7 +479,7 @@ def _eagle3_rounds(
             hidden = verify_hidden[:, accepted : accepted + 1, :]
             b = new_tokens[-1] if new_tokens else b
 
-            with mx.stream(generation_stream):
+            with generation_stream_scope():  # Fork: share the active generation stream.
                 commit_speculative_round(lm, prompt_cache, gdn_states, accepted, bs)
 
         except BaseException:
@@ -604,7 +604,7 @@ def _eagle3_rounds_batch(
 
         gdn_states = None
         try:
-            with mx.stream(generation_stream):
+            with generation_stream_scope():  # Fork: share the active generation stream.
                 verify_input = mx.concatenate([b_arr[:, None], draft_tokens], axis=1)
                 hot_verify = _eagle3_verify_target_hot(
                     lm,
@@ -672,7 +672,7 @@ def _eagle3_rounds_batch(
             col_idx = mx.array(accepted_list)
             hidden = verify_hidden[row_idx, col_idx, :][:, None, :]
 
-            with mx.stream(generation_stream):
+            with generation_stream_scope():  # Fork: share the active generation stream.
                 commit_speculative_round(
                     lm, prompt_cache, gdn_states, mx.array(accepted_list), bs
                 )

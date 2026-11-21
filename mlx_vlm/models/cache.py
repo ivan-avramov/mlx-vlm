@@ -1075,6 +1075,12 @@ class ArraysCache(_BaseCache):
                 return final
             return intermediate[:, keep - 1]
 
+        from ..speculative.cache_kernels import select_temporal_states
+
+        selected = select_temporal_states(intermediate, final, initial, lengths, total)
+        if selected is not None:
+            return selected
+
         keep = mx.array(lengths, dtype=mx.int32)
         batch = len(lengths)
         if intermediate is None:
@@ -1553,6 +1559,10 @@ def dynamic_roll(x, shifts, axis):
 
 class BatchKVCache(_BaseCache):
     step = 256
+    # Fork: from_state bypasses __init__. The serialized state has no
+    # preallocation request or pending right padding.
+    prealloc_tokens = 0
+    _right_padding = None
 
     def __init__(self, left_padding: List[int], prealloc_tokens: int = 0):
         """

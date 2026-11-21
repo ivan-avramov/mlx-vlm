@@ -6,6 +6,8 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from .. import apc
+from .._generation_stream import _get_generation_stream  # Fork: lazy compatibility
+from .._generation_stream import generation_stream_scope  # Fork: active worker stream
 from ..models import cache
 from ..models.linear import native_batch_linear
 from ..models.quantized_verifier import decode_quantized_argmax
@@ -26,9 +28,15 @@ from .common import (  # Fork: legacy MTP keeps caller-owned budget advancement.
     _speculative_walk_batch,
     _speculative_walk_batch_uniform_acceptance,
     _SpeculativeSamplerRNG,
-    generation_stream,
     verify_forward,
 )
+
+
+def __getattr__(name):
+    # Fork: existing MTP observability callers resolve the active stream here.
+    if name == "generation_stream":
+        return _get_generation_stream()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass
@@ -278,7 +286,7 @@ def _speculative_walk_deferred_greedy(
     new_tokens: List[int] = []
 
     for pos in range(n_draft + 1):
-        with mx.stream(generation_stream):
+        with generation_stream_scope():  # Fork: share the active generation stream.
             logits = _mtp_logits_from_hidden(lm, target_hidden[:, pos : pos + 1, :])
             if logits.ndim == 3 and logits.shape[1] == 1:
                 logits = logits[:, 0, :]
@@ -320,7 +328,7 @@ def _positioned_target_tokens(
     if not callable(sample_target):
         return None
 
-    with mx.stream(generation_stream):
+    with generation_stream_scope():  # Fork: share the active generation stream.
         logits = _mtp_logits_from_hidden(lm, target_hidden)
         if logits.ndim == 3:
             if logits.shape[0] != 1:
@@ -371,7 +379,7 @@ def _speculative_walk_batch_deferred_greedy(
     for pos in range(n_draft + 1):
         if all(done):
             break
-        with mx.stream(generation_stream):
+        with generation_stream_scope():  # Fork: share the active generation stream.
             logits = _mtp_logits_from_hidden(lm, target_hidden[:, pos : pos + 1, :])
             if logits.ndim == 3 and logits.shape[1] == 1:
                 logits = logits[:, 0, :]
@@ -419,7 +427,7 @@ def _speculative_walk_batch_deferred_uniform(
 
     accepted = 0
     for pos in range(n_draft + 1):
-        with mx.stream(generation_stream):
+        with generation_stream_scope():  # Fork: share the active generation stream.
             logits = _mtp_logits_from_hidden(lm, target_hidden[:, pos : pos + 1, :])
             if logits.ndim == 3 and logits.shape[1] == 1:
                 logits = logits[:, 0, :]
@@ -985,7 +993,7 @@ def _mtp_plain_emission(
 
 def _mtp_commit_pending_token(lm, prompt_cache, token, sampler, token_dtype):
     """Write one emitted-but-uncached token into the target cache (width-1 verify)."""
-    with mx.stream(generation_stream):
+    with generation_stream_scope():  # Fork: share the active generation stream.
         verify = _mtp_verify_target(
             lm,
             mx.array([[int(token)]], dtype=token_dtype),
@@ -1042,29 +1050,40 @@ def _mtp_rounds(
     # on the first round picks position 0, which is BOS — they get away with
     # it because subsequent rounds slice into the per-call verify hidden, but
     # the round-1 acceptance is wasted. We don't replicate that quirk.)
+    kv_offset = _mtp_cache_offset_max(prompt_cache)
+
+    def bind_shared_kv():
+        draft_model.set_shared_kv(
+            shared_kv_states,
+            kv_offset,
+            position=_mtp_draft_position(kv_offset),
+            kv_valid_len=kv_offset,
+        )
+
+    # Fork: preserve the established prefill/bind order except for ECHO.
+    prefill_requires_kv = getattr(draft_model, "prefill_requires_target_kv", False)
+    if prefill_requires_kv:
+        bind_shared_kv()
+
     prefill_draft = getattr(draft_model, "prefill_from_target_hidden", None)
     if callable(prefill_draft) and prompt_tokens is not None:
-        sampler_rng.draft_call(
-            prefill_draft,
-            prompt_tokens,
-            hidden,
-            first_bonus,
-            sampler,
-            token_dtype,
-            **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
-        )
+        with generation_stream_scope():  # Fork: share the active generation stream.
+            sampler_rng.draft_call(
+                prefill_draft,
+                prompt_tokens,
+                hidden,
+                first_bonus,
+                sampler,
+                token_dtype,
+                **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
+            )
 
     if hidden.shape[1] > 1:
         hidden = hidden[:, -1:, :]
     hidden = _mtp_draft_hidden(lm, hidden)
 
-    kv_offset = _mtp_cache_offset_max(prompt_cache)
-    draft_model.set_shared_kv(
-        shared_kv_states,
-        kv_offset,
-        position=_mtp_draft_position(kv_offset),
-        kv_valid_len=kv_offset,
-    )
+    if not prefill_requires_kv:
+        bind_shared_kv()
 
     b = first_bonus
     b_cached = False  # the last emitted token is not yet in the target cache
@@ -1122,20 +1141,26 @@ def _mtp_rounds(
                 prof.mark("other")
             verify = None
             try:
-                draft_tokens = sampler_rng.draft_tokens(
-                    draft_model.draft_block,
-                    b,
-                    hidden,
-                    None,
-                    bs,
-                    sampler,
-                    token_dtype,
-                    **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
-                )
+                with (
+                    generation_stream_scope()
+                ):  # Fork: share the active generation stream.
+                    draft_tokens = sampler_rng.draft_tokens(
+                        draft_model.draft_block,
+                        b,
+                        hidden,
+                        None,
+                        bs,
+                        sampler,
+                        token_dtype,
+                        **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
+                    )
+                _release_shared_kv(draft_model)
 
                 if prof is not None:
                     prof.mark("draft", draft_tokens)
-                with mx.stream(generation_stream):
+                with (
+                    generation_stream_scope()
+                ):  # Fork: share the active generation stream.
                     verify_input = mx.concatenate(
                         [mx.array([[b]], dtype=token_dtype), draft_tokens], axis=1
                     )
@@ -1191,20 +1216,26 @@ def _mtp_rounds(
 
                 accept_verified = getattr(draft_model, "accept_verified_tokens", None)
                 if callable(accept_verified):
-                    sampler_rng.draft_call(
-                        accept_verified,
-                        verify.hidden,
-                        draft_tokens,
-                        accepted_draft,
-                        new_tokens,
-                        sampler,
-                        token_dtype,
-                        **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
-                    )
+                    with (
+                        generation_stream_scope()
+                    ):  # Fork: share the active generation stream.
+                        sampler_rng.draft_call(
+                            accept_verified,
+                            verify.hidden,
+                            draft_tokens,
+                            accepted_draft,
+                            new_tokens,
+                            sampler,
+                            token_dtype,
+                            **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
+                        )
 
                 if prof is not None:
                     prof.mark("accept")
-                verify.commit(lm, prompt_cache, accepted_commit, bs)
+                with (
+                    generation_stream_scope()
+                ):  # Fork: share the active generation stream.
+                    verify.commit(lm, prompt_cache, accepted_commit, bs)
                 if terminal and not last_cached:
                     _mtp_commit_pending_token(
                         lm, prompt_cache, new_tokens[-1], sampler, token_dtype
@@ -1463,6 +1494,23 @@ def _mtp_rounds_batch(
         and not _sampler_supports_positioned_target(sampler),
     )
 
+    # Per-row state. ``positions`` stores each row's valid target-KV length.
+    # All rows start at ``L_prefill`` and advance by ``accepted_i + 1`` per
+    # round.
+    def bind_shared_kv():
+        draft_model.set_shared_kv(
+            shared_kv_states,
+            kv_offset=L_prefill,
+            position=_mtp_draft_position(mx.array(positions)),
+            kv_valid_len=mx.array(positions),
+            left_padding=_batch_cache_left_padding(prompt_cache),
+        )
+
+    # Fork: preserve the established prefill/bind order except for ECHO.
+    prefill_requires_kv = getattr(draft_model, "prefill_requires_target_kv", False)
+    if prefill_requires_kv:
+        bind_shared_kv()
+
     prefill_draft = getattr(draft_model, "prefill_from_target_hidden", None)
     if callable(prefill_draft) and prompt_tokens is not None:
         prefill_kwargs = _mtp_draft_kwargs(
@@ -1472,15 +1520,16 @@ def _mtp_rounds_batch(
         )
         if getattr(draft_model, "supports_left_padded_prefill", False):
             prefill_kwargs["left_padding"] = left_padding
-        sampler_rng.draft_call(
-            prefill_draft,
-            prompt_tokens,
-            hidden,
-            first_bonus,
-            sampler,
-            token_dtype,
-            **prefill_kwargs,
-        )
+        with generation_stream_scope():  # Fork: share the active generation stream.
+            sampler_rng.draft_call(
+                prefill_draft,
+                prompt_tokens,
+                hidden,
+                first_bonus,
+                sampler,
+                token_dtype,
+                **prefill_kwargs,
+            )
 
     # First-round hidden: prefill output may have shape [B, L, H]; reduce
     # to a single slot per row (last prompt token's hidden — see comment in
@@ -1488,17 +1537,8 @@ def _mtp_rounds_batch(
     if hidden.shape[1] > 1:
         hidden = hidden[:, -1:, :]
     hidden = _mtp_draft_hidden(lm, hidden)
-
-    # Per-row state. ``positions`` stores each row's valid target-KV length.
-    # All rows start at ``L_prefill`` and advance by ``accepted_i + 1`` per
-    # round.
-    draft_model.set_shared_kv(
-        shared_kv_states,
-        kv_offset=L_prefill,
-        position=_mtp_draft_position(mx.array(positions)),
-        kv_valid_len=mx.array(positions),
-        left_padding=_batch_cache_left_padding(prompt_cache),
-    )
+    if not prefill_requires_kv:
+        bind_shared_kv()
 
     b = first_bonus.tolist()
     b_cached = [False] * B  # Fork (P369): last emitted token not yet in the cache
@@ -1573,20 +1613,22 @@ def _mtp_rounds_batch(
         # via set_shared_kv above; the drafter pulls it from there.
         verify = None
         try:
-            draft_tokens = sampler_rng.draft_tokens(
-                _mtp_draft_block_active,
-                draft_model,
-                b_active,
-                hidden,
-                bs,
-                sampler,
-                token_dtype,
-                positions_active,
-                greedy_sampling=greedy_sampling,
-            )
+            with generation_stream_scope():  # Fork: share the active generation stream.
+                draft_tokens = sampler_rng.draft_tokens(
+                    _mtp_draft_block_active,
+                    draft_model,
+                    b_active,
+                    hidden,
+                    bs,
+                    sampler,
+                    token_dtype,
+                    positions_active,
+                    greedy_sampling=greedy_sampling,
+                )
+            _release_shared_kv(draft_model)
 
             # Verify
-            with mx.stream(generation_stream):
+            with generation_stream_scope():  # Fork: share the active generation stream.
                 verify_input = mx.concatenate([b_arr[:, None], draft_tokens], axis=1)
                 verify = _mtp_verify_target(
                     lm,
@@ -1688,18 +1730,22 @@ def _mtp_rounds_batch(
 
             accept_verified = getattr(draft_model, "accept_verified_tokens_batch", None)
             if callable(accept_verified):
-                sampler_rng.draft_call(
-                    accept_verified,
-                    hidden_full,
-                    draft_tokens,
-                    accepted_draft_list,
-                    drafter_tokens_list,
-                    sampler,
-                    token_dtype,
-                    **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
-                )
+                with (
+                    generation_stream_scope()
+                ):  # Fork: share the active generation stream.
+                    sampler_rng.draft_call(
+                        accept_verified,
+                        hidden_full,
+                        draft_tokens,
+                        accepted_draft_list,
+                        drafter_tokens_list,
+                        sampler,
+                        token_dtype,
+                        **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
+                    )
 
-            verify.commit(lm, prompt_cache, accepted_list, bs)
+            with generation_stream_scope():  # Fork: share the active generation stream.
+                verify.commit(lm, prompt_cache, accepted_list, bs)
             if n_active == 1 and terminal[0] and not last_cached[0]:
                 _mtp_commit_pending_token(
                     lm, prompt_cache, new_tokens_list[0][-1], sampler, token_dtype

@@ -102,6 +102,7 @@ def _harness(
         "_prime_cached_prefix_rope_state": lambda *a: rope_safe,
         "_trim_cache": lambda c, offset: setattr(c, "offset", offset),
         "_get_generation_stream": lambda: None,
+        "on_generation_stream": lambda function: function,
         "wired_limit": lambda *a: nullcontext(),
         "is_diffusion_model": lambda *a: False,
         "GenerationResult": SimpleNamespace,

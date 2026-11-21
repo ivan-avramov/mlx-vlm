@@ -18,6 +18,7 @@ from tqdm import tqdm
 
 from .. import apc as _apc
 from .. import prefill_profile  # Fork (M57): env-gated prefill profiler
+from .._generation_stream import generation_stream_scope, on_generation_stream
 from ..kv_quant import from_legacy as kv_quant_from_legacy
 from ..models import cache
 from ..models.epicache import EpiCacheKVCache  # Fork: EpiCache is fork-only
@@ -30,6 +31,7 @@ from ..sample_utils import (  # Fork: isort regrouping around the fork's sampler
     apply_top_n_sigma,
     apply_typical_p,
     clamp_temperature,
+    greedy_argmax,
     make_logits_processors,
     make_sampler,
 )
@@ -279,6 +281,7 @@ def _suffix_structured_fallback(
     return bool(logits_processors)
 
 
+@on_generation_stream
 def generate_step(
     input_ids: mx.array,
     model: nn.Module,
@@ -1548,6 +1551,24 @@ def _record_speculation_fallback(reason: str, draft_kind) -> None:
         )
 
 
+def _sample_batch_tokens(
+    logits, sampler, *, greedy, compute_logprobs, top_logprobs_k, positions, seeds=None
+):
+    """Share target rounding while avoiding unused probability outputs."""
+    # Fork: the sampled path still keys draws by each request seed when supplied.
+    if greedy and not compute_logprobs and top_logprobs_k == 0:
+        return greedy_argmax(logits), None
+    logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+    tokens = _sample_with_positions(
+        sampler,
+        logprobs,
+        row_ids=[0] * logits.shape[0],
+        positions=positions,
+        seeds=seeds,
+    )
+    return tokens, logprobs
+
+
 class GenerationBatch:
     """
     Batched token generator with double-buffered pipelining.
@@ -1717,11 +1738,12 @@ class GenerationBatch:
                 processed_logits.append(sample_logits)
             logits = mx.concatenate(processed_logits, axis=0)
 
-        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-        sampled = _sample_with_positions(
+        sampled, logprobs = _sample_batch_tokens(
+            logits,
             self.sampler,
-            logprobs,
-            row_ids=[0] * len(self.uids),
+            greedy=self.greedy_sampling,
+            compute_logprobs=self.compute_logprobs,
+            top_logprobs_k=self.top_logprobs_k,
             positions=[n + 1 for n in self._num_tokens],
             seeds=_resolve_seeds(self.seeds, self.sampler),
         )
@@ -2131,11 +2153,14 @@ class SpeculativeGenerationBatch:
         self.can_extend = (
             draft_kind == "dflash"
             and getattr(getattr(draft_model, "config", None), "model_type", None)
-            == "mistral_large4_dspark"
+            in ("mistral_large4_dspark", "inkling2_dspark")
             and not any(
                 criteria is not None for criteria in self.thinking_budget_criteria
             )
-            and callable(getattr(draft_model, "draft_batch", None))
+            and (
+                callable(getattr(draft_model, "draft_batch", None))
+                or callable(getattr(draft_model, "draft_batch_greedy", None))
+            )
             and all(
                 callable(getattr(c, "extend", None))
                 and callable(getattr(c, "filter", None))
@@ -2909,6 +2934,7 @@ class PromptProcessingBatch:
         prompt_kwargs = {
             **self._prompt_kwargs_for_step(n),
             **self._speculative_prefill.kwargs,
+            "logits_to_keep": 1,
         }
         output = self.model(
             self._input_ids[:, :n],
@@ -3054,13 +3080,13 @@ class PromptProcessingBatch:
                 processed_logits.append(sample_logits)
             logits = mx.concatenate(processed_logits, axis=0)
 
-        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-        # Fork (O30): per-row seeds apply to the plain (non-speculative) path
-        # only; P369/M5 decodes a batch plainly when they would differ.
-        first_tokens = _sample_with_positions(
+        # Fork: per-request seed overrides apply on the exact plain path.
+        first_tokens, logprobs = _sample_batch_tokens(
+            logits,
             sampler,
-            logprobs,
-            row_ids=[0] * len(self.uids),
+            greedy=self.greedy_sampling,
+            compute_logprobs=compute_logprobs,
+            top_logprobs_k=top_logprobs_k,
             positions=[0] * len(self.uids),
             seeds=(None if is_speculative else _resolve_seeds(self.seeds, sampler)),
         )
@@ -3289,7 +3315,13 @@ class BatchGenerator:
     """
     Continuous batching with separate prompt processing and generation phases.
 
-    next() returns (prompt_responses, generation_responses) where:
+    ``prefill_step_size`` is a shared prompt-token budget, including padding.
+    While peers decode, prompt work is additionally capped at 256 tokens.
+    Models requiring unchunked prefill retain their existing policy.
+
+    Streaming callers should publish decode_step() responses before calling
+    prefill_step(). next() advances both phases and returns
+    (prompt_responses, generation_responses) where:
     - prompt_responses contains completed prompt-batch timing stats
     - generation_responses is a list of GenerationBatch.Response objects
     """
@@ -3533,7 +3565,14 @@ class BatchGenerator:
         """
         coordinator = getattr(self, "apc", None)
         if coordinator is None:
-            return sequences, None
+            # Start with the oldest queued request, then group comparable
+            # lengths within the candidate window to avoid excessive padding.
+            def bucket(sequence):
+                length = len(sequence[1])
+                return 0 if length <= 512 else (length - 1).bit_length()
+
+            oldest_bucket = bucket(sequences[0])
+            return [s for s in sequences if bucket(s) == oldest_bucket], None
         # Extending the shared decode cache copies its existing rows too.
         live = getattr(getattr(self, "_generation_batch", None), "prompt_cache", None)
         merge_reserve = _apc._cache_nbytes(live)
@@ -3544,7 +3583,7 @@ class BatchGenerator:
                 # cohort is admitted below, after its prefix lengths are known.
                 coordinator.prepare_prefill(
                     len(sequence[1]),
-                    prefill_step_size=self.prefill_step_size,
+                    prefill_step_size=self._prefill_chunk_size(1),
                     extra_reserve_bytes=merge_reserve,
                 )
                 try:
@@ -3574,7 +3613,7 @@ class BatchGenerator:
             while candidates:
                 admitted = coordinator.prepare_prefill(
                     [len(s[1]) for s, _ in candidates],
-                    prefill_step_size=self.prefill_step_size,
+                    prefill_step_size=self._prefill_chunk_size(len(candidates)),
                     prefix_lengths=[p["prefix_len"] if p else 0 for _, p in candidates],
                     extra_reserve_bytes=merge_reserve,
                 )
@@ -3591,17 +3630,15 @@ class BatchGenerator:
                 self._release_prefill_pick(pick)
             raise
 
-    def _step_prompt_batch(self):
-        # Bound GPU work between decode steps across all prefill rows. Keep the
-        # configured larger chunk when there are no decoding peers to delay.
-        # The prompt constructor may disable chunking for this model/request.
-        if self._prompt_batch.prefill_step_size is None:
-            return self._prompt_batch.prompt_step()
-        step = self.prefill_step_size or self._prompt_batch.prefill_step_size
-        if len(self._generation_batch):
-            step = min(step or 256, max(1, 256 // len(self._prompt_batch.uids)))
-        self._prompt_batch.prefill_step_size = step
-        return self._prompt_batch.prompt_step()
+    def _prefill_chunk_size(self, batch_size: int, *, fallback=None) -> Optional[int]:
+        budget = (
+            self.prefill_step_size if self.prefill_step_size is not None else fallback
+        )
+        if budget is None:
+            return None
+        if len(getattr(self, "_generation_batch", ())):
+            budget = min(budget, 256)
+        return max(1, budget // batch_size)
 
     def _build_mixed_prompt_batch(
         self, sequences: List[tuple], picks=None
@@ -3776,7 +3813,7 @@ class BatchGenerator:
             prompt_kwargs=merged_kwargs,
             logits_processors=logits_processors,
             thinking_budget_criteria=thinking_budget_criteria,
-            prefill_step_size=self.prefill_step_size,
+            prefill_step_size=self._prefill_chunk_size(len(sequences)),
             kv_bits=self.kv_bits,
             kv_prealloc_tokens=getattr(self, "kv_prealloc_tokens", None),
             kv_key_bits=getattr(self, "kv_key_bits", None),
@@ -3918,7 +3955,9 @@ class BatchGenerator:
 
     def remove(self, uid) -> bool:
         """Remove a sequence from the batch by uid."""
-        with mx.stream(self._stream):
+        with generation_stream_scope(
+            self._stream
+        ):  # Fork: carry the batch stream into verification.
             self._resume_inputs.pop(uid, None)
             if uid in self._zero_budget_uids:  # Fork (P369 round-5 F16)
                 self._zero_budget_uids.remove(uid)
@@ -3954,7 +3993,9 @@ class BatchGenerator:
         Before the first decode token, requeue the original prompt on resume;
         APC can reuse any completed prefill checkpoints. No output is lost.
         """
-        with mx.stream(self._stream):
+        with generation_stream_scope(
+            self._stream
+        ):  # Fork: carry the batch stream into verification.
             if (
                 isinstance(self._generation_batch, GenerationBatch)
                 and uid in self._generation_batch.uids
@@ -3990,7 +4031,9 @@ class BatchGenerator:
 
     def resume(self, checkpoint):
         """Admit a checkpoint after the caller checks concurrency/memory limits."""
-        with mx.stream(self._stream):
+        with generation_stream_scope(
+            self._stream
+        ):  # Fork: carry the batch stream into verification.
             if isinstance(checkpoint, (GenerationBatch, SpeculativeGenerationBatch)):
                 self._extend_generation_batch(checkpoint)
             else:
@@ -4063,16 +4106,39 @@ class BatchGenerator:
         else:
             self._generation_batch.extend(gen_batch)
 
-    def _next(self, **kwargs):
-        generation_responses = []
-        prompt_responses = []
+    def _advance_prompt_batch(self) -> List[PromptProgress]:
+        batch = self._prompt_batch
+        # The constructor may disable chunking for this model/request.
+        if batch.prefill_step_size is not None:
+            batch.prefill_step_size = self._prefill_chunk_size(
+                len(batch.uids), fallback=batch.prefill_step_size * len(batch.uids)
+            )
+        needs_processing = batch.needs_processing()
+        tic = time.perf_counter()
+        if needs_processing:
+            batch.prompt_step()
+        else:
+            gen_batch = batch.generate(
+                self.sampler,
+                self.tokenizer.stopping_criteria,
+                compute_logprobs=self.compute_logprobs,
+                top_logprobs_k=self.top_logprobs_k,
+                allow_speculative=self._speculation_allowed(),  # Fork: retain exact fallback.
+            )
+        elapsed = time.perf_counter() - tic
+        self._prompt_time_counter += elapsed
+        self._record_prompt_batch_time(batch, elapsed)
+        if needs_processing:
+            return []
 
-        # Decode-first: always emit a generation step before touching prefill.
-        yield_after_decode = any(
-            getattr(processor, "requires_immediate_decode_yield", False)
-            for processors in getattr(self._generation_batch, "logits_processors", [])
-            for processor in processors or []
-        )
+        prompt_responses = self._prompt_batch_progress(batch)
+        self._extend_generation_batch(gen_batch)
+        self._prompt_batch = None
+        mx.clear_cache()
+        return prompt_responses
+
+    def _decode_step(self) -> List[GenerationBatch.Response]:
+        generation_responses = []
         if len(self._generation_batch) > 0:
             generation_responses = self._generation_batch.next()
             self._gen_tokens_counter += len(generation_responses)
@@ -4087,44 +4153,32 @@ class BatchGenerator:
                 else:
                     mx.eval([c.state for c in self._generation_batch.prompt_cache])
                 mx.clear_cache()
-            if yield_after_decode:
-                return prompt_responses, generation_responses
 
+        if self._zero_budget_uids:
+            # Fork: emit a terminal event before any prefill for zero-budget rows.
+            generation_responses = [
+                GenerationBatch.Response(
+                    uid=uid, token=None, token_logprob=0.0, finish_reason="length"
+                )
+                for uid in self._zero_budget_uids
+            ] + list(generation_responses)
+            self._zero_budget_uids = []
+        return generation_responses
+
+    def _prefill_step(self, *, defer_admission_error=False) -> List[PromptProgress]:
+        prompt_responses = []
         if (
             getattr(self._generation_batch, "is_speculative", False)
             and not getattr(self._generation_batch, "can_extend", False)
             and len(self._generation_batch) > 0
         ):
-            return prompt_responses, generation_responses
+            return prompt_responses
 
         if len(self._generation_batch) >= self.completion_batch_size:
-            return prompt_responses, generation_responses
+            return prompt_responses
 
         if self._prompt_batch is not None:
-            if self._prompt_batch.needs_processing():
-                tic = time.perf_counter()
-                self._step_prompt_batch()
-                elapsed = time.perf_counter() - tic
-                self._prompt_time_counter += elapsed
-                self._record_prompt_batch_time(self._prompt_batch, elapsed)
-                return prompt_responses, generation_responses
-
-            tic = time.perf_counter()
-            gen_batch = self._prompt_batch.generate(
-                self.sampler,
-                self.tokenizer.stopping_criteria,
-                compute_logprobs=self.compute_logprobs,
-                top_logprobs_k=self.top_logprobs_k,
-                allow_speculative=self._speculation_allowed(),
-            )
-            elapsed = time.perf_counter() - tic
-            self._prompt_time_counter += elapsed
-            self._record_prompt_batch_time(self._prompt_batch, elapsed)
-            prompt_responses = self._prompt_batch_progress(self._prompt_batch)
-            self._extend_generation_batch(gen_batch)
-            self._prompt_batch = None
-            mx.clear_cache()
-            return prompt_responses, generation_responses
+            return self._advance_prompt_batch()
 
         num_active = len(self._generation_batch)
         num_to_add = self.completion_batch_size - num_active
@@ -4133,9 +4187,7 @@ class BatchGenerator:
         can_extend = num_active > 0 and getattr(
             self._generation_batch, "can_extend", False
         )
-        partial_admission = can_extend or getattr(self, "apc", None) is not None
-        admission_floor = 1 if partial_admission else self.prefill_batch_size
-        if self._unprocessed_sequences and num_to_add >= admission_floor:
+        if self._unprocessed_sequences and num_to_add > 0:
             # Take up to prefill_batch_size pending sequences. If APC is on
             # and at least one of them has a prefix hit, build a mixed
             # warm/cold PromptProcessingBatch with right-padded suffixes so
@@ -4145,10 +4197,13 @@ class BatchGenerator:
             # Retry after a peer completes/is removed, or a new request arrives.
             wait_key = (active_uids, tuple(s[0] for s in self._unprocessed_sequences))
             if active_uids and getattr(self, "_prefill_wait_key", None) == wait_key:
-                return prompt_responses, generation_responses
+                return prompt_responses
             n = min(
                 self.prefill_batch_size, num_to_add, len(self._unprocessed_sequences)
             )
+            if self.prefill_step_size is not None:
+                # Every admitted row needs budget for at least one token.
+                n = min(n, self._prefill_chunk_size(1))
             sequences = self._unprocessed_sequences[:n]
             if can_extend:
                 # Fork: a budgeted or plain-fallback row cannot merge into
@@ -4165,13 +4220,13 @@ class BatchGenerator:
                         break
                     n += 1
                 if n == 0:
-                    return prompt_responses, generation_responses
+                    return prompt_responses
                 sequences = sequences[:n]
             sequences, picks = self._admit_prefill(sequences)
             if not sequences:
                 self._prefill_wait_key = wait_key
-                if active_uids or generation_responses:
-                    return prompt_responses, generation_responses
+                if active_uids or defer_admission_error:
+                    return prompt_responses
                 uid = self._unprocessed_sequences[0][0]
                 raise _apc.APCAdmissionError(
                     "The request cannot fit the APC prefill memory budget even alone. "
@@ -4185,8 +4240,8 @@ class BatchGenerator:
                 for pick in picks or []:
                     self._release_prefill_pick(pick)
                 self._prefill_wait_key = wait_key
-                if active_uids or generation_responses:
-                    return prompt_responses, generation_responses
+                if active_uids or defer_admission_error:
+                    return prompt_responses
                 raise _apc.APCAdmissionError(
                     "Insufficient memory to merge the APC prefill cache",
                     uid=sequences[0][0],
@@ -4205,29 +4260,7 @@ class BatchGenerator:
             if mixed is not None:
                 self._prompt_batch = mixed
                 self._prompt_tokens_counter += self._prompt_batch.total_prompt_tokens
-                if self._prompt_batch.needs_processing():
-                    tic = time.perf_counter()
-                    nstep = self._step_prompt_batch()
-                    elapsed = time.perf_counter() - tic
-                    self._prompt_time_counter += elapsed
-                    self._record_prompt_batch_time(self._prompt_batch, elapsed)
-                else:
-                    tic = time.perf_counter()
-                    gen_batch = self._prompt_batch.generate(
-                        self.sampler,
-                        self.tokenizer.stopping_criteria,
-                        compute_logprobs=self.compute_logprobs,
-                        top_logprobs_k=self.top_logprobs_k,
-                        allow_speculative=self._speculation_allowed(),
-                    )
-                    elapsed = time.perf_counter() - tic
-                    self._prompt_time_counter += elapsed
-                    self._record_prompt_batch_time(self._prompt_batch, elapsed)
-                    prompt_responses = self._prompt_batch_progress(self._prompt_batch)
-                    self._extend_generation_batch(gen_batch)
-                    self._prompt_batch = None
-                    mx.clear_cache()
-                return prompt_responses, generation_responses
+                return self._advance_prompt_batch()
 
             uids = [s[0] for s in sequences]
             input_ids = [s[1] for s in sequences]
@@ -4258,7 +4291,7 @@ class BatchGenerator:
                 prompt_kwargs=merged_kwargs,
                 logits_processors=logits_processors,
                 thinking_budget_criteria=thinking_budget_criteria,
-                prefill_step_size=self.prefill_step_size,
+                prefill_step_size=self._prefill_chunk_size(len(sequences)),
                 kv_bits=self.kv_bits,
                 kv_prealloc_tokens=getattr(self, "kv_prealloc_tokens", None),
                 kv_key_bits=getattr(self, "kv_key_bits", None),
@@ -4282,53 +4315,54 @@ class BatchGenerator:
             )
             self._prompt_tokens_counter += self._prompt_batch.total_prompt_tokens
 
-            if self._prompt_batch.needs_processing():
-                tic = time.perf_counter()
-                n = self._step_prompt_batch()
-                elapsed = time.perf_counter() - tic
-                self._prompt_time_counter += elapsed
-                self._record_prompt_batch_time(self._prompt_batch, elapsed)
-            else:
-                tic = time.perf_counter()
-                gen_batch = self._prompt_batch.generate(
-                    self.sampler,
-                    self.tokenizer.stopping_criteria,
-                    compute_logprobs=self.compute_logprobs,
-                    top_logprobs_k=self.top_logprobs_k,
-                    allow_speculative=self._speculation_allowed(),
-                )
-                elapsed = time.perf_counter() - tic
-                self._prompt_time_counter += elapsed
-                self._record_prompt_batch_time(self._prompt_batch, elapsed)
-                prompt_responses = self._prompt_batch_progress(self._prompt_batch)
-                self._extend_generation_batch(gen_batch)
-                self._prompt_batch = None
-                mx.clear_cache()
+            return self._advance_prompt_batch()
 
-            return prompt_responses, generation_responses
+        return prompt_responses
 
-        return prompt_responses, generation_responses
-
-    def next(self, **kwargs):
-        with mx.stream(self._stream):
+    def _run_step(self, step, **kwargs):
+        with generation_stream_scope(
+            self._stream
+        ):  # Fork: carry the batch stream into verification.
             try:
-                prompt_responses, generation_responses = self._next(**kwargs)
+                responses = step(**kwargs)
             finally:
                 coordinator = getattr(self, "apc", None)
                 if coordinator is not None and self._prompt_batch is None:
                     coordinator.finish_prefill()
-            for response in prompt_responses + generation_responses:
-                self._resume_inputs.pop(response.uid, None)
-        if self._zero_budget_uids:
-            # Fork (P369 round-5 F16): zero-budget rows finish with no token.
-            generation_responses = [
-                GenerationBatch.Response(
-                    uid=uid, token=None, token_logprob=0.0, finish_reason="length"
-                )
-                for uid in self._zero_budget_uids
-            ] + list(generation_responses)
-            self._zero_budget_uids = []
-        return prompt_responses, generation_responses
+            for response in responses:
+                # Original prompt tensors are only needed for a prefill pause.
+                getattr(self, "_resume_inputs", {}).pop(response.uid, None)
+            return responses
+
+    def decode_step(self) -> List[GenerationBatch.Response]:
+        """Advance decoding so callers can publish tokens before prefill."""
+        return self._run_step(self._decode_step)
+
+    def prefill_step(self) -> List[PromptProgress]:
+        """Admit pending prompts and advance at most one prefill step."""
+        return self._run_step(self._prefill_step)
+
+    def next(self, **kwargs):
+        """Advance both phases for callers consuming results after the step."""
+        return self._next(**kwargs)
+
+    def _next(self, **kwargs):
+        # Fork: the legacy two-phase API must return a constrained token
+        # immediately. The server emits it before calling prefill_step itself.
+        yield_after_decode = len(self._generation_batch) > 0 and any(
+            getattr(processor, "requires_immediate_decode_yield", False)
+            for processors in getattr(self._generation_batch, "logits_processors", [])
+            for processor in processors or []
+        )
+        responses = self.decode_step()
+        if yield_after_decode:
+            return [], responses
+        # Legacy callers must receive a finished peer's tokens before an APC
+        # admission failure is reported on a subsequent step.
+        progress = self._run_step(
+            self._prefill_step, defer_admission_error=bool(responses)
+        )
+        return progress, responses
 
 
 def batch_generate(

@@ -20,7 +20,7 @@ from functools import partial
 from itertools import count
 from pathlib import Path
 from queue import Queue
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, Timer
 from types import SimpleNamespace
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -56,6 +56,7 @@ from mlx_vlm import sample_utils
 from mlx_vlm.apc import hash_image_payload
 from mlx_vlm.generate import GenerationResult
 from mlx_vlm.generate.image import ImageGenerationResult
+from mlx_vlm.load_progress import ModelLoadCancelled
 from mlx_vlm.models.cache import KVCache  # Fork: ported upstream tests
 from mlx_vlm.prompt_utils import (  # noqa: F401 -- kept: upstream's copy imports it (registry audit)
     apply_chat_template,
@@ -1407,6 +1408,24 @@ class TestEmbeddingEncoding:
             else:
                 assert item["embedding"] == vector
 
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_clears_mlx_cache(self, client, fails):
+        kwargs = (
+            dict(side_effect=ValueError("boom"))
+            if fails
+            else dict(return_value=([[1.0]], 1))
+        )
+        with (
+            patch.object(server, "get_cached_model", return_value=(None, None)),
+            patch.object(embeddings, "_embed", **kwargs),
+            patch.object(embeddings.mx, "clear_cache") as clear_cache,
+        ):
+            response = client.post(
+                "/v1/embeddings", json=dict(input="text", model="embedding")
+            )
+        assert response.status_code == (400 if fails else 200)
+        clear_cache.assert_called_once_with()
+
     @pytest.mark.parametrize("encoding", ["binary", ""])
     def test_invalid_encoding(self, client, encoding):
         with patch.object(server, "get_cached_model") as load:
@@ -2429,21 +2448,67 @@ def test_server_includes_tokenizer_eos_in_stop_tokens(monkeypatch):
     assert gen.stop_tokens == {248044, 248046}
 
 
+@pytest.mark.parametrize("distributed", [False, True])
+def test_model_resources_forward_loading_observer(monkeypatch, distributed):
+    events = []
+    model, processor = NS(config=NS()), NS()
+
+    def load(*args, progress_callback, **kwargs):
+        progress_callback({"stage": "loading_checkpoint"})
+        return model, processor
+
+    monkeypatch.setattr(generation, "load", load)
+    monkeypatch.setattr(
+        server.runtime, "distributed_worker", NS(load=load) if distributed else None
+    )
+    assert generation.load_model_resources(
+        "demo", None, progress_callback=events.append
+    ) == (model, processor, model.config)
+    assert events == [{"stage": "loading_checkpoint"}]
+
+
+def test_cancelled_loader_releases_partial_weights(monkeypatch, caplog):
+    owners = []
+
+    class Weights:
+        pass
+
+    def load(*args, progress_callback, **kwargs):
+        weights = Weights()
+        owners.append(weakref.ref(weights))
+        progress_callback({"stage": "evaluating_layers"})
+
+    def cancel(event):
+        raise ModelLoadCancelled("shutdown")
+
+    monkeypatch.setattr(generation, "load", load)
+    monkeypatch.setattr(server.runtime, "distributed_worker", None)
+    gen = _generator(load_progress_callback=cancel)
+    worker = Thread(target=gen._run)
+    worker.start()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert gen._ready.is_set()
+    assert isinstance(gen._load_error, ModelLoadCancelled)
+    assert gen._load_error.__traceback__ is None
+    gc.collect()
+    assert owners[0]() is None
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+
+
 def test_server_caches_apc_mode_when_model_initializes(monkeypatch):
-    config = SimpleNamespace(eos_token_id=[])
-    language_model = SimpleNamespace()
-    model = SimpleNamespace(language_model=language_model)
-    processor = SimpleNamespace(tokenizer=SimpleNamespace())
-    gen = _unstarted_response_generator()
+    config = NS(eos_token_id=[])
+    language_model = NS()
+    model = NS(language_model=language_model)
+    processor = NS(tokenizer=NS())
+    events = []
+    gen = _generator(load_progress_callback=events.append)
     gen.apc_manager = object()
 
     monkeypatch.delenv("MLX_VLM_DRAFT_MODEL", raising=False)
     monkeypatch.delenv("MLX_VLM_DRAFT_KIND", raising=False)
-    monkeypatch.setattr(
-        server_generation,
-        "load_model_resources",
-        lambda *_args, **_kwargs: (model, processor, config),
-    )
+    loader = Mock(return_value=(model, processor, config))
+    monkeypatch.setattr(generation, "load_model_resources", loader)
     apc_mode = MagicMock(return_value="exact")
     monkeypatch.setattr(apc_module, "model_apc_mode", apc_mode)
 
@@ -2451,6 +2516,9 @@ def test_server_caches_apc_mode_when_model_initializes(monkeypatch):
 
     assert gen.apc_mode == "exact"
     apc_mode.assert_called_once_with(language_model)
+
+    assert loader.call_args.kwargs["progress_callback"] == events.append
+    assert events == [{"stage": "initializing_generator"}]
 
 
 def test_server_serves_ar_requests_after_drafter_mismatch(monkeypatch):
@@ -2952,7 +3020,7 @@ class TestModelDiscovery:
 
 def test_response_generator_diffusion_forwards_generation_options(monkeypatch):
     gen = _unstarted_response_generator()
-    gen.model = SimpleNamespace()
+    gen.model = SimpleNamespace(language_model=SimpleNamespace())
     gen.processor = SimpleNamespace()
     gen.config = SimpleNamespace(eos_token_id=3)
     gen.tokenizer = SimpleNamespace(all_special_ids=[0])
@@ -3029,18 +3097,20 @@ def test_response_generator_diffusion_forwards_generation_options(monkeypatch):
     )
     rqueue = Queue()
 
-    gen._generate_diffusion(
-        uid=1,
-        rqueue=rqueue,
-        raw_inputs={
-            "input_ids": mx.array([[11, 12]], dtype=mx.int32),
-            "pixel_values": "pixels",
-            "attention_mask": "mask",
-            "mm_token_type_ids": "types",
-        },
-        args=args,
-        cancelled=set(),
-        apc_semantic_hash=73,
+    list(
+        gen._generate_diffusion(
+            uid=1,
+            rqueue=rqueue,
+            raw_inputs={
+                "input_ids": mx.array([[11, 12]], dtype=mx.int32),
+                "pixel_values": "pixels",
+                "attention_mask": "mask",
+                "mm_token_type_ids": "types",
+            },
+            args=args,
+            cancelled=set(),
+            apc_semantic_hash=73,
+        )
     )
 
     chunk = rqueue.get(timeout=1)
@@ -3063,6 +3133,7 @@ def test_response_generator_diffusion_forwards_generation_options(monkeypatch):
         "mm_token_type_ids": "types",
         "prefill_step_size": 3072,
         "seed": 123,
+        "manage_wired_limit": False,
         "max_denoising_steps": 7,
         "block_length": 16,
         "num_to_transfer": 3,
@@ -4839,6 +4910,21 @@ def test_chat_completions_uses_processor_config_and_response_template(
     assert message["content"] == "hello world"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_chat_completions_honours_max_completion_tokens(client, stream):
+    generator = _streaming([_token("ok", finish_reason="stop")])
+    with _endpoint(generator=generator if stream else None) as endpoint:
+        response = _post(client, stream=stream, max_completion_tokens=5)
+    assert response.status_code == 200
+    if stream:
+        # Fork: the ordinary stream keeps the positional worker protocol.
+        _, _, _, args = generator.generate.call_args.args
+        max_tokens = args.max_tokens
+    else:
+        max_tokens = endpoint.generate.call_args.kwargs["max_tokens"]
+    assert max_tokens == 5
+
+
 @pytest.mark.parametrize(
     "audio_data_factory",
     [
@@ -6234,10 +6320,87 @@ def test_cache_boundary_matches_tokenized_prefix_and_skips_media(media):
     assert gen._preprocess_request.call_count == (1 if media else 2)
 
 
+@pytest.mark.parametrize(
+    "delayed", [False, True], ids=["timeout-cancels", "delayed-token"]
+)
+def test_token_queue_timeout(monkeypatch, delayed):
+    cancelled = []
+    gen = _ready_generator(_cancel=cancelled.append)
+    queued = _capture_requests(gen, uid="req-1")
+    monkeypatch.setattr(
+        server.runtime.config, "token_queue_timeout", 0.5 if delayed else 0.01
+    )
+    _, tokens = gen.generate("hello")
+    token = NS(text="hi")
+
+    def deliver():
+        queued[0].rqueue.put(token)
+        queued[0].rqueue.put(None)
+
+    if delayed:
+        timer = Timer(0.15, deliver)
+        timer.start()
+        try:
+            assert next(tokens) is token
+            with pytest.raises(StopIteration):
+                next(tokens)
+        finally:
+            timer.join(timeout=1)
+    else:
+        with pytest.raises(RuntimeError, match="Timed out waiting for 0.01s"):
+            next(tokens)
+    assert cancelled == ([] if delayed else ["req-1"])
+
+
 class TestResponseGenerator:
     """Tests for the ResponseGenerator continuous batching engine."""
 
-    # Ported from upstream (2026-09-27 sync): --model-discovery was removed upstream (53616323).
+    @pytest.mark.parametrize("emit_progress", [False, True])
+    def test_prefill_progress_logging_and_events(self, caplog, emit_progress):
+        caplog.set_level(logging.INFO, logger="mlx_vlm.server")
+        gen = Generator.__new__(Generator)
+        prompt_batch = NS(
+            _processed_prompt_columns=2,
+            _inputs_embeds=mx.zeros((1, 4, 8)),
+            uids=[1],
+            _suffix_lens=[6],
+            _cached_tokens_per_row=[0],
+            _left_padding_per_row=[0],
+            _right_pad_per_row=None,
+        )
+        updates = Queue()
+        active = {
+            1: {
+                "request_id": "req-1",
+                "prefill_processed": -1,
+                "emit_prompt_progress": emit_progress,
+                "rqueue": updates,
+            }
+        }
+
+        gen._log_prefill_progress(NS(_prompt_batch=prompt_batch), active)
+
+        assert "Prefill progress: request=req-1 tokens=2/6 (33.3%)" in caplog.text
+
+        # Re-polling a chunk must not duplicate events or regress the count.
+        gen._log_prefill_progress(NS(_prompt_batch=prompt_batch), active)
+        prompt_batch._processed_prompt_columns = 4
+        prompt_batch._inputs_embeds = mx.zeros((1, 2, 8))
+        gen._log_prefill_progress(NS(_prompt_batch=prompt_batch), active)
+        gen._log_prefill_completed(1, active[1], NS(prompt_tokens=6))
+        if emit_progress:
+            tokens = [updates.get_nowait() for _ in range(3)]
+            assert [t.prompt_progress for t in tokens] == [
+                {"status": status, "processed_tokens": count, "total_tokens": 6}
+                for status, count in (
+                    ("in_progress", 2),
+                    ("in_progress", 4),
+                    ("completed", 6),
+                )
+            ]
+            assert all(t.token_count == 0 and t.text == "" for t in tokens)
+        assert updates.empty()
+
     def test_server_cli_sets_thinking_defaults(self, monkeypatch):
         monkeypatch.setattr(server.runtime, "config", RuntimeConfig.from_env())
         flags = [
@@ -6660,11 +6823,12 @@ class TestResponseGenerator:
                 return "".join(parts).lstrip()
 
         class SingleResponseBatch:
-            def __init__(self, response):
+            def __init__(self, response, progress=None):
                 self.response = response
+                self.progress = progress or []
 
             def next(self, **kwargs):
-                return [], [self.response]
+                return self.progress, [] if self.response is None else [self.response]
 
         tokenizer = SentencePieceTokenizer()
         processor = SimpleNamespace(detokenizer=SPMStreamingDetokenizer(tokenizer))
@@ -6679,6 +6843,10 @@ class TestResponseGenerator:
                 ),
             }
         }
+
+        progress = SimpleNamespace(uid=1, prompt_tps=184.431, cached_tokens=7)
+        gen._step(SingleResponseBatch(None, [progress]), active)
+        assert isinstance(rqueue.get_nowait(), server_generation.KeepAlive)
 
         for token in [0, 1, 2]:
             gen._step(
@@ -6704,13 +6872,14 @@ class TestResponseGenerator:
             active,
         )
 
-        segments = []
+        items = []
         while not rqueue.empty():
-            item = rqueue.get()
-            if item is not None:
-                segments.append(item.text)
+            items.append(rqueue.get())
 
-        assert segments == ["hello", "world", "!", ""]
+        assert items[-1] is None
+        assert [item.text for item in items[:-1]] == ["hello", "world", "!", ""]
+        assert items[0].prompt_tps == pytest.approx(184.431)
+        assert items[0].cached_tokens == 7
 
     def test_server_token_streamer_flushes_incomplete_utf8_on_finalize(self):
         class ByteFallbackTokenizer:
@@ -7853,6 +8022,7 @@ class TestResponseGenerator:
         assert args.thinking_end_token == "</think>"
 
     def test_lifespan_preloads_configured_model_kinds(self, monkeypatch):
+        _reset_runtime(monkeypatch, model_cache=server.ModelCacheRegistry())
         preload_env = {
             "MLX_VLM_PRELOAD_MODEL": "language-demo",
             "MLX_VLM_PRELOAD_ADAPTER": "adapter-demo",
@@ -7865,7 +8035,9 @@ class TestResponseGenerator:
             monkeypatch.setenv(key, value)
         calls = []
 
-        def fake_get_cached_model(model_path, adapter_path=None, *, model_kind="auto"):
+        def fake_get_cached_model(
+            model_path, adapter_path=None, *, model_kind="auto", cancel_event=None
+        ):
             calls.append((model_path, adapter_path, model_kind))
             return SimpleNamespace(), None, SimpleNamespace(model_type=model_kind)
 
@@ -7904,7 +8076,10 @@ class TestResponseGenerator:
             monkeypatch.setenv("MLX_VLM_PRELOAD_" + key, kind)
         calls = []
 
-        def load(model_path, adapter_path=None, *, model_kind="auto"):
+        def load(
+            model_path, adapter_path=None, *, model_kind="auto", cancel_event=None
+        ):
+            assert (cancel_event is not None) == (model_kind == "text_generation")
             calls.append(model_kind)
             if model_kind == "audio_stt":
                 raise server.HTTPException(
@@ -7918,7 +8093,13 @@ class TestResponseGenerator:
 
         async def run():
             async with server._app_module.lifespan(server.app):
-                pass
+                async with httpx2.AsyncClient(
+                    transport=httpx2.ASGITransport(app=server.app),
+                    base_url="http://test",
+                ) as client:
+                    health = await client.get("/health")
+                assert health.status_code == 200
+                assert "audio_stt" in health.json()["preload_failures"]
 
         asyncio.run(run())
         assert calls == list(kinds.values())
@@ -7930,9 +8111,12 @@ class TestResponseGenerator:
         assert "audio_tts" not in server.runtime.preload_failures
 
     def test_lifespan_propagates_language_model_failure(self, monkeypatch):
+        _reset_runtime(monkeypatch)
         monkeypatch.setenv("MLX_VLM_PRELOAD_MODEL", "language-demo")
 
-        def fake_get_cached_model(model_path, adapter_path=None, *, model_kind="auto"):
+        def fake_get_cached_model(
+            model_path, adapter_path=None, *, model_kind="auto", cancel_event=None
+        ):
             raise server.HTTPException(
                 status_code=500, detail="language model exploded"
             )
@@ -8449,19 +8633,28 @@ class TestResponseGenerator:
             return [], True
 
         handled = []
+
+        def fake_generate_diffusion(
+            uid, rq, raw, args, cancelled, log_state=None, *, apc_semantic_hash
+        ):
+            handled.append((uid, rq, raw, args, apc_semantic_hash))
+            yield from ()
+
         gen._collect_pending_requests = fake_collect_diffusion_requests
-        gen._generate_diffusion = lambda uid, rq, raw, args, cancelled, log_state=None, *, apc_semantic_hash: handled.append(
-            (uid, raw, args, apc_semantic_hash)
-        )
+        gen._generate_diffusion = fake_generate_diffusion
 
         gen._run_diffusion()
 
         assert len(handled) == 1
-        assert handled[0][2].max_tokens == 1
+        uid, output, raw, args, semantic_hash = handled[0]
+        assert uid == 1
+        assert output is rqueue
+        assert raw is request.raw_inputs
+        assert args is request.args and args.max_tokens == 1
         assert isinstance(rqueue.get_nowait(), server.GenerationContext)
         assert rqueue.get_nowait() is None
 
-        assert handled[0][3] == 37
+        assert semantic_hash == 37
 
 
 class TestSplitThinking:
@@ -11637,6 +11830,7 @@ def settings_client(monkeypatch, tmp_path):
             self.processor = NS()
             self.config = NS(model_type="test")
             self.apc_manager = kwargs["apc_manager"]
+            self.load_progress_callback = kwargs["load_progress_callback"]
             self.stopped = False
             generators.append(self)
 
@@ -11655,6 +11849,149 @@ def settings_client(monkeypatch, tmp_path):
         if not generator.stopped:
             generator.stop_and_join()
     client.close()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_primary_preload_holds_readiness_and_fails_startup(
+    settings_client, monkeypatch, fail
+):
+    _, generators = settings_client
+    for key in list(os.environ):
+        if key.startswith("MLX_VLM_PRELOAD_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("MLX_VLM_PRELOAD_MODEL", "demo")
+    monkeypatch.setenv("MLX_VLM_SERVER_API_KEY", "test-key")
+    entered, release = Event(), Event()
+    generator_class = server._app_module.ResponseGenerator
+    ready = generator_class.wait_until_ready
+
+    def loading(self):
+        self.load_progress_callback(
+            {"stage": "evaluating_layers", "completed_layers": 1, "total_layers": 2}
+        )
+        entered.set()
+        assert release.wait(5)
+        if fail:
+            raise ValueError("broken checkpoint")
+        return ready(self)
+
+    monkeypatch.setattr(generator_class, "wait_until_ready", loading)
+
+    async def check():
+        context = server._app_module.lifespan(server.app)
+        startup = asyncio.create_task(context.__aenter__())
+        client = httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=server.app),
+            base_url="http://test",
+            headers={"Authorization": "Bearer test-key"},
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            assert not startup.done()
+            denied = await client.get("/health", headers={"Authorization": "wrong"})
+            assert denied.status_code == 401
+            health = await asyncio.wait_for(client.get("/health"), 1)
+            body = health.json()
+            assert health.status_code == 503 and health.headers["Retry-After"] == "1"
+            assert body["status"] == "loading" and not body["model_ready"]
+            assert body["preload_in_progress"] and body["loaded_model"] is None
+            assert body["model_load_progress"]["stage_percent"] == 50.0
+            metrics = (await client.get("/metrics")).json()["server"]
+            assert metrics["model_load_progress"] == body["model_load_progress"]
+            for route in (
+                "/v1/responses",
+                "/v1/chat/completions",
+                "/v1/messages",
+                "/v1/responses/input_tokens",
+            ):
+                pending = await client.post(
+                    route,
+                    json={
+                        "model": "demo",
+                        "input": "Hello",
+                        "messages": [{"role": "user", "content": "Hello"}],
+                        "max_tokens": 8,
+                    },
+                )
+                assert pending.status_code == 503
+                assert pending.json()["detail"]["code"] == "model_loading"
+                assert pending.headers["Retry-After"] == "1"
+            assert (await client.post("/unload")).status_code == 409
+            assert (await client.patch("/v1/settings", json={})).status_code == 409
+        finally:
+            release.set()
+
+        try:
+            if fail:
+                with pytest.raises(ValueError, match="broken checkpoint"):
+                    await asyncio.wait_for(startup, 2)
+                health = await client.get("/health")
+                assert health.status_code == 503
+                assert health.json()["status"] == "failed"
+                assert health.json()["model_load_progress"]["stage"] == "failed"
+                assert not health.json()["model_ready"]
+                assert health.json()["preload_failures"]["text_generation"][
+                    "error"
+                ] == ("broken checkpoint")
+            else:
+                await asyncio.wait_for(startup, 2)
+                health = await client.get("/health")
+                assert health.status_code == 200
+                assert health.json()["model_ready"]
+                assert health.json()["model_load_progress"]["stage"] == "ready"
+                await context.__aexit__(None, None, None)
+            assert len(generators) == 1 and generators[0].stopped
+            assert not server.runtime.model_cache
+            assert server.runtime.response_generator is None
+        finally:
+            await client.aclose()
+
+    asyncio.run(check())
+
+
+def test_shutdown_cancels_preload_at_next_boundary(settings_client, monkeypatch):
+    _, generators = settings_client
+    monkeypatch.setenv("MLX_VLM_PRELOAD_MODEL", "demo")
+    monkeypatch.setenv("MLX_VLM_PRELOAD_MESH_MODEL", "must-not-start")
+    entered, release = Event(), Event()
+    generator_class = server._app_module.ResponseGenerator
+    ready = Mock(wraps=generator_class.wait_until_ready)
+
+    def loading(self):
+        self.load_progress_callback(
+            {"stage": "evaluating_layers", "completed_layers": 0, "total_layers": 2}
+        )
+        entered.set()
+        # Stand in for one indivisible native evaluation already in progress.
+        assert release.wait(5)
+        self.load_progress_callback(
+            {"stage": "evaluating_layers", "completed_layers": 1, "total_layers": 2}
+        )
+        return ready(self)
+
+    monkeypatch.setattr(generator_class, "wait_until_ready", loading)
+    mesh = Mock(side_effect=AssertionError("Shutdown must skip the next preload"))
+    monkeypatch.setattr(server._app_module, "load_3d_model", mesh)
+
+    async def check():
+        context = server._app_module.lifespan(server.app)
+        startup = asyncio.create_task(context.__aenter__())
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            startup.cancel()
+            await asyncio.sleep(0)
+            assert not startup.done() and not generators[0].stopped
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(startup, 2)
+        assert generators[0].stopped and not server.runtime.model_cache
+        assert not server.runtime.preload_in_progress
+        assert not server.runtime.preload_failures
+        ready.assert_not_called()
+        mesh.assert_not_called()
+
+    asyncio.run(check())
 
 
 def test_live_image_limits_preserve_loaded_model_and_request_snapshot(
@@ -12060,6 +12397,12 @@ def _reset_runtime(monkeypatch, **overrides):
     state = dict(
         model_cache=server.ModelCacheRegistry(),
         response_generator=None,
+        model_load_progress=None,
+        preload_in_progress=False,
+        preload_failures={},
+        cluster_manager=None,
+        distributed_coordinator=None,
+        distributed_worker=None,
         apc_manager=None,
     )
     for name, value in (state | overrides).items():
@@ -12625,6 +12968,214 @@ def test_responses_truncated_preopened_reasoning(client, continuous, stream):
     assert item["summary"] == [{"type": "summary_text", "text": text}]
 
 
+_MUSE_CALL = (
+    "to=self<|message|>I need the weather tool.<|eom|>"
+    "<|start|>assistant to=get_weather<|message|>"
+    '<atem:function_calls><atem:invoke name="get_weather">'
+    '<atem:parameter name="city">Warsaw</atem:parameter>'
+    "</atem:invoke></atem:function_calls>"
+)
+
+
+def _anthropic_stream_stop(response):
+    (delta,) = [e["delta"] for e in _data(response) if e.get("type") == "message_delta"]
+    return delta["stop_reason"], delta["stop_sequence"]
+
+
+@pytest.mark.parametrize(
+    "chunks,unread",
+    [
+        (["Hello STOP secret tail"], 0),
+        (["Hello ", "STOP", " secret", " tail"], 2),
+        (["Hello ST", "OP secret", " tail"], 1),
+    ],
+    ids=["one-chunk", "whole-match", "split-match"],
+)
+def test_anthropic_stream_cuts_text_at_stop_sequence(client, chunks, unread):
+    with _endpoint(result=_result("".join(chunks))):
+        ordinary = _post(client, "messages", stop_sequences=["STOP"])
+    tokens = [_token(text) for text in chunks[:-1]]
+    tokens.append(_token(chunks[-1], finish_reason="stop"))
+    remaining = iter(tokens)
+    streamed = _stream_response(
+        client,
+        remaining,
+        "messages",
+        stop_sequences=["NEVER", "STOP"],
+    )
+
+    assert ordinary.json()["content"] == [dict(type="text", text="Hello ")]
+    assert _joined(_deltas(streamed, "messages"), "text") == "Hello "
+    assert _anthropic_stream_stop(streamed) == ("stop_sequence", "STOP")
+    # Generation stops at the match instead of running to the end.
+    assert len(list(remaining)) == unread
+
+
+def test_anthropic_stream_releases_unmatched_stop_prefix(client):
+    tokens = [_token("Hello ST"), _token("AR done", finish_reason="stop")]
+    streamed = _stream_response(client, tokens, "messages", stop_sequences=["STOP"])
+
+    assert _joined(_deltas(streamed, "messages"), "text") == "Hello STAR done"
+    assert _anthropic_stream_stop(streamed) == ("end_turn", None)
+
+
+@pytest.mark.parametrize("previous_call", [False, True])
+@pytest.mark.parametrize("chunking", ["whole", "split-stop", "characters"])
+@pytest.mark.parametrize("finish_reason", [None, "stop"])
+def test_anthropic_stream_discards_tool_calls_after_stop(
+    client, previous_call, chunking, finish_reason
+):
+    before = '<tool_call>{"name":"get_time","arguments":{}}</tool_call>'
+    after = '<tool_call>{"name":"get_weather","arguments":{}}</tool_call>'
+    text = (before if previous_call else "") + "Hello STOP" + after
+    stop_at = text.index("STOP")
+    chunks = {
+        "whole": [text],
+        "split-stop": [text[: stop_at + 2], text[stop_at + 2 :]],
+        "characters": list(text),
+    }[chunking]
+    tokens = [_token(chunk) for chunk in chunks]
+    tokens[-1].finish_reason = finish_reason
+    streamed = _stream_response(
+        client,
+        tokens,
+        "messages",
+        endpoint=dict(parser=_JSON_TOOLS),
+        tools=[_tool(name, "messages") for name in ("get_time", "get_weather")],
+        stop_sequences=["STOP"],
+    )
+
+    assert _joined(_deltas(streamed, "messages"), "text") == "Hello "
+    calls = [
+        event["content_block"]["name"]
+        for event in _data(streamed)
+        if event.get("content_block", {}).get("type") == "tool_use"
+    ]
+    assert calls == (["get_time"] if previous_call else [])
+    assert _anthropic_stream_stop(streamed) == (
+        ("tool_use", None) if previous_call else ("stop_sequence", "STOP")
+    )
+
+
+@pytest.mark.parametrize("reasoning", ["STOP", "STOP <tool_call>example"])
+@pytest.mark.parametrize("previous_call", [False, True])
+def test_anthropic_stream_stop_ignores_thinking_and_tool_arguments(
+    client, reasoning, previous_call
+):
+    before = '<tool_call>{"name":"get_time","arguments":{"text":"STOP"}}</tool_call>'
+    after = '<tool_call>{"name":"get_weather","arguments":{}}</tool_call>'
+    text = (
+        "<think>"
+        + reasoning
+        + "</think>"
+        + (before if previous_call else "")
+        + "Hello STOP"
+        + after
+    )
+    streamed = _stream_response(
+        client,
+        [_token(text, finish_reason="stop")],
+        "messages",
+        endpoint=dict(parser=_JSON_TOOLS),
+        tools=[_tool(name, "messages") for name in ("get_time", "get_weather")],
+        stop_sequences=["STOP"],
+        enable_thinking=True,
+    )
+
+    assert _thinking_text(streamed, "messages") == (reasoning, "Hello ")
+    calls = [
+        event["content_block"]["name"]
+        for event in _data(streamed)
+        if event.get("content_block", {}).get("type") == "tool_use"
+    ]
+    assert calls == (["get_time"] if previous_call else [])
+
+
+@pytest.mark.parametrize(
+    "before,after,sequences,expected",
+    [
+        ("Hello AB", "X", ["ABC", "B"], "Hello A"),
+        ("Hello ST", "OP", ["ST OP"], "Hello "),
+        ("Hello ", "tail", [" "], "Hello"),
+    ],
+)
+def test_anthropic_stream_discards_calls_while_stop_is_buffered(
+    client, before, after, sequences, expected
+):
+    call = '<tool_call>{"name":"get_weather","arguments":{}}</tool_call>'
+    streamed = _stream_response(
+        client,
+        [_token(before), _token(call), _token(after, finish_reason="stop")],
+        "messages",
+        endpoint=dict(parser=_JSON_TOOLS),
+        tools=[_tool(api="messages")],
+        stop_sequences=sequences,
+    )
+
+    assert _joined(_deltas(streamed, "messages"), "text") == expected
+    assert not any(
+        event.get("content_block", {}).get("type") == "tool_use"
+        for event in _data(streamed)
+    )
+    assert _anthropic_stream_stop(streamed) == ("stop_sequence", sequences[-1])
+
+
+def test_anthropic_response_template_discards_tool_calls_after_stop(client):
+    config = NS(model_type="muse_glimmer")
+    call = _MUSE_CALL[_MUSE_CALL.index("<|start|>assistant to=get_weather") :]
+    text = "to=user<|message|>Hello STOP<|eom|>" + call
+    streamed = _stream_response(
+        client,
+        [_token(text, finish_reason="stop")],
+        "messages",
+        endpoint=dict(
+            config=config,
+            processor=NS(config=config, tokenizer=_MuseResponseTemplateTokenizer()),
+            parser=load_tool_module("atem"),
+        ),
+        tools=[_tool(api="messages")],
+        stop_sequences=["STOP"],
+    )
+
+    assert _joined(_deltas(streamed, "messages"), "text") == "Hello "
+    assert not any(
+        event.get("content_block", {}).get("type") == "tool_use"
+        for event in _data(streamed)
+    )
+    assert _anthropic_stream_stop(streamed) == ("stop_sequence", "STOP")
+
+
+@pytest.mark.parametrize("finish_reason", [None, "stop"])
+@pytest.mark.parametrize(
+    "text,sequences,expected,matched",
+    [
+        ("ABCtail", ["ABC", "B"], "", "ABC"),
+        ("ABXtail", ["ABC", "B"], "A", "B"),
+        ("AB", ["ABC", "B"], "A", "B"),
+        ("ABCDtail", ["ABCD", "ABC"], "", "ABCD"),
+        ("ABCXtail", ["ABCD", "ABC"], "", "ABC"),
+        ("ABCDtail", ["ABC", "ABCD"], "", "ABC"),
+        ("Hello ST", ["STOP"], "Hello ST", None),
+    ],
+)
+def test_anthropic_stream_overlapping_stops_are_chunk_independent(
+    client, text, sequences, expected, matched, finish_reason
+):
+    chunkings = [[text], list(text)]
+    chunkings.extend([text[:split], text[split:]] for split in range(1, len(text)))
+    for chunks in chunkings:
+        tokens = [_token(chunk) for chunk in chunks]
+        tokens[-1].finish_reason = finish_reason
+        streamed = _stream_response(
+            client, tokens, "messages", stop_sequences=sequences
+        )
+        assert _joined(_deltas(streamed, "messages"), "text") == expected, chunks
+        assert _anthropic_stream_stop(streamed) == (
+            "stop_sequence" if matched else "end_turn",
+            matched,
+        ), chunks
+
+
 def _compaction_message(text, role="user"):
     return {"type": "message", "role": role, "content": text}
 
@@ -12732,6 +13283,28 @@ class _Batch:
                 self.active[uid] += 1
         return [], responses
 
+    def decode_step(self):
+        self.sizes.append(len(self.active))
+        responses = []
+        for uid, step in sorted(self.active.items()):
+            done = step + 1 == self.steps
+            responses.append(
+                NS(
+                    uid=uid,
+                    token=uid * 10 + step,
+                    token_logprob=0.0,
+                    finish_reason="length" if done else None,
+                )
+            )
+            if done:
+                del self.active[uid]
+            else:
+                self.active[uid] += 1
+        return responses
+
+    def prefill_step(self):
+        return []
+
 
 class _IdleBatch(_Batch):
     closed = False
@@ -12811,6 +13384,23 @@ def _drain(queue):
 
 class TestCompaction:
     """Responses compaction contracts and opt-in real-model integration."""
+
+    def test_distributed_chat_never_restores_rank_local_compaction_cache(
+        self, mocked, client, monkeypatch
+    ):
+        monkeypatch.setattr(server.runtime, "distributed_worker", object())
+        restore = Mock(side_effect=AssertionError("Rank-local compaction cache used"))
+        monkeypatch.setattr(compaction.chat_cache, "restore", restore)
+        monkeypatch.setitem(client.headers, "X-MLX-Distributed-Request", "a" * 32)
+        response = _post(
+            client,
+            distributed=True,
+            max_tokens=64,
+            context_management=[{"type": "compaction", "compact_threshold": 10000}],
+        )
+        assert response.status_code == 200, response.text
+        assert mocked.generate.call_count == 1
+        restore.assert_not_called()
 
     @pytest.fixture(autouse=True)
     def isolated_state(self, tmp_path, monkeypatch):
@@ -14988,6 +15578,183 @@ def test_audio_result_serialization(item, expected):
 # HTTP audio endpoints
 
 
+@pytest.mark.parametrize("when", ["before_start", "after_initialize"])
+def test_preload_cancellation_does_not_publish_model(settings_client, when):
+    _, generators = settings_client
+    stopping = Event()
+    if when == "before_start":
+        stopping.set()
+
+    original = server._app_module.ResponseGenerator.wait_until_ready
+
+    def ready(self):
+        result = original(self)
+        stopping.set()
+        return result
+
+    with patch.object(server._app_module.ResponseGenerator, "wait_until_ready", ready):
+        with pytest.raises(ModelLoadCancelled):
+            server._app_module.get_cached_model("demo", cancel_event=stopping)
+    assert len(generators) == (when == "after_initialize")
+    assert all(g.stopped for g in generators)
+    assert not server.runtime.model_cache
+    assert server.runtime.response_generator is None
+    assert server.runtime.apc_manager is None
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_local_loading_progress_is_observable_during_warmup(
+    settings_client, monkeypatch, fail
+):
+    _, generators = settings_client
+    entered, release = Event(), Event()
+    generator_class = server._app_module.ResponseGenerator
+    ready = generator_class.wait_until_ready
+
+    def loading(self):
+        self.load_progress_callback(
+            {
+                "stage": "evaluating_layers",
+                "completed_layers": 1,
+                "total_layers": 2,
+            }
+        )
+        entered.set()
+        assert release.wait(5)
+        if fail:
+            raise ValueError("broken checkpoint")
+        return ready(self)
+
+    monkeypatch.setattr(generator_class, "wait_until_ready", loading)
+    monkeypatch.setattr(
+        generator_class,
+        "_cpu_preprocess",
+        lambda *a, **k: {"input_ids": np.array([[1, 2, 3]])},
+        raising=False,
+    )
+    monkeypatch.setattr(openai, "apply_chat_template", lambda *a, **k: "prompt")
+    monkeypatch.setattr(
+        openai,
+        "_build_gen_args",
+        lambda *a, **k: NS(
+            to_template_kwargs=lambda: {}, preprocessing_kwargs=lambda: {}
+        ),
+    )
+
+    async def check():
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=server.app), base_url="http://test"
+        ) as client:
+            payload = {"model": "demo", "input": "Hello"}
+            pending = [
+                asyncio.create_task(
+                    client.post("/v1/responses/input_tokens", json=payload)
+                )
+                for _ in range(1 if fail else 2)
+            ]
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                health = await asyncio.wait_for(client.get("/health"), 1)
+                progress = health.json()["model_load_progress"]
+                assert progress["stage"] == "evaluating_layers"
+                assert progress["stage_percent"] == 50.0
+                assert (
+                    progress["completed_layers"] == 1 and progress["total_layers"] == 2
+                )
+                assert progress["model"] == "demo" and progress["elapsed_seconds"] >= 0
+                busy = await client.post("/unload")
+                assert busy.status_code == 409
+                assert busy.json()["detail"]["code"] == "model_loading"
+            finally:
+                release.set()
+                responses = await asyncio.gather(*pending)
+            assert all(r.status_code == (400 if fail else 200) for r in responses)
+            assert len(generators) == 1
+            progress = (await client.get("/health")).json()["model_load_progress"]
+            assert progress["stage"] == ("failed" if fail else "ready")
+            assert progress["stage_percent"] is None
+            if fail:
+                assert generators[0].stopped
+            else:
+                assert (await client.post("/unload")).status_code == 200
+                assert (await client.get("/health")).json()[
+                    "model_load_progress"
+                ] is None
+
+    asyncio.run(check())
+
+
+def test_apc_patch_reaches_next_model_request(settings_client, tmp_path):
+    client, generators = settings_client
+    cfg = server.runtime.config
+    assert cfg.apc_enabled is False
+    server.get_cached_model("demo")
+    assert server.runtime.apc_manager is None
+    settings = {
+        "kv_quant_scheme": "turboquant",
+        "apc_enabled": True,
+        "apc_disk_enabled": True,
+        "apc_disk_path": str(tmp_path / "live"),
+        "apc_block_size": 32,
+        "apc_num_blocks": 8,
+        "apc_disk_max_gb": 0,
+        "apc_memory_max_gb": 1,
+        "apc_memory_reserve_gb": 0.25,
+        "apc_disk_queue_max_gb": 0,
+        "apc_disk_shard_max_blocks": 64,
+        "apc_checkpoint_entries": 3,
+        "apc_checkpoint_interval_tokens": 128,
+        "apc_checkpoint_guard_tokens": 2,
+    }
+    response = client.patch("/v1/settings", json=settings)
+    assert response.status_code == 200
+    assert response.json()["applied"] == settings
+    assert response.json()["rejected"] == []
+    assert response.json()["reload_kinds"] == ["text_generation"]
+    assert cfg.kv_quant_scheme == "turboquant" and cfg.apc_enabled is True
+    assert len(generators) == 1  # Configuration changes apply at the next load.
+
+    body = client.get("/v1/settings").json()
+    assert settings.keys() <= {knob["name"] for knob in body["schema"]}
+    assert {name: body["current"][name] for name in settings} == settings
+    server.get_cached_model("demo")
+    assert len(generators) == 2 and generators[0].stopped
+    manager = server.runtime.apc_manager
+    assert manager is generators[-1].apc_manager
+    assert (manager.block_size, manager.num_blocks) == (32, 8)
+    _apc_budget(manager, 1 << 30, 1 << 28, None, 0)
+    assert manager._exact_cache_max == 3
+    assert manager.checkpoint_interval_tokens == 128
+    assert manager.exact_cache_guard_tokens == 2
+    assert manager.disk.dir.parent == tmp_path / "live"
+    assert manager.disk._shard_max_blocks == 64
+    assert client.get("/v1/cache/stats").json()["memory_max_bytes"] == 1 << 30
+
+    response = client.patch("/v1/settings", json=settings)
+    assert response.json()["reload_kinds"] == []  # A no-op retains the model/cache.
+    server.get_cached_model("demo")
+    assert len(generators) == 2
+
+    client.patch("/v1/settings", json={"apc_memory_max_gb": 0})
+    server.get_cached_model("demo")
+    assert server.runtime.apc_manager.memory_max_bytes == 0
+    assert all(not thread.is_alive() for thread in manager.disk._workers)
+
+    body = client.patch(
+        "/v1/settings", json={"op": "replace", "values": {"kv_quant_scheme": "uniform"}}
+    ).json()
+    assert body["op"] == "replace"
+    assert cfg.kv_quant_scheme == "uniform" and cfg.apc_enabled is False
+    server.get_cached_model("demo")
+    assert server.runtime.apc_manager is None
+    assert client.get("/v1/cache/stats").json() == {"enabled": False}
+
+
+def _apc_budget(manager, memory, reserve, disk, queue):
+    assert (manager.memory_max_bytes, manager.memory_reserve_bytes) == (memory, reserve)
+    assert (manager.disk.max_bytes, manager.disk.queue_max_bytes) == (disk, queue)
+
+
 @pytest.fixture
 def audio_client(reset_audio_runtime):
     with TestClient(server.app) as test_client:
@@ -15130,7 +15897,82 @@ def test_audio_transcription_request(
     else:
         assert response.json() == {"text": text}
     assert {key: fake.calls[0][key] for key in forwarded} == forwarded
+    assert fake.calls[0]["max_tokens"] == 1024
     loader.assert_called_once_with("fake-stt", model_kind="audio_stt")
+
+
+@pytest.mark.parametrize(
+    "generate, options, expected",
+    [
+        (lambda audio, *, max_tokens=16384: max_tokens, {}, None),
+        (lambda audio, *, max_tokens=None: max_tokens, {}, None),
+        (lambda audio, *, max_tokens=16384: max_tokens, {"max_tokens": 0}, 0),
+        (lambda audio, *, max_tokens: max_tokens, {}, 1024),
+        (lambda audio: None, {"max_tokens": 3}, None),
+    ],
+    ids=["model-default", "none-default", "explicit-cap", "required", "unsupported"],
+)
+def test_audio_transcription_budget(generate, options, expected):
+    request = server_audio.AudioTranscriptionRequest(model="test", **options)
+    kwargs = server_audio._build_stt_generate_kwargs(
+        NS(generate=generate), request, translate=False
+    )
+    assert kwargs.get("max_tokens") == expected
+
+
+def test_transcription_token_count_does_not_imply_truncation(audio_client, monkeypatch):
+    fake, _ = _audio_backend(
+        monkeypatch, {"text": "Transcript", "generation_tokens": 64}
+    )
+    monkeypatch.setattr(
+        server_audio, "audio_read", lambda *a, **kw: (np.zeros(160), 16000)
+    )
+    response = _upload(audio_client, max_tokens="64")
+    assert response.status_code == 200
+    assert fake.calls[0]["max_tokens"] == 64
+    assert response.json() == {"text": "Transcript"}
+    assert "x-mlx-finish-reason" not in response.headers
+    assert audio_client.get("/metrics").json()["latest"]["finish_reason"] is None
+
+
+@pytest.mark.parametrize("response_format", ["json", "text", "ndjson"])
+def test_transcription_reports_backend_finish_reason(
+    audio_client, monkeypatch, response_format
+):
+    fake, _ = _audio_backend(monkeypatch)
+    monkeypatch.setattr(
+        server_audio, "audio_read", lambda *a, **kw: (np.zeros(160), 16000)
+    )
+
+    def generate(audio, *, stream=False, **kwargs):
+        if stream:
+            return iter(
+                [
+                    {"text": "Partial"},
+                    {"text": "", "is_final": True, "finish_reason": "length"},
+                ]
+            )
+        return NS(text="Partial", finish_reason="length")
+
+    monkeypatch.setattr(fake, "generate", generate)
+    response = _upload(
+        audio_client,
+        response_format=response_format,
+        stream=str(response_format == "ndjson").lower(),
+    )
+    assert response.status_code == 200
+    if response_format == "ndjson":
+        first, final = map(json.loads, response.text.splitlines())
+        assert first["text"] == "Partial"
+        assert "finish_reason" not in first
+        assert final["is_final"]
+        assert final["finish_reason"] == "length"
+    elif response_format == "text":
+        assert response.text == "Partial"
+        assert response.headers["x-mlx-finish-reason"] == "length"
+    else:
+        assert response.json() == {"text": "Partial", "finish_reason": "length"}
+    assert audio_client.get("/metrics").json()["latest"]["finish_reason"] == "length"
 
 
 @pytest.mark.parametrize(
@@ -17106,7 +17948,9 @@ def test_prefill_memory_error_only_fails_the_refused_request():
     refused, peer = Queue(), Queue()
     active = {10: {"rqueue": refused}, 11: {"rqueue": peer}}
     error = APCAdmissionError("Cannot fit prefill", uid=10)
-    engine = SimpleNamespace(next=Mock(side_effect=error), remove=Mock())
+    engine = SimpleNamespace(
+        decode_step=lambda: [], prefill_step=Mock(side_effect=error), remove=Mock()
+    )
     generator = ResponseGenerator.__new__(ResponseGenerator)
     generator._step(engine, active)
     assert list(active) == [11]
@@ -17323,3 +18167,328 @@ def test_text_prompt_built_without_chat_template(monkeypatch, wrapped):
         + "<Instruct>: instruct\n\n<Query>: query\n\n<Document>: document"
     )
     assert captured == [encoded[prompt] + encoded[server_reranking.TEXT_SUFFIX]]
+
+
+@pytest.fixture(
+    params=[
+        "llada2_moe",
+        "nemotron_labs_diffusion",
+        "diffusion_gemma",
+        "diffusion_gemma_apc",
+    ]
+)
+def diffusion_worker(request, monkeypatch):
+    from mlx_vlm.models import llada2_moe, nemotron_labs_diffusion
+    from mlx_vlm.tests.test_diffusion_models import (
+        FakeProcessor,
+        _llada_config,
+        make_diffusion_model,
+    )
+
+    mx.random.seed(0)
+    if request.param.startswith("diffusion_gemma"):
+        model = make_diffusion_model()
+        model.config.eos_token_id = 999999
+    elif request.param == "llada2_moe":
+        model = llada2_moe.Model(_llada_config(eos_token_id=999999))
+    else:
+        config = nemotron_labs_diffusion.ModelConfig(
+            model_type="nemotron_labs_diffusion",
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            max_position_embeddings=128,
+            eos_token_id=999999,
+            mask_token_id=127,
+            default_generation_mode="diffusion",
+            rope_parameters={
+                "rope_type": "default",
+                "rope_theta": 1000000.0,
+                "llama_4_scaling_beta": 0.1,
+                "original_max_position_embeddings": 64,
+            },
+        )
+        model = nemotron_labs_diffusion.Model(config)
+    # Cross-thread lazy parameter initialization is invalid on MLX.
+    mx.eval(model.parameters())
+    processor = FakeProcessor()
+    manager = None
+    tokens = [4, 5]
+    if request.param.endswith("_apc"):
+        tokens = list(range(2, 13))
+        manager = apc_module.APCManager(
+            num_blocks=64,
+            block_size=2,
+            overrides={"checkpoint_interval_tokens": 4, "reserve_gb": 0},
+        )
+        manager.exact_cache_min_tokens = 1
+    monkeypatch.setattr(
+        generation,
+        "load_model_resources",
+        lambda *a, **k: (model, processor, model.config),
+    )
+    monkeypatch.setattr(
+        Generator,
+        "_preprocess_request",
+        lambda *a, **k: {"input_ids": mx.array([tokens], mx.int32)},
+    )
+    monkeypatch.setattr(
+        Generator, "_make_thinking_budget_criteria", lambda *a, **k: None
+    )
+    worker = Generator("tiny-diffusion-resume", apc_manager=manager)
+    worker.wait_until_ready(timeout=10)
+    try:
+        yield worker
+    finally:
+        worker.stop_and_join()
+
+
+@pytest.mark.parametrize("temperature", [0.0, 0.7])
+def test_diffusion_resume_preserves_blocks_and_serves_other_requests(
+    diffusion_worker, temperature
+):
+    worker = diffusion_worker
+    args = Args(
+        max_tokens=12,
+        block_length=4,
+        max_denoising_steps=4,
+        temperature=temperature,
+        seed=47,
+    )
+    _, baseline_reader = worker.generate("prompt", args=args)
+    baseline = list(baseline_reader)
+
+    class PausingSession(sessions.InferenceSession):
+        def put(self, token):
+            super().put(token)
+            if len(self.history) in (1, 2) and token is not None:
+                self.pause(self.lease)
+
+    session = PausingSession()
+    _, reader = worker.generate("prompt", args=args, session=session)
+    resumed = []
+    for cursor in (0, 1):
+        resumed.append(next(reader))
+        reader.close()
+        assert session.paused
+        count = len(session.history)
+        elapsed = session.generation_time
+        # Same worker and model, different random sequence. It must complete
+        # while the first generation remains paused at its committed block.
+        _, other_reader = worker.generate(
+            "other",
+            args=Args(
+                max_tokens=5,
+                block_length=4,
+                max_denoising_steps=4,
+                temperature=0.7,
+                seed=81,
+            ),
+        )
+        other = list(other_reader)
+        assert other[-1].finish_reason == "length"
+        assert len(session.history) == count
+        assert session.generation_time == elapsed
+        lease = session.claim()
+        reader = session.reader(cursor=cursor + 1, lease=lease, timeout=10)
+    resumed.extend(reader)
+    assert [(t.text, t.token, t.token_count, t.finish_reason) for t in resumed] == [
+        (t.text, t.token, t.token_count, t.finish_reason) for t in baseline
+    ]
+    assert resumed[-1].generation_tokens == 12
+    assert session.finished
+    if worker.apc_manager is not None:
+        assert resumed[0].cached_tokens == 10
+        assert worker.apc_manager.stats.hits > 0
+
+
+@pytest.mark.parametrize("action", ["expire", "dispose", "unload", "cancel"])
+def test_diffusion_releases_stopped_generator(diffusion_worker, monkeypatch, action):
+    worker = diffusion_worker
+    closed = Event()
+    first_block = Event()
+    original = worker.model.language_model.generate_blocks
+
+    def tracked(*args, **kwargs):
+        try:
+            return (yield from original(*args, **kwargs))
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(worker.model.language_model, "generate_blocks", tracked)
+
+    class PausingSession(sessions.InferenceSession):
+        def put(self, token):
+            super().put(token)
+            if self.history:
+                self.pause(self.lease)
+                first_block.set()
+
+    session = PausingSession()
+    ctx, reader = worker.generate(
+        "prompt",
+        args=Args(
+            max_tokens=12,
+            block_length=4,
+            max_denoising_steps=4,
+            seed=47,
+        ),
+        session=session,
+    )
+    assert first_block.wait(10)
+    assert next(reader).token_count > 0
+    reader.close()
+    if action == "expire":
+        session.touched -= session.ttl + 1
+    elif action == "dispose":
+        session.dispose()
+    elif action == "unload":
+        worker.stop_and_join()
+    else:
+        worker._cancel(ctx.uid)
+    assert closed.wait(5)
+    assert session.finished or session.error is not None
+    if action != "cancel":
+        with pytest.raises(ValueError):
+            session.claim()
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+def test_diffusion_http_checkpoint_replays_without_regeneration(
+    diffusion_worker, client, monkeypatch, api
+):
+    worker = diffusion_worker
+    monkeypatch.setattr(continuation, "CHECKPOINTS", continuation.Checkpoints())
+    options = dict(
+        stream=True,
+        max_tokens=12,
+        max_output_tokens=12,
+        block_length=4,
+        max_denoising_steps=4,
+        temperature=0.7,
+        seed=47,
+    )
+
+    def text(response):
+        if api == "responses":
+            return _data(response)[-1]["response"]["output_text"]
+        return "".join(d.get("content") or "" for d in _deltas(response))
+
+    with _endpoint(generator=worker):
+        original = _post(client, api, resumable=True, **options)
+        assert original.status_code == 200
+        checkpoint = next(
+            e["continuation"]
+            for e in _data(original)
+            if e.get("continuation", {}).get("cursor") == 1
+            and e["continuation"]["content"] > 0
+        )
+        monkeypatch.setattr(
+            worker, "generate", Mock(side_effect=AssertionError("restarted generation"))
+        )
+        resumed = _post(client, api, continuation=checkpoint, **options)
+        assert resumed.status_code == 200
+        assert text(original)[: checkpoint["content"]] + text(resumed) == text(original)
+        worker.generate.assert_not_called()
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_minimax_thinking_delimiters_at_every_chunk_boundary(started):
+    from mlx_vlm.server.responses_state import ThinkingStreamState
+
+    text = ("" if started else "<mm:think>") + "reasoning" + "</mm:think>\nanswer"
+    for split in range(len(text) + 1):
+        parser = ThinkingStreamState(started)
+        deltas = [parser.feed(text[:split]), parser.feed(text[split:], last=True)]
+        assert "".join(d.reasoning or "" for d in deltas) == "reasoning"
+        assert "".join(d.content or "" for d in deltas) == "answer"
+    parser = ThinkingStreamState(started)
+    deltas = [parser.feed(ch) for ch in text] + [parser.feed("", last=True)]
+    assert "".join(d.reasoning or "" for d in deltas) == "reasoning"
+    assert "".join(d.content or "" for d in deltas) == "answer"
+
+
+@pytest.mark.parametrize("continuous", [False, True])
+def test_responses_generation_progress_uses_native_timing_field(client, continuous):
+    chunks = [
+        NS(
+            text=text,
+            emitted_at=when,
+            generation_tokens=count,
+            prompt_tokens=3,
+            finish_reason=finish,
+        )
+        for text, when, count, finish in (
+            ("hello", 10.0, 1, None),
+            (" there", 10.5, 2, "stop"),
+        )
+    ]
+    with _endpoint(chunks=chunks, generator=_streaming(chunks) if continuous else None):
+        wire = _post(client, "responses", stream=True)
+    assert wire.status_code == 200, wire.text
+    events = _data(wire)
+    progress = [e for e in events if e["type"] == "response.generation_progress"]
+    assert [e["output_tokens"] for e in progress] == [1, 2]
+    assert "timings" not in progress[0]  # No measured interval yet.
+    assert progress[1]["timings"] == {"predicted_per_second": 2.0}
+    text = [e for e in events if e["type"] == "response.output_text.delta"]
+    assert text[-1]["timings"] == progress[-1]["timings"]
+    assert events[-1]["type"] == "response.completed"
+
+
+def test_responses_emit_real_prefill_progress_before_first_token(client):
+    tokens = [
+        _token(
+            token_count=0,
+            prompt_progress={
+                "status": status,
+                "processed_tokens": count,
+                "total_tokens": 16,
+            },
+        )
+        for status, count in (("started", 0), ("in_progress", 8), ("completed", 16))
+    ]
+    tokens.append(_token("answer", finish_reason="stop"))
+    with _endpoint(generator=_streaming(tokens, prompt_tokens=16)):
+        response = _post(client, "responses", stream=True)
+    events = _data(response)
+    prompt = [e for e in events if e.get("type") == "response.prompt_progress"]
+    assert [e["processed_tokens"] for e in prompt] == [0, 8, 16]
+    assert all(e["response_id"].startswith("resp_") for e in prompt)
+    first_text = next(
+        i for i, e in enumerate(events) if e.get("type") == "response.output_text.delta"
+    )
+    assert all(events.index(e) < first_text for e in prompt)
+    progress = [e for e in events if e.get("type") == "response.generation_progress"]
+    assert progress[-1]["output_tokens"] == 1
+    assert events[-1]["response"]["usage"]["output_tokens"] == 1
+
+
+def test_step_publishes_completed_response_before_failing_prefill():
+    gen, queue = _generator(), Queue()
+    active = {
+        1: dict(
+            rqueue=queue,
+            streamer=NS(advance=lambda *args: "ready"),
+            prompt_tps=10.0,
+            cached_tokens=0,
+        )
+    }
+    response = NS(uid=1, token=7, token_logprob=0.0, finish_reason="length")
+
+    def prefill_step():
+        token = queue.get_nowait()
+        assert token.text == "ready"
+        assert token.token == 7
+        assert token.finish_reason == "length"
+        assert queue.get_nowait() is None
+        assert 1 not in active
+        raise RuntimeError("unrelated prefill failed")
+
+    batch = NS(decode_step=lambda: [response], prefill_step=prefill_step)
+    with pytest.raises(RuntimeError, match="unrelated prefill failed"):
+        gen._step(batch, active)

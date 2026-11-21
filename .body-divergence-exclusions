@@ -53,7 +53,7 @@
 # --- C104 audit baseline, recorded 2026-10-06 before the v0.7.6 sync: upstream tests and
 # helpers PORTED byte-identically (C104(c)) into the fork-owned copies of test_generate /
 # test_server, placed in the fork's file layout. Ordering only; content matches upstream.
-mlx_vlm/tests/test_generate.py::test_prompt_processing_requests_only_required_trailing_logits  # C104(c) port @1dcc142d: byte-identical to upstream v0.7.6; placed in the fork-owned copy's layout, not upstream's order
+mlx_vlm/tests/test_generate.py::test_prompt_processing_requests_only_required_trailing_logits  # C104(c) port @fd6404fb: byte-identical to pinned upstream; placed in the fork-owned copy's layout
 mlx_vlm/tests/test_server.py::_assert_fields  # C104(c) port @1dcc142d: byte-identical to upstream v0.7.6; placed in the fork-owned copy's layout, not upstream's order
 mlx_vlm/tests/test_server.py::_deltas  # C104(c) port @1dcc142d: byte-identical to upstream v0.7.6; placed in the fork-owned copy's layout, not upstream's order
 mlx_vlm/tests/test_server.py::_endpoint  # C104(c) port @1dcc142d: byte-identical to upstream v0.7.6; placed in the fork-owned copy's layout, not upstream's order
@@ -61,7 +61,6 @@ mlx_vlm/tests/test_server.py::_feed_thinking  # C104(c) port @1dcc142d: byte-ide
 mlx_vlm/tests/test_server.py::_joined  # C104(c) port @1dcc142d: byte-identical to upstream v0.7.6; placed in the fork-owned copy's layout, not upstream's order
 mlx_vlm/tests/test_server.py::_msg  # C104(c) port @1dcc142d: byte-identical to upstream v0.7.6; placed in the fork-owned copy's layout, not upstream's order
 mlx_vlm/tests/test_server.py::_post  # C104(c) port @1dcc142d: byte-identical to upstream v0.7.6; placed in the fork-owned copy's layout, not upstream's order
-mlx_vlm/tests/test_server.py::_reset_runtime  # C104(c) port @1dcc142d: byte-identical to upstream v0.7.6; placed in the fork-owned copy's layout, not upstream's order
 mlx_vlm/tests/test_server.py::_result  # C104(c) port @1dcc142d: byte-identical to upstream v0.7.6; placed in the fork-owned copy's layout, not upstream's order
 mlx_vlm/tests/test_server.py::_stream_response  # C104(c) port @1dcc142d: byte-identical to upstream v0.7.6; placed in the fork-owned copy's layout, not upstream's order
 mlx_vlm/tests/test_server.py::_streaming  # C104(c) port @1dcc142d: byte-identical to upstream v0.7.6; placed in the fork-owned copy's layout, not upstream's order
@@ -96,7 +95,7 @@ mlx_vlm/tests/test_server.py::_capture_requests  # C104(c) port @b8bf04c6: byte-
 mlx_vlm/tests/test_server.py::_chat_request  # C104(c) port @b8bf04c6: byte-identical to upstream b8bf04c6 (harness for the #2529 ports, stage-C sync); placed in the fork-owned copy's layout, not upstream's order
 mlx_vlm/tests/test_server.py::_generator  # C104(c) port @b8bf04c6: byte-identical to upstream b8bf04c6 (harness for the #2529 ports, stage-C sync); placed in the fork-owned copy's layout, not upstream's order
 mlx_vlm/tests/test_server.py::_ready_generator  # C104(c) port @b8bf04c6: byte-identical to upstream b8bf04c6 (harness for the #2529 ports, stage-C sync); placed in the fork-owned copy's layout, not upstream's order
-mlx_vlm/tests/test_server.py::settings_client  # C104(c) port @b8bf04c6: byte-identical to upstream b8bf04c6 (harness for the #2529 ports, stage-C sync); placed in the fork-owned copy's layout, not upstream's order
+mlx_vlm/tests/test_server.py::settings_client  # C104(c) port @fd6404fb: byte-identical to pinned upstream; placed in the fork-owned copy's layout
 mlx_vlm/tests/test_generate.py::test_generate_step_penalties_ignore_image_markers  # C104(c) port @e9af3766: byte-identical to upstream e9af3766 (#2562/#2552, stage-D sync); placed in the fork-owned copy's layout, not upstream's order
 mlx_vlm/tests/test_generate.py::test_generate_step_preserves_history_across_prefill  # C104(c) port @e9af3766: byte-identical to upstream e9af3766 (#2562/#2552, stage-D sync); placed in the fork-owned copy's layout, not upstream's order
 mlx_vlm/tests/test_generate.py::test_nemotron_visual_prefix_chunked_generation  # C104(c) port @e9af3766: byte-identical to upstream e9af3766 (#2562/#2552, stage-D sync); placed in the fork-owned copy's layout, not upstream's order

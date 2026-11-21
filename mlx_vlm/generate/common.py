@@ -3,7 +3,6 @@ from __future__ import annotations
 import contextlib
 import logging
 import os  # Fork: configured logger and session-retirement toggle
-import threading as _threading  # Fork: lazy per-thread generation streams
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
@@ -11,6 +10,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_reduce
 
+from .. import _generation_stream
 from ..kv_quant import from_legacy as kv_quant_from_legacy
 from ..models import cache
 from ..models.cache import (  # Fork: prealloc caches are fork-only
@@ -40,39 +40,9 @@ DEFAULT_DIFFUSION_MIN_CANVAS_LENGTH = 64
 DEFAULT_DIFFUSION_MAX_DENOISING_STEPS = 48
 
 
-# ---------------------------------------------------------------------------
-# Fork: lazy per-thread generation stream.
-#
-# Upstream used a single module-level ``mx.new_thread_local_stream`` singleton.
-# That breaks when generation runs on worker threads (asyncio executors,
-# ThreadPoolExecutor, the server's BatchGenerator GPU thread): a stream object
-# created on one thread is not the one ``mx.async_eval`` resolves on another,
-# producing "no Stream(gpu, N) in current thread" errors.
-#
-# The architecturally-sound fix is to lazily resolve each thread's own default
-# stream the first time that thread enters generation code. Call sites use
-# ``_get_generation_stream()`` directly. The module-level ``generation_stream``
-# attribute is preserved via ``__getattr__`` for backward compatibility (older
-# callers / re-exports), materializing the calling thread's stream on access.
-# ---------------------------------------------------------------------------
-_thread_local_streams = _threading.local()
-
-
-def _get_generation_stream():
-    """Return (and lazily resolve) the calling thread's generation stream.
-
-    Uses ``mx.default_stream(device)`` rather than
-    ``mx.new_thread_local_stream``: the former returns each thread's
-    auto-registered default stream (matching the BatchGenerator GPU thread's
-    pattern in the server), while the latter creates a new stream object that
-    ``mx.async_eval`` cannot find on subsequent calls — the "no Stream(gpu, N)
-    in current thread" error.
-    """
-    stream = getattr(_thread_local_streams, "stream", None)
-    if stream is None:
-        stream = mx.default_stream(mx.default_device())
-        _thread_local_streams.stream = stream
-    return stream
+# Fork: share lazy stream resolution with the AR and speculative entry points.
+_get_generation_stream = _generation_stream._get_generation_stream
+_thread_local_streams = _generation_stream._thread_local_streams
 
 
 # ---------------------------------------------------------------------------
@@ -255,6 +225,31 @@ def _first_kv_offset(entries) -> int:
             if inner:
                 return inner
     return 0
+
+
+class DiffusionRNG:
+    """Request-owned PRNG keys using the same split order as MLX's global RNG."""
+
+    def __init__(self, seed=None):
+        if seed is None:
+            seed = int(mx.random.randint(0, 2**31 - 1).item())
+        self.key = mx.random.key(seed)
+
+    def __call__(self):
+        self.key, key = mx.random.split(self.key)
+        return key
+
+
+def consume_generator(iterator):
+    """Drain a generator and return its final value, closing it on failure."""
+    try:
+        while True:
+            try:
+                next(iterator)
+            except StopIteration as done:
+                return done.value
+    finally:
+        iterator.close()
 
 
 def resolve_sampling_defaults(

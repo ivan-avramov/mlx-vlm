@@ -74,6 +74,7 @@ from mlx_vlm.utils import (
     load_video,
     prepare_inputs,
     process_image,
+    resize_image,
     resolve_video_sampling,
     should_add_special_tokens,
 )
@@ -850,6 +851,60 @@ def test_auto_processor_routes_to_custom_loader(
         loader.reset_mock()
         assert AutoProcessor.from_pretrained(tmp_path) is sentinel
         loader.assert_called_once_with(tmp_path, trust_remote_code=True)
+
+
+def test_mistral_large4_processor_without_torch(tmp_path):
+    metadata = deepcopy(DATA["checkpoints"]["mistral3"])
+    metadata["config"]["model_type"] = "mistral_large4"
+    metadata["processor_config"]["processor_class"] = "PixtralProcessor"
+    _write_configs(tmp_path, **metadata)
+    image_tokens = ["[IMG]", "[IMG_BREAK]", "[IMG_END]"]
+    fast_tokenizer(
+        ("[UNK]", "[PAD]", "hello", *image_tokens),
+        eos_token="[PAD]",
+        additional_special_tokens=image_tokens,
+    ).save_pretrained(tmp_path)
+    script = textwrap.dedent("""
+        import importlib.util
+        import sys
+        from pathlib import Path
+
+        blocked = {"torch", "torchvision", "torchaudio", "torchcodec"}
+        original_find_spec = importlib.util.find_spec
+        def find_spec(name, *args, **kwargs):
+            return None if name.split(".")[0] in blocked else original_find_spec(name, *args, **kwargs)
+        importlib.util.find_spec = find_spec
+        class RejectTorch:
+            def find_spec(self, fullname, path=None, target=None):
+                assert fullname.split(".")[0] not in blocked, fullname
+        sys.meta_path.insert(0, RejectTorch())
+
+        import mlx.core as mx
+        from PIL import Image
+        from mlx_vlm.utils import get_model_and_args, load_config, load_processor
+
+        folder = Path(sys.argv[1])
+        module, model_type = get_model_and_args(load_config(folder))
+        assert model_type == "mistral_large4"
+        processor = load_processor(folder, local_files_only=True)
+        assert isinstance(processor, module.Mistral3Processor)
+        assert type(processor.image_processor).__module__ == "mlx_vlm.models.pixtral.image_processing_pixtral"
+        assert (processor.patch_size, processor.spatial_merge_size) == (14, 2)
+        assert processor(text="hello")["input_ids"].tolist() == [[2]]
+        output = processor(text="[IMG]hello", images=Image.new("RGB", (56, 28)))
+        assert all(isinstance(value, mx.array) for value in output.values())
+        assert output["pixel_values"].shape == (1, 3, 28, 56)
+        assert output["image_sizes"].tolist() == [[28, 56]]
+        assert int(mx.sum(output["input_ids"] == processor.image_token_id)) == 2
+        assert not any(name.split(".")[0] in blocked for name in sys.modules)
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_flint_tokenizer_prompt_and_stop_tokens(tmp_path):
@@ -1634,6 +1689,28 @@ def test_locate_anything_save_pretrained_round_trips_custom_config(tmp_path):
     assert loaded.chat_template == loaded.tokenizer.chat_template == template
 
 
+def test_muse_glimmer_save_pretrained_round_trips_without_model_config(tmp_path):
+    from mlx_vlm.models.muse_glimmer import ModelConfig
+
+    tokens = ("[UNK]", "[PAD]", "hello", "<|patch|>")
+    p = c.muse_glimmer(
+        image_processor=m.muse_glimmer.MuseGlimmerImageProcessor(max_image_tokens=1234),
+        tokenizer=fast_tokenizer(tokens),
+        config=ModelConfig(),
+    )
+    p.save_pretrained(tmp_path)
+    saved = json.loads((tmp_path / "processor_config.json").read_text())
+    assert "config" not in saved
+    with patch(
+        "transformers.AutoTokenizer.from_pretrained",
+        return_value=fast_tokenizer(tokens),
+    ):
+        loaded = c.muse_glimmer.from_pretrained(
+            tmp_path, config={"model_type": "muse_glimmer"}
+        )
+    assert loaded.image_processor.max_image_tokens == 1234
+
+
 def test_qwen3_vl_video_timestamp_video_prompt_falls_back_to_processor_fps():
     p = _make_processor("qwen3_vl")
     p.tokenizer = ProcessorTokenizer(
@@ -2175,6 +2252,7 @@ def test_extract_text_from_content(content, expected):
         ("qwen3_omni_moe", "qwen-image-audio"),
         ("gemma4_unified", "video-audio"),
         ("prism_hadamard_qwen35", "image-video"),
+        ("sensenova_loop", "images"),
         ("step3p7", "patch"),
     ],
 )
@@ -2187,9 +2265,12 @@ def test_prompt_media_format(family, kind):
         text, options = "What do you see?", dict(num_images=1)
     elif kind == "image-video":
         options = dict(num_images=2, video="clip.mp4")
+    elif kind == "images":
+        options = dict(num_images=2)
     text_part = dict(type="text", text=text, content=text)
     expected = {
         "image-audio": [dict(type="image"), text_part, dict(type="audio")],
+        "images": [dict(type="image"), dict(type="image"), text_part],
         "qwen-image-audio": [dict(type="audio"), dict(type="image"), text_part],
         "video-audio": [
             dict(type="video", video="clip.mp4", max_pixels=224 * 224, fps=1),
@@ -2271,6 +2352,64 @@ class TestApplyChatTemplateIntegration:
         )
         types = [item["type"] for item in result[0]["content"]]
         assert types == ["image", "audio", "text"]
+
+    @pytest.mark.parametrize("num_images", [1, 2])
+    def test_lfm3_media_only_turn_keeps_audio_after_image(self, num_images):
+        from mlx_vlm.prompt_utils import apply_chat_template
+
+        # A user turn carrying an image but no trailing text part (e.g. an
+        # image plus a spoken question). Audio must still follow the image to
+        # match the reference image -> audio -> text order.
+        result = apply_chat_template(
+            None,
+            {"model_type": "lfm3_omni"},
+            [{"role": "user", "content": [{"type": "image"}] * num_images}],
+            return_messages=True,
+            num_images=num_images,
+            num_audios=1,
+        )
+        types = [item["type"] for item in result[0]["content"]]
+        assert types == ["image"] * num_images + ["audio"]
+
+    @pytest.mark.parametrize(
+        "content,expected_types",
+        [
+            (
+                [
+                    {"type": "text", "text": "Here is the image:"},
+                    {"type": "image"},
+                    {"type": "text", "text": "Answer the spoken question."},
+                ],
+                ["text", "image", "audio", "text"],
+            ),
+            (
+                [
+                    {"type": "image"},
+                    {"type": "text", "text": "Compare with this image:"},
+                    {"type": "image"},
+                    {"type": "text", "text": "Answer the spoken question."},
+                ],
+                ["image", "text", "image", "audio", "text"],
+            ),
+            (
+                [
+                    {"type": "image"},
+                    {"type": "text", "text": "Compare with this image:"},
+                    {"type": "image"},
+                ],
+                ["image", "text", "image", "audio"],
+            ),
+        ],
+    )
+    def test_lfm3_interleaved_images_stay_before_audio(self, content, expected_types):
+        result = apply_chat_template(
+            None,
+            {"model_type": "lfm3_omni"},
+            [{"role": "user", "content": content}],
+            return_messages=True,
+            num_audios=1,
+        )
+        assert [item["type"] for item in result[0]["content"]] == expected_types
 
     def test_assistant_reasoning_content_is_preserved(self):
         messages = [
@@ -2420,6 +2559,45 @@ class TestApplyChatTemplateIntegration:
             "text",
         ]
         assert parts[2]["text"] == "before" and parts[4]["text"] == "after"
+
+    @pytest.mark.parametrize("family", ["phi3_v", "phi4mm"])
+    @pytest.mark.parametrize("explicit_last", [True, False])
+    def test_numbered_images_continue_across_turns(self, family, explicit_last):
+        last = (
+            [dict(type="image"), dict(type="text", text="And this one?")]
+            if explicit_last
+            else "And this one?"
+        )
+        messages = [
+            dict(
+                role="user", content=[dict(type="image"), dict(type="text", text="A?")]
+            ),
+            dict(role="assistant", content="A cat."),
+            dict(role="user", content=last),
+        ]
+        rendered = apply_chat_template(
+            None, dict(model_type=family), messages, num_images=2
+        )
+        assert rendered.count("<|image_1|>") == 1
+        assert rendered.count("<|image_2|>") == 1
+        assert (
+            rendered.index("<|image_1|>")
+            < rendered.index("A cat.")
+            < rendered.index("<|image_2|>")
+        )
+
+    def test_num_videos_warns_and_video_adds_placeholder(self):
+        config = dict(model_type="qwen2_5_vl")
+        with pytest.warns(UserWarning, match="video="):
+            result = apply_chat_template(
+                None, config, "Describe this.", num_videos=1, return_messages=True
+            )
+        assert "video" not in str(result)
+
+        result = apply_chat_template(
+            None, config, "Describe this.", video="clip.mp4", return_messages=True
+        )
+        assert [part["type"] for part in result[0]["content"]] == ["video", "text"]
 
     def test_explicit_images_do_not_bypass_single_image_limit(self):
         message = dict(role="user", content=[dict(type="image"), dict(type="image")])
@@ -2587,19 +2765,97 @@ def test_apply_chat_template_preserves_explicit_thinking_enabled():
     assert result.endswith("<think>\n")
 
 
-def test_qwen3_omni_enables_thinking_by_default():
+@pytest.mark.parametrize(
+    "model_type", ["qwen3_omni_moe", "qwen3_5_moe", "minimax_m3_vl"]
+)
+def test_apply_chat_template_preserves_unspecified_thinking(model_type):
     processor = MagicMock(chat_template="{{ messages }}")
     processor.apply_chat_template.return_value = "prompt"
 
     result = apply_chat_template(
-        processor, {"model_type": "qwen3_omni_moe"}, "Describe this image."
+        processor, {"model_type": model_type}, "Describe this image."
     )
 
     assert result == "prompt"
-    assert processor.apply_chat_template.call_args.kwargs["enable_thinking"] is True
+    assert "enable_thinking" not in processor.apply_chat_template.call_args.kwargs
 
 
-def test_apply_chat_template_maps_enable_thinking_for_thinking_mode_templates():
+@pytest.mark.parametrize("model_type", ["qwen3_omni_moe", "qwen3_5_moe"])
+@pytest.mark.parametrize("enabled", [None, True, False])
+def test_qwen_template_only_inserts_empty_thinking_when_explicitly_disabled(
+    model_type, enabled
+):
+    # Generation suffix from Qwen3-Omni-30B-A3B-Instruct (issue #2745).
+    tokenizer = fast_tokenizer(chat_template="""
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+    {%- if enable_thinking is defined and enable_thinking is false %}
+        {{- '<think>\n\n</think>\n\n' }}
+    {%- endif %}
+{%- endif %}
+""")
+    kwargs = {} if enabled is None else {"enable_thinking": enabled}
+    result = apply_chat_template(
+        tokenizer, {"model_type": model_type}, "Describe this image.", **kwargs
+    )
+    assert result == "<|im_start|>assistant\n" + (
+        "<think>\n\n</think>\n\n" if enabled is False else ""
+    )
+
+
+@pytest.mark.parametrize("default", [True, False])
+def test_template_processor_keeps_its_python_thinking_default(default):
+    class Processor:
+        chat_template = "{{ messages }}"
+
+        def apply_chat_template(
+            self,
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=default,
+        ):
+            return enable_thinking
+
+    assert get_chat_template(Processor(), [], True) is default
+
+
+@pytest.mark.parametrize("default", [True, False])
+@pytest.mark.parametrize("kwargs", [{}, {"enable_thinking": None}])
+def test_template_keeps_its_jinja_thinking_default(default, kwargs):
+    tokenizer = fast_tokenizer(
+        chat_template="{{ enable_thinking | default(" + str(default).lower() + ") }}"
+    )
+    assert apply_chat_template(
+        tokenizer, {"model_type": "qwen3_5_moe"}, "Hi", **kwargs
+    ) == str(default)
+
+
+@pytest.mark.parametrize(
+    "kwargs,expected",
+    [
+        ({}, "adaptive"),
+        ({"enable_thinking": None}, "adaptive"),
+        ({"enable_thinking": True}, "enabled"),
+        ({"enable_thinking": False}, "disabled"),
+        ({"enable_thinking": True, "thinking_mode": "disabled"}, "disabled"),
+        ({"enable_thinking": False, "thinking_mode": "adaptive"}, "adaptive"),
+    ],
+)
+def test_thinking_mode_preserves_default_and_explicit_override(kwargs, expected):
+    tokenizer = fast_tokenizer(
+        chat_template="{{ thinking_mode | default('adaptive') }}"
+    )
+    assert (
+        apply_chat_template(tokenizer, {"model_type": "minimax_m3_vl"}, "Hi", **kwargs)
+        == expected
+    )
+
+
+@pytest.mark.parametrize("enabled,mode", [(True, "enabled"), (False, "disabled")])
+def test_apply_chat_template_maps_enable_thinking_for_thinking_mode_templates(
+    enabled, mode
+):
     class ThinkingModeProcessor:
         chat_template = "{% if thinking_mode == 'enabled' %}<mm:think>{% endif %}"
 
@@ -2619,12 +2875,12 @@ def test_apply_chat_template_maps_enable_thinking_for_thinking_mode_templates():
         {"model_type": "minimax_m3_vl"},
         "Describe this image.",
         num_images=1,
-        enable_thinking=True,
+        enable_thinking=enabled,
     )
 
     assert result == "prompt"
-    assert processor.kwargs["enable_thinking"] is True
-    assert processor.kwargs["thinking_mode"] == "enabled"
+    assert processor.kwargs["enable_thinking"] is enabled
+    assert processor.kwargs["thinking_mode"] == mode
 
 
 class TestModelSpecificPromptContracts:
@@ -2688,6 +2944,12 @@ WIRE_CALLS = {
     '<atem:parameter name="days">3</atem:parameter></atem:invoke></atem:function_calls>',
     "cohere2_moe": '<|START_ACTION|>{"tool_name":"get_weather",'
     '"parameters":{"city":"Paris","days":3}}<|END_ACTION|>',
+    "deepseek_v4": "<｜DSML｜tool_calls>\n"
+    '<｜DSML｜invoke name="get_weather">\n'
+    '<｜DSML｜parameter name="city" string="true">Paris</｜DSML｜parameter>\n'
+    '<｜DSML｜parameter name="days" string="false">3</｜DSML｜parameter>\n'
+    "</｜DSML｜invoke>\n"
+    "</｜DSML｜tool_calls>",
     "gemma4": '<|tool_call>call:get_weather{city:<|"|>Paris<|"|>,days:3}<tool_call|>',
     "glm47": "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value>"
     "<arg_key>days</arg_key><arg_value>3</arg_value></tool_call>",
@@ -2777,6 +3039,54 @@ def test_parser_contract(name):
         assert result.remaining_text == text
 
 
+@pytest.mark.parametrize(
+    "query,limit,expected",
+    [
+        ("weather", "5", dict(query="weather", limit=5)),
+        ("null", "null", dict(query=None, limit=None)),
+    ],
+)
+def test_minimax_m2_nullable_parameters(query, limit, expected):
+    tools = [
+        dict(
+            type="function",
+            function=dict(
+                name="search",
+                parameters=dict(
+                    type="object",
+                    properties=dict(
+                        query={"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        limit={"type": ["integer", "null"]},
+                    ),
+                ),
+            ),
+        )
+    ]
+    text = (
+        '<minimax:tool_call><invoke name="search">'
+        f'<parameter name="query">{query}</parameter>'
+        f'<parameter name="limit">{limit}</parameter>'
+        "</invoke></minimax:tool_call>"
+    )
+
+    assert _parse("minimax_m2", text, tools) == _call("search", **expected)
+
+
+@pytest.mark.parametrize("value", ["inf", "1e309"])
+def test_minimax_m2_preserves_string_on_numeric_overflow(value):
+    tools = _weather_tools(radius=["number", "string", "null"])
+    text = (
+        '<minimax:tool_call><invoke name="get_weather">'
+        f'<parameter name="radius">{value}</parameter>'
+        "</invoke></minimax:tool_call>"
+    )
+
+    result = process_tool_calls(text, load_tool_module("minimax_m2"), tools)
+
+    assert len(result.calls) == 1
+    assert json.loads(result.calls[0]["function"]["arguments"]) == {"radius": value}
+
+
 @pytest.mark.parametrize("name", PARSER_NAMES)
 def test_parser_selection(name):
     # Specific formats must outrank the generic JSON fallback.
@@ -2794,6 +3104,121 @@ def test_parser_selection(name):
     processor = SimpleNamespace(tokenizer=SimpleNamespace(chat_template=template))
     assert _infer_tool_parser_from_processor(processor) == name
     assert _infer_tool_parser("anything", override=name) == name
+
+
+@pytest.mark.parametrize("return_dict", [True, False])
+def test_deepseek_built_in_template_forwards_tokenizer_options(return_dict):
+    # Fork: cover the Jinja-compatible tokenization options and output shape.
+    tokenizer = fast_tokenizer()
+    processor = c.deepseek(tokenizer)
+    encoding = processor.apply_chat_template(
+        [{"role": "user", "content": "Hello world"}],
+        padding="max_length",
+        truncation=True,
+        max_length=4,
+        return_tensors="np",
+        return_dict=return_dict,
+        tokenizer_kwargs={"return_attention_mask": True},
+    )
+    ids = encoding["input_ids"] if return_dict else encoding
+    assert ids.shape == (1, 4)
+    if return_dict:
+        assert encoding["attention_mask"].shape == ids.shape
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+@pytest.mark.parametrize("with_system", [False, True])
+def test_deepseek_vision_tools_round_trip(thinking, with_system):
+    processor = c.deepseek(fast_tokenizer())
+    messages = [
+        dict(
+            role="user",
+            content=[
+                dict(type="text", text="Use get_weather for this city:"),
+                dict(type="image_url", image_url=dict(url="city.png")),
+            ],
+        )
+    ]
+    if with_system:
+        messages.insert(0, dict(role="system", content="Use the provided tools."))
+    original = deepcopy(messages)
+
+    def render():
+        return apply_chat_template(
+            processor,
+            dict(model_type="deepseek_v4"),
+            messages,
+            tools=WEATHER_TOOLS,
+            enable_thinking=thinking,
+            reasoning_effort="high",
+            num_images=1,
+        )
+
+    prompt = render()
+    assert '"name": "get_weather"' in prompt
+    assert "<｜DSML｜tool_calls>" in prompt
+    assert prompt.count("<｜deepseek_image｜>") == 1
+    suffix = "<｜Assistant｜>" + ("<think>" if thinking else "</think>")
+    assert prompt.endswith(suffix)
+    assert ("Reasoning Effort:" in prompt) == thinking
+    assert messages == original
+
+    calls = process_tool_calls(
+        WIRE_CALLS["deepseek_v4"], load_tool_module("deepseek_v4"), WEATHER_TOOLS
+    ).calls
+    messages.extend(
+        [
+            dict(role="assistant", content=None, tool_calls=calls),
+            dict(role="tool", tool_call_id=calls[0]["id"], content="Sunny, 18 C"),
+        ]
+    )
+    continued = render()
+    assert '<｜DSML｜invoke name="get_weather">' in continued
+    assert "<tool_result>Sunny, 18 C</tool_result>" in continued
+    assert continued.count("<｜deepseek_image｜>") == 1
+    assert continued.endswith(suffix)
+
+
+@pytest.mark.parametrize(
+    "template,expected",
+    [
+        (None, "deepseek_v4"),
+        ("[TOOL_CALLS]", "mistral"),
+        ("<arg_key>", "glm47"),
+        ("{{ messages[0]['content'] }}", None),
+    ],
+)
+def test_deepseek_parser_follows_active_encoder(template, expected):
+    processor = c.deepseek(fast_tokenizer())
+    if template is not None:
+        processor.chat_template = template
+        assert processor.apply_chat_template(
+            [dict(role="user", content="Hello")], tokenize=False
+        ) == ("Hello" if expected is None else template)
+    assert _infer_tool_parser_from_processor(processor) == expected
+    assert (
+        _infer_tool_parser_from_processor(processor, override="json_tools")
+        == "json_tools"
+    )
+
+
+@pytest.mark.parametrize("chunk_size", [1, 17])
+def test_deepseek_streamed_tool_calls(chunk_size):
+    from mlx_vlm.tools.streaming import ToolCallDeltaState
+
+    parser = load_tool_module("deepseek_v4")
+    state = ToolCallDeltaState(parser, WEATHER_TOOLS)
+    wire = WIRE_CALLS["deepseek_v4"]
+    deltas = [
+        delta
+        for start in range(0, len(wire), chunk_size)
+        for delta in state.feed(wire[start : start + chunk_size])
+    ]
+    calls = process_tool_calls(wire, parser, WEATHER_TOOLS).calls
+    deltas.extend(state.finish(calls))
+    arguments = "".join(delta["function"].get("arguments", "") for delta in deltas)
+    assert json.loads(arguments) == WEATHER_ARGS
+    assert next(delta["id"] for delta in deltas if "id" in delta) == calls[0]["id"]
 
 
 @pytest.mark.parametrize(
@@ -3337,6 +3762,110 @@ def test_prepare_inputs_text_options_do_not_forward_media_or_generation_options(
 
     assert actual["input_ids"].shape == (1, 4)
     assert unrelated.keys().isdisjoint(spy.call_args.kwargs)
+
+
+@pytest.fixture
+def granite_docling_processor():
+    from mlx_vlm.models.granite_docling.processing_granite_docling import (
+        GraniteDoclingImageProcessor,
+        GraniteDoclingProcessor,
+    )
+
+    tokenizer = fast_tokenizer()
+    tokenizer.add_tokens(
+        [
+            "<image>",
+            "<fake_token_around_image>",
+            "<row_1_col_1>",
+            "<row_1_col_2>",
+            "<global-img>",
+        ],
+        special_tokens=True,
+    )
+    return GraniteDoclingProcessor(
+        GraniteDoclingImageProcessor(size={"height": 32, "width": 32}),
+        tokenizer,
+        image_seq_len=4,
+        chat_template="{{ messages[0]['content'] }}",
+    )
+
+
+def test_granite_docling_processor_load_and_route(tmp_path, granite_docling_processor):
+    processor = granite_docling_processor
+    processor.save_pretrained(tmp_path)
+    (tmp_path / "config.json").write_text('{"model_type": "granite_docling"}')
+    loaded = load_processor(tmp_path, add_detokenizer=False)
+    assert type(loaded) is type(processor)
+    assert loaded.chat_template == processor.chat_template
+    assert loaded.image_seq_len == 4
+
+    loaded.image_processor.fine_route = True
+    for options, tokens in [
+        ({}, 48),
+        ({"fine_route": False}, 12),
+        ({"fine_route": True}, 48),
+    ]:
+        outputs = prepare_inputs(
+            loaded, images=[Image.new("RGB", (64, 32))], prompts="<image>", **options
+        )
+        assert int((outputs["input_ids"] == loaded.image_token_id).sum()) == tokens
+        assert outputs["pixel_values"].shape == (1, 3, 3, 32, 32)
+        assert outputs["pixel_attention_mask"].tolist() == [[True, True, True]]
+        assert ("tile_fine_mask" in outputs) == (tokens == 48)
+
+
+def test_granite_docling_tile_limits_and_transparency(granite_docling_processor):
+    processor = granite_docling_processor.image_processor
+    assert processor.get_tile_grid(19, 800) == (1, 16)
+    assert processor.get_tile_grid(256, 512, {"max_patches": 4}) == (1, 2)
+    assert processor.get_tile_grid(
+        256,
+        512,
+        {
+            "max_patches": 4,
+            "dense_max_patches": 12,
+            "dense_min_aspect": 1.1,
+            "dense_max_aspect": 2.5,
+            "dense_max_scale": 0.75,
+        },
+    ) == (2, 4)
+
+    transparent = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+    white = Image.new("RGB", transparent.size, "white")
+    np.testing.assert_array_equal(
+        processor(transparent)["pixel_values"], processor(white)["pixel_values"]
+    )
+
+
+@pytest.mark.parametrize("fine_route", [False, True])
+def test_granite_docling_matches_transformers_pil(
+    granite_docling_processor, fine_route
+):
+    reference = pytest.importorskip(
+        "transformers.models.granite_docling.processing_granite_docling"
+    )
+    from transformers import GraniteDoclingImageProcessorPil
+
+    local = granite_docling_processor
+    oracle = reference.GraniteDoclingProcessor(
+        GraniteDoclingImageProcessorPil(size={"height": 32, "width": 32}),
+        local.tokenizer,
+        image_seq_len=4,
+    )
+    rng = np.random.default_rng(41)
+    square = Image.fromarray(rng.integers(0, 256, (28, 31, 3), dtype=np.uint8))
+    wide = Image.fromarray(rng.integers(0, 256, (60, 128, 4), dtype=np.uint8))
+    options = dict(
+        images=[[square, wide], [], [square]],
+        text=["first <image> then <image>", "text only", "<image>"],
+        fine_route=fine_route,
+        padding=True,
+        return_tensors="np",
+    )
+    actual, expected = local(**options), oracle(**options)
+    assert actual.keys() == expected.keys()
+    for key in expected:
+        np.testing.assert_array_equal(actual[key], expected[key])
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
@@ -4933,3 +5462,58 @@ def test_load_processor_keeps_processor_stop_ids(tmp_path):
     assert criteria.eos_token_ids == [2, 9]
     criteria.reset([5])
     assert criteria.eos_token_ids == [5, 9]
+
+
+def test_inkling2_image_padding_transparency_and_placeholder_counts():
+    from transformers.processing_utils import ProcessorMixin
+
+    from mlx_vlm.models.inkling2 import Inkling2ImageProcessor, Inkling2Processor
+
+    image_processor = Inkling2ImageProcessor(size={"height": 4, "width": 4})
+    transparent = Image.new("RGBA", (9, 5), (255, 0, 0, 0))
+    features = image_processor(transparent)
+    assert features["image_grid_thw"].tolist() == [[1, 2, 3]]
+    pixels = np.array(features["pixel_values"])
+    assert pixels.shape == (6, 4, 4, 3)
+    np.testing.assert_allclose(pixels[0, 0, 0], 204 / 127.5 - 1, atol=1e-6)
+    np.testing.assert_allclose(pixels[2, 0, 0], 153 / 127.5 - 1, atol=1e-6)
+    np.testing.assert_allclose(pixels[-1, -1, -1], -1 / 127.5 - 1, atol=1e-6)
+    tokenizer = MagicMock()
+    tokenizer.convert_tokens_to_ids.return_value = 60
+    tokenizer.pad_token_id = 0
+    tokenizer.encode.side_effect = lambda s, **kw: [60] * s.count("<image>") + [1]
+    with patch.object(ProcessorMixin, "__init__", return_value=None):
+        processor = Inkling2Processor(image_processor, tokenizer, image_token="<image>")
+    processor.image_processor, processor.tokenizer = image_processor, tokenizer
+    texts = ["<image> first", "<image> second"]
+    inputs = processor(text=texts, images=[transparent, Image.new("RGB", (4, 4))])
+    assert texts == ["<image> first", "<image> second"]
+    assert (inputs["input_ids"] == 60).sum(axis=1).tolist() == [6, 1]
+    assert inputs["attention_mask"].sum(axis=1).tolist() == [7, 2]
+    with pytest.raises(ValueError, match="More image placeholders"):
+        processor(text="<image><image>", images=transparent)
+    with pytest.raises(ValueError, match="More images"):
+        processor(text="hello", images=transparent)
+
+
+class TestResizeImageGuards:
+    def test_extreme_aspect_ratio_keeps_a_positive_dimension(self):
+        img = Image.new("RGB", (10000, 2))
+        resized = resize_image(img, (320, 320))
+        assert resized.size == (320, 1)
+
+    @pytest.mark.parametrize("target", [(320, 0), (-1, 320)])
+    def test_non_positive_target_dimensions_raise(self, target):
+        img = Image.new("RGB", (640, 480))
+        with pytest.raises(
+            ValueError, match="resize target dimensions must be positive"
+        ):
+            resize_image(img, target)
+
+    def test_regular_downscale_is_unchanged(self):
+        img = Image.new("RGB", (640, 480))
+        assert resize_image(img, (320, 320)).size == (320, 240)
+
+    def test_small_image_upscale_behavior_is_unchanged(self):
+        img = Image.new("RGB", (100, 150))
+        assert resize_image(img, (320, 320)).size == (213, 320)

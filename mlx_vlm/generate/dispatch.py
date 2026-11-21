@@ -13,6 +13,7 @@ import mlx.nn as nn
 from transformers import PreTrainedTokenizer
 
 from .. import apc as _apc
+from .._generation_stream import on_generation_stream
 from ..kv_quant import from_legacy as kv_quant_from_legacy
 from ..models import cache
 from ..prompt_utils import (  # Fork: all but apply_chat_template are fork-only (1c3f1e50, 7e3477b0) — the THINKING_FORMATS registry
@@ -228,7 +229,7 @@ def parse_arguments():
         default=None,
         help=(
             "Prompt expansion model path or Hugging Face repo. Overrides the "
-            "Flux3 upsampler, or enables Ideogram 4 JSON caption expansion."
+            "Flux3 or MiniMax-H3-Image upsampler, or enables Ideogram 4 JSON caption expansion."
         ),
     )
     parser.add_argument(
@@ -653,10 +654,12 @@ def parse_arguments():
     )
     parser.add_argument(
         "--enable-thinking",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help=(
-            "Enable thinking in the chat template. Templates that use "
-            "thinking_mode receive thinking_mode='enabled'."
+            "Enable or disable thinking in the chat template. When omitted, "
+            "use the model's template default. Templates that use thinking_mode "
+            "receive 'enabled' or 'disabled'."
         ),
     )
     parser.add_argument(
@@ -810,6 +813,7 @@ def _prime_cached_prefix_rope_state(
 from .ar import generate_step
 
 
+@on_generation_stream
 def stream_generate(
     model: nn.Module,
     processor: ProcessorLike | PreTrainedTokenizer,
@@ -890,7 +894,8 @@ def stream_generate(
     thinking_start_token = kwargs.pop(
         "thinking_start_token", DEFAULT_THINKING_START_TOKEN
     )
-    enable_thinking = kwargs.pop("enable_thinking", False)
+    # With no override, track thinking only when a delimiter actually opens it.
+    enable_thinking = kwargs.pop("enable_thinking", None) is not False
 
     # Skip special tokens
     skip_special_tokens = kwargs.pop("skip_special_tokens", False)
@@ -1173,20 +1178,42 @@ def stream_generate(
         # tokenize to subword pieces both ending in ">", so upstream's
         # `<think>`-id-in-prompt check reads False and the forced closer would
         # have been a bare ">". See prompt_utils.THINKING_FORMATS.
-        decoded_prompt = tokenizer.decode(input_ids.flatten().tolist())
-        prompt_preopens_thinking = prompt_is_inside_thinking(decoded_prompt)
-        eff_start_token, eff_end_token = thinking_start_token, thinking_end_token
-        fmt = detect_thinking_format(decoded_prompt)
+        decoded_prompt = tokenizer.decode(full_input_ids_list)
+        eff_start_token = thinking_start_token or DEFAULT_THINKING_START_TOKEN
+        eff_end_token = thinking_end_token or DEFAULT_THINKING_END_TOKEN
+        customized = (eff_start_token, eff_end_token) != (
+            DEFAULT_THINKING_START_TOKEN,
+            DEFAULT_THINKING_END_TOKEN,
+        )
+        fmt = None if customized else detect_thinking_format(decoded_prompt)
         if fmt is not None:
+            prompt_preopens_thinking = prompt_is_inside_thinking(decoded_prompt)
             eff_start_token = fmt.openers[0]
-            # Prefer a single-token closer so the forced close sequence is
-            # exact (the criteria keys the forced/stop token off the LAST
-            # token id of the closer string).
-            eff_end_token = fmt.closers[0]
-            for _closer in fmt.closers:
-                if len(cached_special_token_encode(tokenizer, _closer)) == 1:
-                    eff_end_token = _closer
-                    break
+            # Prefer a single-token closer so the forced close is exact.
+            eff_end_token = next(
+                (
+                    closer
+                    for closer in fmt.closers
+                    if len(cached_special_token_encode(tokenizer, closer)) == 1
+                ),
+                fmt.closers[0],
+            )
+        elif customized:
+            prompt_preopens_thinking = decoded_prompt.rfind(
+                eff_start_token
+            ) > decoded_prompt.rfind(eff_end_token)
+        else:
+            # For tokenizers without a literal rendering, retain the upstream ID scan.
+            start = cached_special_token_encode(tokenizer, eff_start_token)[-1]
+            end = cached_special_token_encode(tokenizer, eff_end_token)[-1]
+            prompt_preopens_thinking = start != end and next(
+                (
+                    token == start
+                    for token in reversed(full_input_ids_list)
+                    if token in (start, end)
+                ),
+                False,
+            )
         tokenizer.thinking_budget_criteria = ThinkingBudgetCriteria(
             tokenizer=tokenizer,
             thinking_budget=thinking_budget,
@@ -2070,7 +2097,9 @@ def main():
     num_images = len(args.image) if args.image is not None else 0
     num_audios = len(args.audio) if args.audio is not None else 0
 
-    chat_template_kwargs = {"enable_thinking": args.enable_thinking}
+    chat_template_kwargs = {}
+    if args.enable_thinking is not None:
+        chat_template_kwargs["enable_thinking"] = args.enable_thinking
     if output_modality == "audio":
         chat_template_kwargs["use_tts_template"] = True
     if args.thinking_mode is not None:
@@ -2119,7 +2148,8 @@ def main():
         kwargs.update(args.gen_kwargs)
 
     # Add thinking kwargs
-    kwargs["enable_thinking"] = args.enable_thinking
+    if args.enable_thinking is not None:
+        kwargs["enable_thinking"] = args.enable_thinking
     if args.thinking_budget is not None:
         kwargs["thinking_budget"] = args.thinking_budget
         kwargs["thinking_end_token"] = args.thinking_end_token

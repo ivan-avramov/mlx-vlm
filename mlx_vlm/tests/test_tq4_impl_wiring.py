@@ -500,6 +500,10 @@ def test_health_without_the_mode_is_unchanged(client, monkeypatch):
     assert set(body) == {
         "status",
         "loaded_model",
+        "model_ready",
+        "preload_in_progress",
+        "preload_failures",
+        "model_load_progress",
         "loaded_adapter",
         "loaded_models",
         "loaded_context_size",

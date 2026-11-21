@@ -1,4 +1,3 @@
-import inspect
 import json
 import logging  # Fork: warning in _encode_retrying_on_borrow_error
 
@@ -7,6 +6,7 @@ import logging  # Fork: warning in _encode_retrying_on_borrow_error
 # USER_TURN_OPEN_MARKERS. Upstream's import list has neither.
 import threading
 import time  # Fork: backoff in _encode_retrying_on_borrow_error
+import warnings
 import weakref  # Fork: weak-keyed _TOKEN_ENCODE_CACHE
 from dataclasses import dataclass
 from enum import Enum
@@ -428,6 +428,7 @@ MODEL_CONFIG = {
     "jvlm": MessageFormat.IMAGE_TOKEN_PIPE,
     "idefics2": MessageFormat.LIST_WITH_IMAGE,
     "idefics3": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "granite_docling": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "lfm2-vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "lfm2_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "lfm3_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
@@ -447,6 +448,7 @@ MODEL_CONFIG = {
     "mage_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "llava_onevision2": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen3_5": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "sensenova_loop": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "prism_hadamard_qwen35": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen3_5_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen4_exp": MessageFormat.LIST_WITH_IMAGE_FIRST,
@@ -511,6 +513,8 @@ MODEL_CONFIG = {
     "youtu_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "inkling": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "inkling_mm_model": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "inkling2": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "inkling2_loop": MessageFormat.LIST_WITH_IMAGE_FIRST,
     # Prompt-only models
     "florence2": MessageFormat.PROMPT_ONLY,
     "plamo2vl": MessageFormat.PROMPT_ONLY,
@@ -523,6 +527,7 @@ MODEL_CONFIG = {
     "nemotron_labs_diffusion": MessageFormat.TEXT_ONLY,
     "deepseek_v4": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "deepseek_v41": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "ernie5_5_moe": MessageFormat.TEXT_ONLY,
     "hrm_text": MessageFormat.TEXT_ONLY,
     "minimax_m3": MessageFormat.TEXT_ONLY,
     "qwen3_5_text": MessageFormat.TEXT_ONLY,
@@ -896,8 +901,12 @@ class MessageFormatter:
         if role == "user" and not skip_audio_token and num_audios > 0:
             audio_tokens = [MessageBuilder.audio_message()] * num_audios
             if self.model_name in ("lfm3_audio", "lfm3_omni"):
-                # the reference order: images, then audio, then the text
-                content = content[:-1] + audio_tokens + content[-1:]
+                # Keep audio before trailing text, or after all media when
+                # there is no trailing text. Images may be interleaved with text.
+                split = len(content)
+                if content and content[-1].get("type") == "text":
+                    split -= 1
+                content = content[:split] + audio_tokens + content[split:]
             else:
                 content = (
                     audio_tokens + content if image_first else content + audio_tokens
@@ -1015,7 +1024,10 @@ class MessageFormatter:
         """Format with numbered image/audio tokens.
 
         Order follows Phi-4 convention: <|image_N|> before <|audio_N|>.
+        ``image_offset`` is the number of images in earlier messages, so the
+        numbering runs across the whole conversation.
         """
+        offset = kwargs.get("image_offset", 0)
         explicit_images = _content_media_count(
             prompt, ("image", "image_url", "input_image")
         )
@@ -1023,7 +1035,7 @@ class MessageFormatter:
         parts, explicit_images = self._content_parts(
             prompt,
             str,
-            lambda i: f"<|image_{missing+i+1}|>",
+            lambda i: f"<|image_{offset+missing+i+1}|>",
             role == "user" and not skip_image_token,
         )
         content = "".join(parts)
@@ -1035,7 +1047,7 @@ class MessageFormatter:
                 prefix_parts.append(
                     "".join(
                         [
-                            f"<|image_{i+1}|>"
+                            f"<|image_{offset+i+1}|>"
                             for i in range(num_images - explicit_images)
                         ]
                     )
@@ -1293,17 +1305,6 @@ def get_chat_template(
 
     chat_template_override = kwargs.get("chat_template", None)
 
-    def _supports_template_kw(template_processor: Any, name: str) -> bool:
-        try:
-            signature = inspect.signature(template_processor.apply_chat_template)
-        except (TypeError, ValueError):
-            return False
-
-        return name in signature.parameters or any(
-            parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in signature.parameters.values()
-        )
-
     def _template_references_kw(template_processor: Any, name: str) -> bool:
         templates = [
             chat_template_override,
@@ -1360,16 +1361,17 @@ def get_chat_template(
         if "tools" in template_kwargs:
             # Equivalent schemas must render the same token prefix for APC.
             template_kwargs["tools"] = _sort_tool_schema_keys(template_kwargs["tools"])
-        if "enable_thinking" not in template_kwargs and _supports_template_kw(
-            template_processor, "enable_thinking"
-        ):
-            template_kwargs["enable_thinking"] = False
+        # Omission (or None) preserves both Python and Jinja template defaults.
+        if template_kwargs.get("enable_thinking") is None:
+            template_kwargs.pop("enable_thinking", None)
         if (
             "thinking_mode" not in template_kwargs
-            and template_kwargs.get("enable_thinking") is True
+            and isinstance(template_kwargs.get("enable_thinking"), bool)
             and _template_references_kw(template_processor, "thinking_mode")
         ):
-            template_kwargs["thinking_mode"] = "enabled"
+            template_kwargs["thinking_mode"] = (
+                "enabled" if template_kwargs["enable_thinking"] else "disabled"
+            )
 
         try:
             return template_processor.apply_chat_template(
@@ -1407,11 +1409,24 @@ def apply_chat_template(
         return_messages: Whether to return messages list instead of template
         num_images: Number of images in the input
         num_audios: Number of audio files in the input
-        **kwargs: Additional arguments for message formatting
+        **kwargs: Additional arguments for message formatting, including:
+            video: Video path or list of paths. Adds one video placeholder per
+                video for models with native video support. There is no
+                ``num_videos`` argument; pass the paths here instead.
+            fps: Frames per second to sample, a scalar or one value per video
+                (default 1).
+            max_pixels: Maximum pixels per video frame (default 224 * 224).
 
     Returns:
         Formatted messages or chat template
     """
+    if "num_videos" in kwargs:
+        warnings.warn(
+            "apply_chat_template does not use num_videos; pass video=<path or "
+            "list of paths> to add video placeholders.",
+            stacklevel=2,
+        )
+
     config = config if isinstance(config, dict) else config.__dict__
     model_type = config["model_type"]
 
@@ -1519,6 +1534,7 @@ def apply_chat_template(
                         skip_audio_token=audio_counts[i] == 0,
                         num_images=image_counts[i],
                         num_audios=audio_counts[i],
+                        image_offset=sum(image_counts[:i]),
                         **kwargs,
                     )
                 )
@@ -1542,6 +1558,7 @@ def apply_chat_template(
                         or role in ["system", "assistant"],
                         num_images=image_counts[i],
                         num_audios=audio_counts[i],
+                        image_offset=sum(image_counts[:i]),
                         **kwargs,
                     )
                     if isinstance(p, dict) and isinstance(message, dict):
@@ -1555,8 +1572,5 @@ def apply_chat_template(
     # Some models only need the last message
     if model_type in ["paligemma", "florence2", "falcon_ocr"]:
         return messages[-1]
-
-    if model_type == "qwen3_omni_moe" and "enable_thinking" not in kwargs:
-        kwargs["enable_thinking"] = True
 
     return get_chat_template(processor, messages, add_generation_prompt, **kwargs)

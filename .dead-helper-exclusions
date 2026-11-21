@@ -28,9 +28,13 @@
 # `apc_disk_namespace` call site makes it report 4 hits and exit 1; restoring it
 # drops back to 3. Runs in ~10s.
 
-# --- No entries.
+# --- Earlier entries resolved.
 #
 # All three CONFIRMED-DROPPED entries this file opened with (apc_lookup_plan,
 # semantic_extra_hash, snapshot_prompt_cache_row — 8422ece8 / #1638) were restored in
 # the same session, so the list is empty. Keep the file: an empty baseline is the
 # steady state to defend, and the format notes above are what a future entry needs.
+
+# Reviewed for upstream c0980db2. The native kernels have direct upstream tests.
+mlx_vlm/models/linear.py::native_block_linear  # REVIEWED: keep the fork's validated float decode projection for existing speculative verification; native block dispatch awaits exactness qualification
+mlx_vlm/models/quantized.py::native_affine_batch_linear  # REVIEWED: keep the fork's independent unsharded quantized verifier; native affine dispatch awaits exactness qualification

@@ -1325,6 +1325,7 @@ class TestB6LoadedMtpDrafter:
             adapter_path=None,
             draft_kind_override=None,
             draft_model_path=None,
+            _effective_draft_block_size=lambda: None,
             apc_manager=None,
             kv_bits=None,
         )

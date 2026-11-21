@@ -5,8 +5,9 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from .. import apc
+from .._generation_stream import generation_stream_scope  # Fork: active worker stream
 from .cache_state import abort_speculative_round, commit_speculative_round
-from .common import (
+from .common import (  # Fork: use the active stream scope above.
     _apply_thinking_budget,
     _dflash_block_total,
     _filter_rope_deltas,
@@ -15,7 +16,6 @@ from .common import (
     _speculative_walk,
     _speculative_walk_batch,
     _SpeculativeSamplerRNG,
-    generation_stream,
     verify_forward,
 )
 
@@ -418,7 +418,9 @@ class DFlashBatch:
             )
 
         def draft_rows():
-            draft_batch = getattr(self.draft, "draft_batch", None)
+            draft_batch = (
+                getattr(self.draft, "draft_batch_greedy", None) if self.greedy else None
+            ) or getattr(self.draft, "draft_batch", None)
             if callable(draft_batch):
                 return draft_batch(
                     self.bonus,
@@ -556,7 +558,7 @@ def _dflash_rounds(
             int(hidden.shape[1]), block_total
         )
     draft_cache = draft_model.reset(model)
-    with mx.stream(generation_stream):
+    with generation_stream_scope():  # Fork: share the active generation stream.
         _reserve_dflash_target_cache(prompt_cache, block_total)
     positioned_sampling = _supports_positioned_target_sampling(sampler)
     sampler_rng = _SpeculativeSamplerRNG(
@@ -613,7 +615,7 @@ def _dflash_rounds(
 
         gdn_states = None
         try:
-            with mx.stream(generation_stream):
+            with generation_stream_scope():  # Fork: share the active generation stream.
                 verify_input = mx.concatenate(
                     [mx.array([[b]], dtype=token_dtype), draft_tokens],
                     axis=1,
@@ -662,7 +664,7 @@ def _dflash_rounds(
                 hidden = hidden[:, : accepted + 1, :]
             b = new_tokens[-1] if new_tokens else b
 
-            with mx.stream(generation_stream):
+            with generation_stream_scope():  # Fork: share the active generation stream.
                 commit_speculative_round(lm, prompt_cache, gdn_states, accepted, bs)
 
         except BaseException:
@@ -729,7 +731,7 @@ def _dflash_rounds_batch(
             int(hidden.shape[1]), block_total
         )
     draft_model.reset(model)
-    with mx.stream(generation_stream):
+    with generation_stream_scope():  # Fork: share the active generation stream.
         _reserve_dflash_target_cache(prompt_cache, block_total)
     positioned_sampling = _supports_positioned_target_sampling(sampler)
     sampler_rng = _SpeculativeSamplerRNG(
@@ -748,7 +750,15 @@ def _dflash_rounds_batch(
     finished = [False] * B
     active_idx = list(range(B))  # maps active-slot → original-index
     hidden_by_orig = [hidden[i : i + 1] for i in range(B)]
-    draft_batch = getattr(draft_model, "draft_batch", None)
+    draft_batch = (
+        getattr(draft_model, "draft_batch_greedy", None) if greedy_sampling else None
+    ) or getattr(draft_model, "draft_batch", None)
+    # Fork: preserve row-wise drafting for existing DFlash2 targets.
+    if (
+        getattr(draft_model.config, "model_type", None) == "dflash2"
+        and getattr(lm, "model_type", None) != "ricursive"
+    ):
+        draft_batch = None
     if callable(draft_batch):
         offsets = getattr(prompt_cache[0], "offset", None)
         if isinstance(offsets, mx.array) and offsets.size == B:
@@ -823,12 +833,12 @@ def _dflash_rounds_batch(
 
         # Keep draft collectives on the verifier stream so distributed ranks
         # cannot submit draft and target reductions in different orders.
-        with mx.stream(generation_stream):
+        with generation_stream_scope():  # Fork: share the active generation stream.
             draft_tokens = sampler_rng.draft_tokens(draft_active_rows)
 
         gdn_states = None
         try:
-            with mx.stream(generation_stream):
+            with generation_stream_scope():  # Fork: share the active generation stream.
                 verify_input = mx.concatenate([b_arr[:, None], draft_tokens], axis=1)
                 if greedy_sampling:
                     captured, gdn_states, target_tokens = _dflash_verify_greedy(
@@ -892,7 +902,7 @@ def _dflash_rounds_batch(
             for a in accepted_list:
                 _record_speculative_round(draft_model, a, bs - 1)
 
-            with mx.stream(generation_stream):
+            with generation_stream_scope():  # Fork: share the active generation stream.
                 commit_speculative_round(
                     lm, prompt_cache, gdn_states, mx.array(accepted_list), bs
                 )

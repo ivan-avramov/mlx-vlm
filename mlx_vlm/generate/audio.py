@@ -10,7 +10,11 @@ import mlx.nn as nn
 import numpy as np
 
 from ..utils import prepare_inputs, should_add_special_tokens
-from .common import GenerationResult, generation_stream, wired_limit
+from .common import (  # Fork: lazy worker stream
+    GenerationResult,
+    _get_generation_stream,
+    wired_limit,
+)
 from .types import ProcessorLike
 
 
@@ -138,6 +142,7 @@ def generate_audio(
         **kwargs,
     )
     tokenizer = getattr(processor, "tokenizer", processor)
+    generation_stream = _get_generation_stream()  # Fork: resolve on the worker.
     with wired_limit(model, [generation_stream]), mx.stream(generation_stream):
         result = model.generate_audio(
             input_ids=input_ids,
@@ -204,6 +209,7 @@ def _generate_joint_audio(
     )
     input_ids = inputs.pop("input_ids")
     inputs.pop("attention_mask", None)
+    generation_stream = _get_generation_stream()  # Fork: resolve on the worker.
     with wired_limit(model, [generation_stream]), mx.stream(generation_stream):
         result = model.generate_audio(
             input_ids=input_ids,

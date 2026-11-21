@@ -70,6 +70,9 @@ def calibration_generator(monkeypatch):
         def _cpu_preprocess(self, *a, **kw):
             return {"input_ids": mx.zeros((1, PROMPT_TOKENS), dtype=mx.int32)}
 
+        def stop_and_join(self):
+            return None
+
         def generate(self, prompt=None, images=None, audio=None, args=None, **kw):
             rqueue: Queue = Queue()
             rg._process_cached_request(

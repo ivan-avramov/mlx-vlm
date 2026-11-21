@@ -91,9 +91,6 @@
 # tests/test_dropped_upstream_guards.py::TestGenArgsUnion, each verified to fail
 # when its hunk is removed.
 
-# --- mlx_vlm/server/reranking.py
-mlx_vlm/server/reranking.py::_input_ids  # FORK: a71439f6 dropped it when upstream split prompt encoding. The fork's whole-prompt _score_text_batch and _token_id use it for wrapped and array tokenizer results; test_text_prompt_built_without_chat_template and TestReranking.test_input_ids_accept_tokenizer_return_types verify both contracts.
-
 # --- mlx_vlm/server/generation.py
 # RESOLVED 2026-08-10: 29b6c00b (#1508) restored, and _generate_masked_diffusion plus
 # its nested flush/on_block DELETED as stale. The conclusive test from AGENTS.md:
@@ -861,3 +858,8 @@ mlx_vlm/tests/test_speculative.py::test_unknown_model_type_keeps_caller_kind  # 
 mlx_vlm/tests/test_speculative.py::trim  # C104(a)/(c) retained in the fork-owned copy; upstream #2276 removed it
 mlx_vlm/tests/test_speculative.py::verify_hidden  # C104(a)/(c) retained in the fork-owned copy; upstream #2276 removed it
 mlx_vlm/tests/test_speculative.py::verify_logits  # C104(a)/(c) retained in the fork-owned copy; upstream #2276 removed it
+mlx_vlm/generate/ar.py::_next  # Retained legacy BatchGenerator hook returns constrained decode tokens before prefill; test_dropped_upstream_guards pins that contract.
+mlx_vlm/tests/test_server.py::next  # C104: legacy fake engines still cover the next()-only worker adapter; phased tests exercise split emission separately.
+
+mlx_vlm/tests/test_speculative.py::test_mistral_dspark_admits_requests_while_batch_is_active  # REVIEWED: 820b067c replaced the test with a generic version; keep the fork's budget and per-request seed late-admission checks, with the new Inkling variants tested separately
+mlx_vlm/server/reranking.py::_input_ids  # FORK: a71439f6 dropped it when upstream split prompt encoding. The fork's whole-prompt _score_text_batch and _token_id use it for wrapped and array tokenizer results; test_text_prompt_built_without_chat_template and TestReranking.test_input_ids_accept_tokenizer_return_types verify both contracts.

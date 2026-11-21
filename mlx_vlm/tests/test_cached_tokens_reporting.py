@@ -410,7 +410,9 @@ class TestEveryStreamingTokenSiteIsAccountedFor:
                             lineno=node.lineno,
                             function=self.stack[-1] if self.stack else "<module>",
                             keywords={
-                                kw.arg for kw in node.keywords if kw.arg is not None
+                                kw.arg: kw.value
+                                for kw in node.keywords
+                                if kw.arg is not None
                             },
                             starstar=any(kw.arg is None for kw in node.keywords),
                         )
@@ -425,17 +427,26 @@ class TestEveryStreamingTokenSiteIsAccountedFor:
         this file being updated."""
         sites = self._streaming_token_sites()
         assert sorted(s.function for s in sites) == [
+            "_emit_prompt_progress",
+            "_emit_responses",
             "_process_cached_request",
             "_run_impl",  # P369 round-6 F26: the zero-budget short-circuit
-            "_step",
             "feed",
         ], [(s.lineno, s.function) for s in sites]
+        (progress,) = (
+            site for site in sites if site.function == "_emit_prompt_progress"
+        )
+        assert "prompt_progress" in progress.keywords
+        assert ast.literal_eval(progress.keywords["token_count"]) == 0
+        assert ast.literal_eval(progress.keywords["text"]) == ""
 
     def test_every_reuse_capable_site_passes_cached_tokens(self):
         missing = [
             (s.lineno, s.function)
             for s in self._streaming_token_sites()
-            if not s.starstar and "cached_tokens" not in s.keywords
+            if s.function != "_emit_prompt_progress"
+            and not s.starstar
+            and "cached_tokens" not in s.keywords
         ]
         assert not missing, (
             "StreamingToken built without cached_tokens on a path that can "
@@ -449,7 +460,9 @@ class TestEveryStreamingTokenSiteIsAccountedFor:
         missing = [
             (s.lineno, s.function)
             for s in self._streaming_token_sites()
-            if not s.starstar and "prompt_tps" not in s.keywords
+            if s.function != "_emit_prompt_progress"
+            and not s.starstar
+            and "prompt_tps" not in s.keywords
         ]
         assert not missing, f"StreamingToken built without prompt_tps: {missing}"
 

@@ -84,6 +84,9 @@ def test_f23_handler_does_not_mutate_the_shared_session(monkeypatch):
         def _cpu_preprocess(self, *a, **kw):
             return {"input_ids": mx.zeros((1, 4), dtype=mx.int32)}
 
+        def stop_and_join(self):
+            return None
+
         def generate(self, prompt=None, images=None, audio=None, args=None, **kw):
             calls.append(
                 (

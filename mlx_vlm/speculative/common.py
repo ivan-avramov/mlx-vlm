@@ -4,11 +4,17 @@ from typing import Any, Callable, List, Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
+from .. import _generation_stream
 from ..models.base import LanguageModelOutput
 from ..models.linear import DECODE_BLOCK_SIZE
 from .cache_state import start_speculative_cache
 
-generation_stream = mx.new_thread_local_stream(mx.default_device())
+
+# Fork: retain the import alias and resolve the worker stream on access.
+def __getattr__(name):
+    if name == "generation_stream":
+        return _generation_stream._get_generation_stream()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # Fork (P369): how often a configured drafter was NOT used, by reason, so a

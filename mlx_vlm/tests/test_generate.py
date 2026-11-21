@@ -603,6 +603,131 @@ class TestBatchGenerator:
     # the rest of the class is upstream's.
     """Tests for BatchGenerator class."""
 
+    @pytest.mark.parametrize(
+        "greedy,compute_logprobs,top_k",
+        [(True, False, 0), (True, True, 0), (True, False, 2), (False, False, 0)],
+    )
+    def test_batch_sampling_preserves_requested_probabilities(
+        self, greedy, compute_logprobs, top_k
+    ):
+        model = FixedLogitModel()
+        model.make_cache = lambda: []
+        sampler = MagicMock(side_effect=lambda lp: mx.argmax(lp, axis=-1))
+        sampler.sample_target = None
+
+        def force_token(tokens, logits):
+            return mx.broadcast_to(mx.array([0.0, 0.0, 0.0, 10.0]), logits.shape)
+
+        batch = PromptProcessingBatch(
+            model=model,
+            uids=[0],
+            input_ids=[[4, 5]],
+            max_tokens=[2],
+            inputs_embeds=mx.zeros((1, 2, 4)),
+            prompt_kwargs={},
+            logits_processors=[[force_token]],
+            greedy_sampling=greedy,
+        )
+        gen = batch.generate(
+            sampler,
+            lambda _: False,
+            compute_logprobs=compute_logprobs,
+            top_logprobs_k=top_k,
+        )
+        assert gen._next_tokens.tolist() == [3]
+        if compute_logprobs:
+            assert gen._next_lps.item() == pytest.approx(-0.00013624, abs=1e-6)
+        if top_k:
+            assert gen._next_top_idx.tolist()[0][-1] != 3
+            assert gen._next_top_idx.tolist()[0][0] == 3
+        assert [r.token for r in gen.next()] == [3]
+        assert gen._next_tokens.tolist() == [3]
+
+        expected_calls = 0 if greedy and not compute_logprobs and not top_k else 2
+        assert sampler.call_count == expected_calls
+        for call in sampler.call_args_list:
+            assert mx.exp(call.args[0]).sum().item() == pytest.approx(1, abs=1e-6)
+
+    @pytest.mark.parametrize("phased", [False, True])
+    @pytest.mark.parametrize("budget", [1, 2, 7, None])
+    @pytest.mark.parametrize("capacity", [1, 3])
+    def test_prefill_budget_and_partial_admission(
+        self, mock_processor, budget, capacity, phased
+    ):
+        import mlx.nn as nn
+
+        calls = []
+
+        class Model(nn.Module):
+            def make_cache(self):
+                return [KVCache()]
+
+            def __call__(self, ids, cache=None, inputs_embeds=None, **kwargs):
+                calls.append((inputs_embeds is not None, ids.shape))
+                kv = mx.zeros((ids.shape[0], 1, ids.shape[1], 4))
+                cache[0].update_and_fetch(kv, kv)
+                return SimpleNamespace(
+                    logits=mx.broadcast_to(mx.array([0.0, 10.0, 0.0]), (*ids.shape, 3))
+                )
+
+        gen = BatchGenerator(
+            Model(),
+            mock_processor,
+            completion_batch_size=capacity,
+            prefill_batch_size=8,
+            prefill_step_size=budget,
+            compute_logprobs=False,
+        )
+
+        def step():
+            if not phased:
+                return gen.next()
+            responses = gen.decode_step()
+            return gen.prefill_step(), responses
+
+        def insert(prompts, max_tokens):
+            return gen.insert(
+                prompts,
+                max_tokens=max_tokens,
+                prompt_kwargs=[
+                    {"inputs_embeds": mx.zeros((1, len(ids), 4))} for ids in prompts
+                ],
+            )
+
+        (first,) = insert([[4, 5]], 32)
+        for _ in range(3):
+            step()
+            if len(gen._generation_batch):
+                break
+        assert gen._generation_batch.uids == [first]
+
+        # Requests arriving during decoding can use the remaining slots even
+        # when fewer than prefill_batch_size are available.
+        late = insert([[6] * 7, [7] * 5, [8] * 9], 2)
+        calls.clear()
+        _, responses = step()
+        assert [r.uid for r in responses] == [first]
+        assert calls[0] == (False, (1, 1))
+        if capacity > 1:
+            assert any(is_prompt for is_prompt, _ in calls)
+
+        finished = {r.uid for r in responses if r.finish_reason}
+        for _ in range(120):
+            if not gen.has_work:
+                break
+            _, responses = step()
+            finished.update(r.uid for r in responses if r.finish_reason)
+            assert len(gen._generation_batch) + len(gen._prompt_batch or []) <= capacity
+
+        assert not gen.has_work
+        assert finished == {first, *late}
+        assert gen.stats().prompt_tokens == 23
+        if budget is not None:
+            assert all(b * n <= budget for is_prompt, (b, n) in calls if is_prompt)
+        if capacity > 1 and budget != 1:
+            assert any(is_prompt and b > 1 for is_prompt, (b, _) in calls)
+        gen.close()
+
     def test_initialization(self, mock_model, mock_processor):
         gen = BatchGenerator(
             model=mock_model.language_model,
@@ -855,7 +980,10 @@ class TestBatchGenerator:
         )
         prompt_tokens = 5
         gen._prompt_batch = SimpleNamespace(
-            needs_processing=lambda: True, prompt_step=lambda: 2, prefill_step_size=2
+            uids=[0],
+            needs_processing=lambda: True,
+            prompt_step=lambda: 2,
+            prefill_step_size=2,
         )
         gen._prompt_tokens_counter = prompt_tokens
 
@@ -1517,7 +1645,7 @@ class TestBatchGenerator:
                 mock_model.language_model,
                 mock_processor,
                 prefill_batch_size=2,
-                prefill_step_size=3,
+                prefill_step_size=6,
                 max_tokens=2,
             )
         ) as gen:
@@ -2146,6 +2274,10 @@ class FakeTokenizer:
     """Mock tokenizer that maps token strings to fixed IDs."""
 
     TOKEN_MAP = {"<think>": 99, "</think>": 100, "\n": 10}
+
+    def decode(self, tokens):
+        strings = {token: text for text, token in self.TOKEN_MAP.items()}
+        return "".join(strings.get(token, "x") for token in tokens)
 
     def encode(self, text, add_special_tokens=False):
         if text in self.TOKEN_MAP:
@@ -2939,6 +3071,67 @@ def test_stream_generate_forwards_verbose_to_generate_step():
         )
 
     assert captured["verbose"] is True
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {},
+        {"enable_thinking": None},
+        {"enable_thinking": True},
+        {"enable_thinking": False},
+    ],
+)
+@pytest.mark.parametrize("prompt_ids", [[1, 99], [99, 50, 100, 1], [1, 2]])
+@pytest.mark.parametrize("delimiters", ["default", "custom", "decode-omits-tags"])
+def test_stream_generate_budget_follows_default_thinking(
+    override, prompt_ids, delimiters
+):
+    tokenizer = FakeTokenizer()
+    options = {}
+    if delimiters == "custom":
+        tokenizer.TOKEN_MAP = {"<reasoning>": 99, "</reasoning>": 100, "\n": 10}
+        options.update(
+            thinking_start_token="<reasoning>", thinking_end_token="</reasoning>"
+        )
+    elif delimiters == "decode-omits-tags":
+        tokenizer.decode = lambda ids: "prompt"
+    model = SimpleNamespace(config=MockConfig(), language_model=SimpleNamespace())
+    with (
+        patch.object(
+            dispatch_module, "wired_limit", return_value=contextlib.nullcontext()
+        ),
+        patch.object(dispatch_module, "make_streaming_detokenizer"),
+        patch.object(
+            dispatch_module, "generate_step", return_value=iter(())
+        ) as generate,
+    ):
+        list(
+            dispatch_module.stream_generate(
+                model,
+                tokenizer,
+                prompt="",
+                input_ids=mx.array([prompt_ids]),
+                pixel_values=None,
+                mask=None,
+                prompt_cache=[],
+                thinking_budget=1,
+                **options,
+                **override,
+            )
+        )
+
+    criteria = generate.call_args.kwargs["thinking_budget_criteria"]
+    enabled = override.get("enable_thinking") is not False
+    assert criteria.in_thinking is (enabled and prompt_ids[-1] == 99)
+    if prompt_ids[-1] != 99:
+        # Ordinary answer tokens and closed blocks must not consume the budget.
+        assert criteria(50) is None
+        assert criteria.thinking_token_count == 0
+        criteria(99)  # The model can open a thinking block itself.
+    assert criteria(50) is None
+    assert criteria(51) == (10 if enabled else None)
+    assert criteria(52) == (100 if enabled else None)
 
 
 @pytest.mark.parametrize("reused_prefix", [0, 1, 2])
@@ -3939,7 +4132,7 @@ def test_cold_batch_left_pads_sequence_aligned_prompt_kwargs():
     bg._steps_counter = 0
     bg.completion_batch_size = 4
     bg.prefill_batch_size = 4
-    bg.prefill_step_size = 1
+    bg.prefill_step_size = 4
     bg.kv_bits = None
     bg.kv_group_size = 64
     bg.kv_quant_scheme = "affine"
@@ -3980,6 +4173,7 @@ def test_cold_batch_left_pads_sequence_aligned_prompt_kwargs():
     def fake_prompt_batch(**kwargs):
         captured.update(kwargs)
         return SimpleNamespace(
+            uids=kwargs["uids"],
             total_prompt_tokens=sum(len(ids) for ids in kwargs["input_ids"]),
             prefill_step_size=kwargs["prefill_step_size"],
             needs_processing=lambda: True,
@@ -3987,7 +4181,7 @@ def test_cold_batch_left_pads_sequence_aligned_prompt_kwargs():
         )
 
     with patch.object(generate_module, "PromptProcessingBatch", fake_prompt_batch):
-        bg._next()
+        bg._prefill_step()
 
     prompt_kwargs = captured["prompt_kwargs"]
     assert captured["inputs_embeds"].shape == (4, 4, 3)
@@ -4039,13 +4233,14 @@ def test_prompt_processing_batch_slices_native_mrope_position_ids():
     assert step_kwargs["position_ids"].tolist() == position_ids[:, :, :2].tolist()
 
 
-def test_mixed_apc_batch_strips_private_kwargs_before_prefill():
+@pytest.mark.parametrize("budget,chunk_size", [(None, None), (8, 4)])
+def test_mixed_apc_batch_strips_private_kwargs_before_prefill(budget, chunk_size):
     # Fork: the request tuple carries a 7th per-request `seed` element (O30,
     # ab5273f8); the trailing None below is that seed.
     bg = object.__new__(BatchGenerator)
     bg.apc_manager = object()
     bg.model = SimpleNamespace(layers=[object()])
-    bg.prefill_step_size = None
+    bg.prefill_step_size = budget
     bg.kv_bits = None
     bg.kv_group_size = 64
     bg.kv_quant_scheme = "affine"
@@ -4110,6 +4305,7 @@ def test_mixed_apc_batch_strips_private_kwargs_before_prefill():
         batch = bg._build_mixed_prompt_batch(sequences)
 
     assert batch is not None
+    assert captured["prefill_step_size"] == chunk_size
     assert "_apc_tenant" not in captured["prompt_kwargs"]
     assert "_apc_image_hash" not in captured["prompt_kwargs"]
     assert "_apc_semantic_hash" not in captured["prompt_kwargs"]
@@ -4298,6 +4494,22 @@ def _np_typical_keep(logits, typical_p):
     cum_before = np.zeros(len(p))
     cum_before[order] = cum_before_sorted
     return (cum_before < typical_p) & np.isfinite(logp), np.abs(cum_before - typical_p)
+
+
+@pytest.mark.parametrize("special_tokens", [[], [0]])
+@pytest.mark.parametrize("probability", [0.0, 1.0])
+def test_xtc_keeps_the_same_candidates_alone_and_in_a_batch(
+    special_tokens, probability
+):
+    scores = mx.log(
+        mx.array([[0.7, 0.2, 0.1], [0.34, 0.33, 0.33], [0.98, 0.015, 0.005]])
+    )
+    batched = sampling.apply_xtc(scores, probability, 0.1, special_tokens)
+    individual = mx.stack(
+        [sampling.apply_xtc(row, probability, 0.1, special_tokens) for row in scores]
+    )
+    assert mx.array_equal(batched, individual).item()
+    assert mx.all(mx.any(mx.isfinite(batched), axis=-1)).item()
 
 
 @pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
@@ -4693,6 +4905,7 @@ def test_prompt_processing_requests_only_required_trailing_logits(
 
     final_input_width, final_kwargs = calls[-1]
     assert final_input_width == expected_input_width
+    assert all(kwargs["logits_to_keep"] == 1 for _, kwargs in calls[:-1])
     expected_keep = 1 if not right_padded or batch_size == 1 or chunks is None else 3
     assert final_kwargs["logits_to_keep"] == expected_keep
     assert gen_batch._next_tokens.tolist() == [row[-1] for row in input_ids]
@@ -4793,10 +5006,10 @@ def test_apc_refused_restore_stays_queued_while_peer_decodes(
     mock_model, mock_processor
 ):
     with patch.object(ar_module, "wired_limit", return_value=contextlib.nullcontext()):
-        gen = BatchGenerator(
-            mock_model, mock_processor, completion_batch_size=2, prefill_batch_size=1
-        )
-    gen.apc = SimpleNamespace(prepare_prefill=lambda *a, **kw: True)
+        gen = BatchGenerator(mock_model, mock_processor, completion_batch_size=2)
+    gen.apc = SimpleNamespace(
+        prepare_prefill=lambda *a, **kw: True, finish_prefill=lambda: None
+    )
     gen.apc_manager = MagicMock()
     gen._apc_pick_for = MagicMock(side_effect=apc_module.APCAdmissionError())
     uid = gen.insert([[1, 2, 3]])[0]
@@ -4809,7 +5022,7 @@ def test_apc_refused_restore_stays_queued_while_peer_decodes(
     gen._generation_batch.logits_processors = []
     gen._generation_batch.next.return_value = [SimpleNamespace(uid=99)]
     for _ in range(3):
-        _, responses = gen._next()
+        _, responses = gen.next()
         assert [r.uid for r in responses] == [99]
         assert gen.unprocessed_prompts[0][0] == uid
         assert gen._prompt_batch is None
@@ -4817,7 +5030,7 @@ def test_apc_refused_restore_stays_queued_while_peer_decodes(
     gen._generation_batch.__len__.return_value = 0
     gen._generation_batch.uids = []
     with pytest.raises(apc_module.APCAdmissionError) as error:
-        gen._next()
+        gen.next()
     assert error.value.uid == uid
 
 
@@ -4903,25 +5116,232 @@ def test_apc_native_checkpoint_reuses_repeated_request(
 def test_prefill_chunk_bounds_work_with_decoding_peers():
     gen = object.__new__(BatchGenerator)
     gen._wire_stack = None
+    gen._prompt_time_counter = 0
     gen.prefill_step_size = 2048
     gen._generation_batch = [99]
     gen._prompt_batch = SimpleNamespace(
-        uids=[0, 1], prefill_step_size=2048, prompt_step=lambda: 1
+        uids=[0, 1],
+        prefill_step_size=2048,
+        needs_processing=lambda: True,
+        prompt_step=lambda: 1,
     )
-    gen._step_prompt_batch()
+    gen._advance_prompt_batch()
     assert gen._prompt_batch.prefill_step_size == 128
     gen._generation_batch = []
-    gen._step_prompt_batch()
-    assert gen._prompt_batch.prefill_step_size == 2048
+    gen._advance_prompt_batch()
+    assert gen._prompt_batch.prefill_step_size == 1024
 
 
 def test_prefill_chunk_limit_respects_model_disabling_chunking():
     gen = object.__new__(BatchGenerator)
     gen._wire_stack = None
+    gen._prompt_time_counter = 0
     gen.prefill_step_size = 2048
     gen._generation_batch = [99]
     gen._prompt_batch = SimpleNamespace(
-        uids=[0], prefill_step_size=None, prompt_step=lambda: 1
+        uids=[0],
+        prefill_step_size=None,
+        needs_processing=lambda: True,
+        prompt_step=lambda: 1,
     )
-    assert gen._step_prompt_batch() == 1
+    assert gen._advance_prompt_batch() == []
     assert gen._prompt_batch.prefill_step_size is None
+
+
+@pytest.mark.parametrize("phased", [False, True])
+def test_oldest_prompt_is_admitted_before_new_short_arrivals(
+    mock_model, mock_processor, phased
+):
+    with contextlib.closing(
+        BatchGenerator(
+            mock_model.language_model,
+            mock_processor,
+            completion_batch_size=3,
+            prefill_batch_size=3,
+            prefill_step_size=16,
+        )
+    ) as gen:
+
+        def insert(prompts):
+            return gen.insert(
+                prompts,
+                prompt_kwargs=[
+                    {"inputs_embeds": mx.zeros((1, len(p), 4))} for p in prompts
+                ],
+            )
+
+        first, peer, short = insert([[1] * 1024, [1] * 900, [1] * 4])
+        if phased:
+            gen.prefill_step()
+        else:
+            gen.next()
+        assert gen._prompt_batch.uids == [first, peer]
+        insert([[1] * 4] * 8)
+        gen.remove(first)
+        gen.remove(peer)
+        gen.prefill_step()
+        assert gen._prompt_batch.uids[0] == short
+
+
+@pytest.mark.parametrize("phased", [False, True])
+def test_prefill_failure_releases_reservation_after_delivering_last_decode(
+    mock_processor, phased
+):
+    with contextlib.closing(BatchGenerator(FixedLogitModel(), mock_processor)) as gen:
+        gen._generation_batch = _generation_batch(
+            FixedLogitModel(), inputs=(1,), max_tokens=[1]
+        )
+        gen._resume_inputs[0] = object()
+        gen.uid_count = 1
+        refused = gen.insert([[1, 2, 3]])[0]
+        gen.apc = SimpleNamespace(finish_prefill=MagicMock())
+        gen._admit_prefill = lambda sequences: ([], [])
+        if phased:
+            responses = gen.decode_step()
+        else:
+            _, responses = gen.next()
+        assert [r.uid for r in responses] == [0]
+        assert responses[0].finish_reason == "length"
+        assert not gen._resume_inputs
+        with pytest.raises(apc_module.APCAdmissionError) as error:
+            gen.prefill_step() if phased else gen.next()
+        assert error.value.uid == refused
+        assert gen.apc.finish_prefill.called
+        assert gen.unprocessed_prompts[0][0] == refused
+
+
+def test_ernie55_continuous_batch_matches_single_with_late_arrival():
+    from mlx_vlm.tests.test_models import make_ernie55_model
+
+    model = make_ernie55_model()
+    prompts = [list(range(3)), list(range(11)), list(range(7))]
+    limits = [8, 8, 5]
+    expected = [
+        [
+            int(token)
+            for token, _ in ar_module.generate_step(
+                mx.array([prompt]),
+                model,
+                None,
+                None,
+                max_tokens=limit,
+                temperature=0,
+                prefill_step_size=3,
+            )
+        ]
+        for prompt, limit in zip(prompts, limits)
+    ]
+    processor = MockProcessor()
+    processor.tokenizer.stopping_criteria.eos_token_ids = []
+    generator = BatchGenerator(model, processor, stop_tokens=set(), prefill_step_size=3)
+
+    def insert(indices):
+        return generator.insert(
+            [prompts[i] for i in indices],
+            max_tokens=[limits[i] for i in indices],
+            prompt_kwargs=[
+                {
+                    "inputs_embeds": model.get_input_embeddings(
+                        mx.array([prompts[i]])
+                    ).inputs_embeds
+                }
+                for i in indices
+            ],
+        )
+
+    uids = insert([0, 1])
+    actual = {uid: [] for uid in uids}
+    try:
+        for _ in range(100):
+            _, responses = generator.next()
+            for response in responses:
+                actual[response.uid].append(response.token)
+            if len(uids) == 2 and responses:
+                late_uid = insert([2])[0]
+                uids.append(late_uid)
+                actual[late_uid] = []
+                cancelled = insert([2])[0]
+                assert generator.remove(cancelled)
+            if len(uids) == 3 and all(
+                len(actual[uid]) == limit for uid, limit in zip(uids, limits)
+            ):
+                break
+        assert [actual[uid] for uid in uids] == expected
+    finally:
+        generator.close()
+
+
+@pytest.mark.parametrize("batch_size", [1, 2, 4])
+def test_ernie_echo_batch_padding_completion_and_late_arrival(batch_size):
+    from mlx_vlm.tests.test_speculative import ernie_echo_case
+
+    target, draft = ernie_echo_case()
+    prompts = [list(range(5 + i * 3)) for i in range(batch_size + 1)]
+    limits = [8 + i * 3 for i in range(batch_size + 1)]
+    expected = [
+        [
+            int(t)
+            for t, _ in ar_module.generate_step(
+                mx.array([prompt]), target, None, None, max_tokens=limit, temperature=0
+            )
+        ]
+        for prompt, limit in zip(prompts, limits)
+    ]
+    processor = MockProcessor()
+    processor.tokenizer.stopping_criteria.eos_token_ids = []
+    gen = BatchGenerator(
+        target.language_model,
+        processor,
+        draft_model=draft,
+        draft_kind="mtp",
+        draft_block_size=3,
+        prefill_step_size=3,
+        prefill_batch_size=batch_size,
+        completion_batch_size=batch_size,
+        compute_logprobs=False,
+    )
+
+    def insert(indices):
+        return gen.insert(
+            [prompts[i] for i in indices],
+            [limits[i] for i in indices],
+            prompt_kwargs=[
+                {
+                    "inputs_embeds": target.get_input_embeddings(
+                        mx.array([prompts[i]])
+                    ).inputs_embeds
+                }
+                for i in indices
+            ],
+        )
+
+    uids = insert(range(batch_size))
+    actual = {uid: [] for uid in uids}
+    try:
+        for step in range(200):
+            _, responses = gen.next()
+            for r in responses:
+                actual[r.uid].append(r.token)
+            if responses and len(uids) == batch_size:
+                uids += insert([batch_size])
+                actual[uids[-1]] = []
+                cancelled = insert([batch_size])[0]
+                assert gen.remove(cancelled)
+            if not gen.has_work:
+                break
+        assert [actual[uid] for uid in uids] == expected
+    finally:
+        gen.close()
+
+
+class TestApplyMinPZeroThreshold:
+    def test_zero_threshold_keeps_every_token(self):
+        logprobs = mx.array([[-0.1, -2.5, -8.0, -20.0]], dtype=mx.float32)
+        result = sampling.apply_min_p(logprobs, 0.0)
+        assert mx.array_equal(result, logprobs).item()
+
+    def test_positive_threshold_still_filters(self):
+        logprobs = mx.array([[-0.1, -2.5, -8.0, -20.0]], dtype=mx.float32)
+        filtered = sampling.apply_min_p(logprobs, 0.5)
+        assert filtered[0, 0] == logprobs[0, 0]
+        assert mx.isinf(filtered[0, 1:]).all().item()

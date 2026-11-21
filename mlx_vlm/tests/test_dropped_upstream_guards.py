@@ -675,7 +675,7 @@ class TestDiffusionUnification:
             for node in ast.walk(ast.parse(lane.lstrip()))
             if isinstance(node, ast.Compare)
             for constant in node.comparators
-            if isinstance(constant, ast.Constant)
+            if isinstance(constant, ast.Constant) and isinstance(constant.value, str)
         }
         unreachable = compared - producible
         assert not unreachable, (

@@ -113,6 +113,9 @@ def _fake_generator(counters):
         def _cpu_preprocess(self, *a, **kw):
             return {"input_ids": mx.zeros((1, 6), dtype=mx.int32)}
 
+        def stop_and_join(self):
+            return None
+
         def generate(self, prompt=None, images=None, audio=None, args=None, **kw):
             return (
                 server.GenerationContext(
@@ -315,6 +318,9 @@ def _cached_path_generator(drafter, rounds_per_request):
 
         def _cpu_preprocess(self, *a, **kw):
             return {"input_ids": mx.zeros((1, 6), dtype=mx.int32)}
+
+        def stop_and_join(self):
+            return None
 
         def generate(self, prompt=None, images=None, audio=None, args=None, **kw):
             gen_module = _sys.modules["mlx_vlm.generate"]

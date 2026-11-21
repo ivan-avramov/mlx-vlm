@@ -25,7 +25,8 @@ from typing import Any, Callable, Generator, List, Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
-from .common import _record_speculative_round, _speculative_walk, generation_stream
+from .._generation_stream import generation_stream_scope  # Fork: active worker stream
+from .common import _record_speculative_round, _speculative_walk
 
 # Default maximum draft length when neither the proposer nor the caller pins one
 # (i.e. no ``--draft-block-size``). HF's PromptLookup default is ~10; suffix
@@ -281,7 +282,7 @@ def run_suffix_decoding_rounds(
         if thinking_budget_criteria is not None and getattr(
             thinking_budget_criteria, "budget_exceeded", False
         ):
-            with mx.stream(generation_stream):
+            with generation_stream_scope():  # Fork: share the active generation stream.
                 lm(mx.array([[b]], dtype=token_dtype), cache=prompt_cache)
             end_id = int(thinking_budget_criteria.thinking_end_token_id)
             yield end_id, None
@@ -312,7 +313,9 @@ def run_suffix_decoding_rounds(
             while emitted < max_tokens:
                 steps = min(MISS_CHUNK, max_tokens - emitted)
                 chunk = []
-                with mx.stream(generation_stream):
+                with (
+                    generation_stream_scope()
+                ):  # Fork: share the active generation stream.
                     y = mx.array([[b]], dtype=token_dtype)
                     for _ in range(steps):
                         out = lm(y, cache=prompt_cache)
@@ -352,7 +355,7 @@ def run_suffix_decoding_rounds(
             continue
 
         draft_tokens = mx.array([draft], dtype=token_dtype)
-        with mx.stream(generation_stream):
+        with generation_stream_scope():  # Fork: share the active generation stream.
             verify_input = mx.concatenate(
                 [mx.array([[b]], dtype=token_dtype), draft_tokens], axis=1
             )
@@ -375,7 +378,7 @@ def run_suffix_decoding_rounds(
         # Trim the verify KV back to accepted+1 positions (the accepted drafts
         # plus the seed token). gdn_states is None for dense models.
         if accepted < len(draft):
-            with mx.stream(generation_stream):
+            with generation_stream_scope():  # Fork: share the active generation stream.
                 lm.rollback_speculative_cache(
                     prompt_cache,
                     getattr(verify_out, "gdn_states", None),
