@@ -1,5 +1,6 @@
 import argparse
 import codecs
+import inspect
 import json
 import logging
 import os  # Fork: MLX_VLM_LOG_NAME override on the logger below (5e9b9503)
@@ -777,6 +778,11 @@ def _prime_cached_prefix_rope_state(
     it when continuing from a non-empty KV cache. If APC trims the prompt to
     only the uncached suffix, the suffix alone is not enough to recompute the
     original prompt's RoPE delta, so derive it from the full prompt first.
+
+    Models that scale video temporal positions by real time (Qwen2.5-VL) take
+    ``second_per_grid_ts``; forward it when the signature accepts it so the
+    primed positions match the prefill that would have run on the full prompt.
+    Other mRoPE models keep their existing positional signature.
     """
     lm = getattr(model, "language_model", None)
     get_rope_index = getattr(lm, "get_rope_index", None)
@@ -785,11 +791,19 @@ def _prime_cached_prefix_rope_state(
     if not (hasattr(lm, "_rope_deltas") or hasattr(lm, "_position_ids")):
         return True
     try:
+        rope_kwargs: Dict[str, Any] = {}
+        seconds = kwargs.get("second_per_grid_ts")
+        if (
+            seconds is not None
+            and "second_per_grid_ts" in inspect.signature(get_rope_index).parameters
+        ):
+            rope_kwargs["second_per_grid_ts"] = seconds
         position_ids, rope_deltas = get_rope_index(
             full_input_ids,
             kwargs.get("image_grid_thw", None),
             kwargs.get("video_grid_thw", None),
             mask,
+            **rope_kwargs,
         )
     except Exception as e:
         logger.warning(
@@ -1012,6 +1026,10 @@ def stream_generate(
         else:
             apc_coordinator.prepare_prefill(len(full_input_ids_list))
 
+    video_timing = ()
+    if apc_manager is not None or prompt_cache_state is not None:
+        video_timing = _apc.video_timing_key(kwargs)
+
     if apc_manager is not None:
         image_hash = _apc.hash_image_payload(pixel_values=pixel_values, image_ref=image)
         audio_features = kwargs.get("input_features")
@@ -1022,6 +1040,7 @@ def stream_generate(
             media={
                 "audio": audio_features if audio_features is not None else audio,
                 "video": video_features if video_features is not None else video,
+                "second_per_grid_ts": video_timing,
                 "embeddings": custom_inputs_embeds,
                 "masks": custom_mask,
             },
@@ -1030,7 +1049,9 @@ def stream_generate(
         )
 
     if prompt_cache_state is not None and prompt_cache_state.cache is not None:
-        prefix_len = prompt_cache_state.find_prefix_length(full_input_ids_list)
+        prefix_len = prompt_cache_state.find_prefix_length(
+            full_input_ids_list, video_timing=video_timing
+        )
 
         # SWA Ring Buffer Corruption Guard: a RotatingKVCache that wrapped
         # during a prior turn can't be rewound into its overwritten region.
@@ -1545,6 +1566,7 @@ def stream_generate(
                     ),
                     boundary=retain_boundary,
                     anchor_target=snapshot_at_offset,
+                    video_timing=video_timing,
                 )
                 if retired is None:
                     logger.warning("Prompt-end retention: session dropped (see above).")
@@ -1589,7 +1611,9 @@ def stream_generate(
                         if not _is_rotating_kv_layer(c):
                             _trim_cache(c, anchor_offset)
                     anchor_token_ids = full_input_ids_list[:anchor_offset]
-                    prompt_cache_state.update(anchor_token_ids, tracked_cache)
+                    prompt_cache_state.update(
+                        anchor_token_ids, tracked_cache, video_timing=video_timing
+                    )
                     logger.debug(
                         "Asymmetric path: persisted cache BEFORE latest user "
                         "message (anchor=%d [%s of target %d] / prefill_len %d).",
@@ -1618,7 +1642,9 @@ def stream_generate(
                     for c in tracked_cache:
                         if not _is_rotating_kv_layer(c):
                             _trim_cache(c, prefill_len)
-                    prompt_cache_state.update(full_input_ids_list, tracked_cache)
+                    prompt_cache_state.update(
+                        full_input_ids_list, tracked_cache, video_timing=video_timing
+                    )
                     logger.debug(
                         "Asymmetric path (fallback): persisted cache at "
                         "end-of-user (offset %d); restored %d rotating layer(s).",
@@ -1627,7 +1653,9 @@ def stream_generate(
                     )
             else:
                 # Symmetric: persist full end-of-asst state.
-                prompt_cache_state.update(all_ids, tracked_cache)
+                prompt_cache_state.update(
+                    all_ids, tracked_cache, video_timing=video_timing
+                )
 
         # Cleanup after generation
         mx.clear_cache()

@@ -1506,6 +1506,66 @@ class TestQwen3VLProcessor:
         assert output["pixel_values_videos"].shape == (512, 1176)
 
 
+class TestQwen2_5VLVideoTemporalSpacing:
+    def _processor(self):
+        p = _make_processor("qwen2_5_vl")
+        p.video_processor = _stub("qwen_video")
+        return p
+
+    def _videos(self):
+        return [np.zeros((4, 224, 224, 3), np.uint8)]
+
+    def test_second_per_grid_ts_from_fps(self):
+        p = self._processor()
+        result = p(text=["<|video_pad|>"], videos=self._videos(), fps=2.0)
+        assert result["second_per_grid_ts"].tolist() == [1.0]
+        assert "fps" not in p.tokenizer.last_kwargs
+
+    def test_second_per_grid_ts_per_video_fps(self):
+        p = self._processor()
+        result = p(text=["<|video_pad|>"], videos=self._videos(), fps=[4.0])
+        assert result["second_per_grid_ts"].tolist() == [0.5]
+
+    def test_second_per_grid_ts_defaults_to_processor_fps(self):
+        p = self._processor()
+        result = p(text=["<|video_pad|>"], videos=self._videos())
+        assert result["second_per_grid_ts"].tolist() == [1.0]
+
+    @pytest.mark.parametrize(
+        "metadata",
+        [
+            NS(sampled_fps=4.0),
+            {"fps": 8.0, "total_num_frames": 8, "frames_indices": [0, 2, 4, 6]},
+        ],
+    )
+    def test_second_per_grid_ts_from_video_metadata(self, metadata):
+        p = self._processor()
+        result = p(
+            text=["<|video_pad|>"],
+            videos=self._videos(),
+            video_metadata=[metadata],
+        )
+        assert result["second_per_grid_ts"].tolist() == [0.5]
+        assert "video_metadata" not in p.tokenizer.last_kwargs
+
+    @pytest.mark.parametrize("fps", [3.0, 4.0])
+    def test_prepare_inputs_preserves_sampled_fps(self, fps):
+        result = prepare_inputs(
+            self._processor(), prompts=["<|video_pad|>"], videos=self._videos(), fps=fps
+        )
+        assert result["second_per_grid_ts"].tolist() == pytest.approx([2 / fps])
+
+    def test_fps_count_mismatch_raises(self):
+        p = self._processor()
+        with pytest.raises(ValueError, match="length of fps"):
+            p(text=["<|video_pad|>"], videos=self._videos(), fps=[2.0, 2.0])
+
+    def test_non_positive_fps_raises(self):
+        p = self._processor()
+        with pytest.raises(ValueError, match="fps must be positive"):
+            p(text=["<|video_pad|>"], videos=self._videos(), fps=0.0)
+
+
 def test_pixtral_image_preprocess_resizes_to_patch_multiple_and_pads():
     image_processor = m.pixtral_ip.PixtralImageProcessor(**PROFILES["pixtral_image"])
     wide = Image.fromarray(np.zeros((31, 55, 3), dtype=np.uint8))
@@ -2972,6 +3032,8 @@ WIRE_CALLS = {
     "mistral": '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris", "days": 3}',
     "harmony": "<|channel|>commentary to=functions.get_weather <|constrain|>json"
     '<|message|>{"city": "Paris", "days": 3}<|call|>',
+    "inkling": '<|message_model|>get_weather<|content_invoke_tool_json|>{"name":'
+    '"get_weather","args":{"city":"Paris","days":3}}<|end_message|>',
     "pythonic": '<|tool_call_start|>[get_weather(city="Paris", days=3)]<|tool_call_end|>',
     "qwen3_coder": "<tool_call>\n<function=get_weather><parameter=city>Paris</parameter>"
     "<parameter=days>3</parameter></function></tool_call>",
@@ -3593,6 +3655,54 @@ def test_harmony_ignores_plain_commentary_preamble():
     result = process_tool_calls(preamble, load_tool_module("harmony"), None)
     assert result.calls == []
     assert result.remaining_text == preamble
+
+
+INKLING_THINKING = (
+    "<|message_model|><|content_thinking|>The user wants the weather.<|end_message|>"
+)
+
+
+@pytest.mark.parametrize(
+    "output,count",
+    [
+        (INKLING_THINKING + WIRE_CALLS["inkling"], 1),
+        (
+            INKLING_THINKING
+            + "<|message_model|><|content_text|>Checking.<|end_message|>"
+            + WIRE_CALLS["inkling"]
+            + INKLING_THINKING
+            + WIRE_CALLS["inkling"],
+            2,
+        ),
+        (
+            "<|message_model|><|content_thinking|>A tool syntax example: "
+            + WIRE_CALLS["inkling"]
+            + WIRE_CALLS["inkling"],
+            1,
+        ),
+    ],
+    ids=["thinking-then-call", "text-and-two-calls", "call-syntax-inside-thought"],
+)
+def test_inkling_extracts_calls_from_message_framing(output, count):
+    # Fork: cover tool syntax quoted inside a non-tool message.
+    result = process_tool_calls(output, load_tool_module("inkling"), WEATHER_TOOLS)
+    assert len(result.calls) == count
+    for call in result.calls:
+        assert call["function"]["name"] == "get_weather"
+        assert json.loads(call["function"]["arguments"]) == WEATHER_ARGS
+    # Every message is sliced out, so no thinking or recipient header remains.
+    assert result.remaining_text == ""
+
+
+@pytest.mark.parametrize(
+    "body",
+    ['{"name":"get_weather","args":{"city":', '{"args":{}}', '{"name":"f","args":[]}'],
+    ids=["truncated", "no-name", "non-object-arguments"],
+)
+def test_inkling_drops_malformed_call(body):
+    output = f"<|message_model|>f<|content_invoke_tool_json|>{body}<|end_message|>"
+    result = process_tool_calls(output, load_tool_module("inkling"), None)
+    assert result.calls == []
 
 
 # Loading and utility contracts

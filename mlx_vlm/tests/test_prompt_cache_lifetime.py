@@ -111,6 +111,9 @@ def _harness(
             last_segment="x", add_token=lambda *a, **k: None, finalize=lambda: None
         ),
         "_apc": SimpleNamespace(
+            video_timing_key=lambda inputs: tuple(
+                inputs.get("second_per_grid_ts") or ()
+            ),
             multimodal_token_ids_from_config=lambda *a: [],
             media_safe_prefix_min=lambda *a: 0,
             prefix_leaves_text_only_suffix=lambda *a: media_safe,

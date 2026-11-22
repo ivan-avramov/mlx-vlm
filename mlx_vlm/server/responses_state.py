@@ -9,6 +9,10 @@ from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
+from transformers.utils.chat_parsing import (  # Fork: Inkling's joined text fields on Transformers 5.14.0
+    ResponseParser,
+    parse_response,
+)
 from transformers.utils.chat_parsing.response_templates import load_response_template
 
 from ..prompt_utils import (  # Fork: the THINKING_FORMATS registry is fork-only
@@ -272,12 +276,52 @@ class ResponseTemplateStreamState:
         )
 
 
+class _InklingResponseTemplate:
+    # Fork: Transformers 5.14.0 rejects the Inkling template's text-field
+    # "join" option and returns repeated regions in lists. Streamed chunks
+    # already concatenate, so join only the finalized text fields.
+    def __init__(self, template):
+        fields = dict(template["fields"])
+        self.joined_fields = []
+        for name in ("reasoning_content", "content"):
+            field = fields.get(name)
+            if field and field.get("repeats") and field.get("join") == "":
+                self.joined_fields.append(name)
+                fields[name] = {
+                    key: value for key, value in field.items() if key != "join"
+                }
+        self.response_template = {**template, "fields": fields}
+
+    def get_response_parser(self, prefix):
+        return ResponseParser(self.response_template, prefix=prefix)
+
+    def parse_response(self, text, prefix):
+        parsed = parse_response(text, self.response_template, prefix=prefix)
+        for name in self.joined_fields:
+            if isinstance(parsed.get(name), list):
+                parsed[name] = "".join(parsed[name])
+        return parsed
+
+
 def _response_template_tokenizer(processor):
+    # Fork: adapt Inkling's response template for the locked Transformers parser.
     if processor is None:
         return None
     tokenizer = processor.tokenizer if hasattr(processor, "tokenizer") else processor
-    if getattr(tokenizer, "response_template", None) is None:
+    template = getattr(tokenizer, "response_template", None)
+    if template is None:
         return None
+    if isinstance(template, dict):
+        fields = template.get("fields")
+        reasoning = (
+            fields.get("reasoning_content") if isinstance(fields, dict) else None
+        )
+        if (
+            isinstance(reasoning, dict)
+            and r"<\|content_thinking\|>" in (reasoning.get("open_pattern") or "")
+            and reasoning.get("join") == ""
+        ):
+            return _InklingResponseTemplate(template)
     return tokenizer
 
 

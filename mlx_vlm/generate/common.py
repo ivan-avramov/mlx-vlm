@@ -737,7 +737,7 @@ def _shrink_cache_entries(entries) -> None:
 
 
 class PromptCacheState:
-    # Fork: upstream stores token_ids + cache and nothing else. This fork adds the
+    # Fork: beyond upstream's token, KV and video timing state, this fork adds the
     # snapshot ring (mid-prefill anchors for rotating/SWA caches), the asymmetric
     # rendering flag for templates that strip prior thinking, and DeltaNet state
     # capture — all to make multi-turn prefix reuse safe on non-plain-KV caches.
@@ -770,6 +770,7 @@ class PromptCacheState:
     def __init__(self, snapshot_ring=None, rewind_enabled: bool = True):
         self.cache: Optional[List[Any]] = None
         self.token_ids: Optional[List[int]] = None
+        self.video_timing: tuple[float, ...] = ()
         self.rewind_enabled = rewind_enabled
         self.is_asymmetric_rendering: bool = False
         # Local import so this module stays importable without snapshot.py
@@ -784,12 +785,15 @@ class PromptCacheState:
         """Retire cache ownership and rewind history while keeping session options."""
         self.cache = None
         self.token_ids = None
+        self.video_timing = ()
         if self.snapshot_ring is not None:
             self.snapshot_ring.clear()
 
-    def find_prefix_length(self, new_ids: list) -> int:
-        """Return the number of leading tokens that match the cached ids."""
-        if self.token_ids is None:
+    def find_prefix_length(
+        self, new_ids: list, *, video_timing: tuple[float, ...] = ()
+    ) -> int:
+        """Return the matching token prefix when video timing also agrees."""
+        if self.token_ids is None or self.video_timing != video_timing:
             return 0
         max_len = min(len(self.token_ids), len(new_ids))
         for i in range(max_len):
@@ -797,12 +801,15 @@ class PromptCacheState:
                 return i
         return max_len
 
-    def update(self, token_ids: list, kv_cache: list):
+    def update(
+        self, token_ids: list, kv_cache: list, *, video_timing: tuple[float, ...] = ()
+    ):
         """Store the full token sequence and corresponding KV cache.
 
         Also captures a DeltaNet state snapshot at this offset (the current
         turn boundary) when a snapshot ring is attached and the cache
-        contains non-trimmable layers. The capture is refcount-cheap.
+        contains non-trimmable layers. A timing change invalidates the prefix
+        even when the tokens match. The capture is refcount-cheap.
 
         Snapshot invariant: each ``DeltaNetSnapshot`` represents the
         recurrent state after processing the cached token sequence's
@@ -821,12 +828,7 @@ class PromptCacheState:
             and self.snapshot_ring is not None
             and self.snapshot_ring.enabled
         ):
-            divergence = 0
-            limit = min(len(self.token_ids), len(new_ids))
-            while (
-                divergence < limit and self.token_ids[divergence] == new_ids[divergence]
-            ):
-                divergence += 1
+            divergence = self.find_prefix_length(new_ids, video_timing=video_timing)
             # If the new sequence is shorter than the cached one OR diverges
             # mid-prefix, snapshots past `divergence` are stale.
             if divergence < len(self.token_ids):
@@ -844,6 +846,7 @@ class PromptCacheState:
 
         self.token_ids = new_ids
         self.cache = kv_cache
+        self.video_timing = video_timing
         if self.snapshot_ring is not None and self.snapshot_ring.enabled:
             self.snapshot_ring.capture(offset=len(self.token_ids), cache=kv_cache)
 
@@ -1231,6 +1234,7 @@ def _retire_asymmetric_session(
     canonical_prefill,
     boundary=None,
     anchor_target=None,
+    video_timing: tuple[float, ...] = (),
 ) -> int:
     """Fork (M48): retire an asymmetric-rendering session at prompt end, in
     canonical form. Returns the retired offset, or None when the session had to
@@ -1284,12 +1288,15 @@ def _retire_asymmetric_session(
     ring = getattr(prompt_cache_state, "snapshot_ring", None)
     if ring is not None and ring.enabled:
         if prompt_cache_state.token_ids is not None:
-            divergence = prompt_cache_state.find_prefix_length(ids)
+            divergence = prompt_cache_state.find_prefix_length(
+                ids, video_timing=video_timing
+            )
             if divergence < len(prompt_cache_state.token_ids):
                 ring.drop_after(divergence)
             # The cache now holds exactly ``ids``; record that so the final
             # ``update()`` sees a pure extension and keeps the entries below.
             prompt_cache_state.token_ids = list(ids)
+        prompt_cache_state.video_timing = video_timing
         if anchor_offset and anchor_arrays:
             # Pin ONLY an exact landing on the latest user marker. The
             # pre-prefill capture at the live cache offset (marker behind the
@@ -1324,7 +1331,7 @@ def _retire_asymmetric_session(
             )
             _restore_prompt_end()
             retired, stored = prompt_end, ids
-    prompt_cache_state.update(stored, tracked_cache)
+    prompt_cache_state.update(stored, tracked_cache, video_timing=video_timing)
     return retired
 
 
