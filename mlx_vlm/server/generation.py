@@ -2029,6 +2029,38 @@ class ResponseGenerator:
             if not ended:
                 self._cancel(uid)
 
+    def _serial_text_apc(self, request: QueuedGenerationRequest):
+        """Opt in one trusted worker to shared, in-memory text checkpoints."""
+        # Headerless HTTP requests inherit APC_DEFAULT_TENANT. Enable this only
+        # on a worker whose callers all belong to one trust domain.
+        if os.environ.get("MLX_VLM_SERIAL_TEXT_APC") != "1":
+            return None
+        manager = self.apc_manager
+        tenant = os.environ.get("APC_DEFAULT_TENANT")
+        if (
+            manager is None
+            or manager.disk is not None
+            or not tenant
+            or request.args.tenant_id != tenant
+            or self.apc_mode != "exact"
+            or self.kv_bits
+        ):
+            return None
+        if request.images or request.audio or request.videos or any(
+            request.raw_inputs.get(key) is not None
+            for key in (
+                "pixel_values",
+                "pixel_values_videos",
+                "image_grid_thw",
+                "video_grid_thw",
+                "input_features",
+                "input_values",
+                "inputs_embeds",
+            )
+        ):
+            return None
+        return manager
+
     def _process_cached_request(
         self,
         rqueue: Queue,
@@ -2039,6 +2071,7 @@ class ResponseGenerator:
         prompt_cache_state: "PromptCacheState",
         session_retention=None,
         is_asymmetric_rendering: Optional[bool] = None,  # Fork (P369 round-6 F23)
+        apc_manager: Optional["_apc.APCManager"] = None,
     ) -> None:
         """Run a chat_id'd request inline on the daemon thread.
 
@@ -2077,6 +2110,9 @@ class ResponseGenerator:
         # in chat_completions_endpoint, plus prompt_cache_state.
         gen_kwargs = args.to_generate_kwargs()
         gen_kwargs["prompt_cache_state"] = prompt_cache_state
+        if apc_manager is not None:
+            gen_kwargs["apc_manager"] = apc_manager
+            gen_kwargs["_apc_checkpoint_on_miss_only"] = True
         if session_retention is not None:
             gen_kwargs["session_retention"] = session_retention  # Fork (M48)
         if is_asymmetric_rendering is not None:
@@ -3302,6 +3338,10 @@ class ResponseGenerator:
                     # model) and skip continuous batching — single-chat
                     # semantics, snapshot rewind, prefix reuse.
                     if prompt_cache_state is not None:
+                        serial_apc = self._serial_text_apc(request)
+                        apc_kwargs = (
+                            {"apc_manager": serial_apc} if serial_apc is not None else {}
+                        )
                         self._process_cached_request(
                             rqueue=rqueue,
                             prompt=formatted_prompt,
@@ -3311,6 +3351,7 @@ class ResponseGenerator:
                             prompt_cache_state=prompt_cache_state,
                             session_retention=request.session_retention,
                             is_asymmetric_rendering=request.is_asymmetric_rendering,
+                            **apc_kwargs,
                         )
                         continue
 

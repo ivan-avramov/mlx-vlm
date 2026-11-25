@@ -3909,6 +3909,13 @@ class PreallocKVCache(KVCache):
         return super().update_and_fetch(keys, values)
 
     @classmethod
+    def from_state(cls, state, meta_state):
+        restored = cls()
+        restored.state = state
+        restored.meta_state = meta_state
+        return restored
+
+    @classmethod
     def from_kvcache(cls, src, prealloc_tokens):
         """Copy a (possibly non-empty) plain KVCache into a pre-allocated one."""
         c = cls(prealloc_tokens=int(prealloc_tokens or 0))
