@@ -233,6 +233,18 @@ def _apply_mtp_verify_from_env(model, *, draft_kind, kv_bits, kv_quant_scheme=No
     return policy
 
 
+def _sable_mtp_verify_preference(draft_kind):  # Fork: Sable-managed workers only.
+    preference = os.environ.get("SABLE_MTP_VERIFY_WORKER")
+    if (
+        preference in ("joint-first", "per-query")
+        and os.environ.get("MLX_VLM_MTP_VERIFY_SCAN") == "joint_v1"
+        and os.environ.get("MLX_VLM_MTP_VERIFY_AB", "0") != "1"
+        and draft_kind == "mtp"
+    ):
+        return preference
+    return None
+
+
 def _apply_lazy_embeddings_from_env(model):
     # Fork (M57): `--lazy-prompt-embeddings`, resolved ONCE at load onto the model.
     on = os.environ.get("MLX_VLM_LAZY_PROMPT_EMBEDDINGS", "0") == "1"
@@ -1504,6 +1516,12 @@ class ResponseGenerator:
                 pass
 
     def _initialize_model(self):
+        draft_kind = self.draft_kind_override or os.environ.get("MLX_VLM_DRAFT_KIND")
+        sable_preference = _sable_mtp_verify_preference(draft_kind)  # Fork: Sable.
+        if sable_preference:
+            from .. import mtp_verify_scan as _mv
+
+            _mv.log_sable_runtime_versions()
         model, processor, config = load_model_resources(
             self.model_path, self.adapter_path
         )
@@ -1519,12 +1537,13 @@ class ResponseGenerator:
             _apply_moe_expand_and_log(model, moe_expand_spec)
 
         self.attention_policy = _apply_attention_policy_from_env(model)  # Fork (M57)
-        self.mtp_verify_policy = _apply_mtp_verify_from_env(  # Fork (M58)
-            model,
-            draft_kind=self.draft_kind_override or os.environ.get("MLX_VLM_DRAFT_KIND"),
-            kv_bits=self.kv_bits,
-            kv_quant_scheme=getattr(self, "kv_quant_scheme", None),
-        )
+        if not sable_preference:  # Fork (M58): strict worker and standalone behavior.
+            self.mtp_verify_policy = _apply_mtp_verify_from_env(
+                model,
+                draft_kind=draft_kind,
+                kv_bits=self.kv_bits,
+                kv_quant_scheme=getattr(self, "kv_quant_scheme", None),
+            )
         _apply_lazy_embeddings_from_env(model)  # Fork (M57)
 
         stop_tokens = set(
@@ -1551,7 +1570,6 @@ class ResponseGenerator:
                     stop_tokens.add(tid)
 
         draft_model = None
-        draft_kind = self.draft_kind_override or os.environ.get("MLX_VLM_DRAFT_KIND")
         draft_model_path = self.draft_model_path or os.environ.get(
             "MLX_VLM_DRAFT_MODEL"
         )
@@ -1611,7 +1629,15 @@ class ResponseGenerator:
                 f"cooldown={draft_model.cooldown or 'off'})."
             )
 
-        if (
+        if sable_preference:  # Fork: consult the app preference after drafter validation.
+            self.mtp_verify_policy = _mv.apply_sable_preference(
+                model,
+                preference=sable_preference,
+                draft_model=draft_model,
+                draft_kind=draft_kind,
+                kv_bits=self.kv_bits,
+            )
+        elif (
             self.mtp_verify_policy is not None
         ):  # Fork (M58): the default path imports nothing
             from .. import mtp_verify_scan as _mv
