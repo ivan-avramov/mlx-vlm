@@ -465,6 +465,37 @@ def _snapshot_contract_clone(c, eval_targets, min_capacity_tokens):
 def clone_cache_entry(c, *, min_capacity_tokens, eval_targets):
     from .models import cache as lm
 
+    if type(c) is lm.PreallocKVCache:
+        # Fork: detach only valid KV. Allocate the active floor only on restore,
+        # directly into one native16 buffer for each of K and V.
+        keys, values = c.state
+        if keys is None:
+            return lm.PreallocKVCache()
+        capacity = c.offset
+        if min_capacity_tokens is not None:
+            required = max(capacity, int(min_capacity_tokens))
+            capacity = ((required + c.step - 1) // c.step) * c.step
+        if capacity == c.offset:
+            # Take owns compact storage even when a one-head slice is already
+            # contiguous and a reshape/contiguous call could keep its backing.
+            positions = mx.arange(c.offset)
+            detached_keys = mx.take(keys, positions, axis=2)
+            detached_values = mx.take(values, positions, axis=2)
+        else:
+            detached_keys = mx.zeros(
+                (*keys.shape[:2], capacity, keys.shape[3]), keys.dtype
+            )
+            detached_values = mx.zeros(
+                (*values.shape[:2], capacity, values.shape[3]), values.dtype
+            )
+            detached_keys[..., : c.offset, :] = keys
+            detached_values[..., : c.offset, :] = values
+        out = lm.PreallocKVCache.from_state((detached_keys, detached_values), c.meta_state)
+        out.offset = c.offset
+        out.prealloc_tokens = c.prealloc_tokens
+        out._needs_refloor = capacity < out.prealloc_tokens
+        eval_targets.extend((detached_keys, detached_values))
+        return out
     if callable(getattr(c, "extract", None)) and callable(
         getattr(c, "is_single_row", None)
     ):

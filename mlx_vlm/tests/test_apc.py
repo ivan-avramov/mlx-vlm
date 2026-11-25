@@ -1272,6 +1272,69 @@ def test_adjust_prefix_returns_zero_when_no_text_suffix_remains():
     )
 
 
+def test_serial_preallocated_checkpoint_is_compact_and_restores_independently(
+    monkeypatch,
+):
+    from mlx_vlm.apc_coordinator import APCCoordinator
+    from mlx_vlm.models.cache import ArraysCache, PreallocKVCache
+
+    floor = 2 * PreallocKVCache.step
+    monkeypatch.setenv("KV_PREALLOC_TOKENS", str(floor))
+    monkeypatch.setattr(apc_module, "_metal_working_set_bytes", lambda: None)
+    tokens = [11, 12, 13, 14]
+    with mx.stream(mx.cpu):
+        keys = mx.arange(8, dtype=mx.float16).reshape(1, 1, 4, 2)
+        values = keys + 10
+        recurrent_state = mx.arange(4, dtype=mx.float16).reshape(1, 2, 2)
+        kv = PreallocKVCache(prealloc_tokens=floor)
+        kv.update_and_fetch(keys, values)
+        recurrent = ArraysCache(1)
+        recurrent[0] = recurrent_state
+        cache = [kv, recurrent]
+        manager = APCManager(num_blocks=1, overrides={"checkpoint_entries": 1})
+        manager.exact_cache_min_tokens = 1
+        manager.memory_max_bytes = keys.nbytes + values.nbytes + recurrent_state.nbytes
+        manager.memory_reserve_bytes = 0
+        monkeypatch.setattr(manager, "_memory_headroom", lambda: 1 << 20)
+        coordinator = APCCoordinator(manager, SimpleNamespace(make_cache=lambda: cache))
+
+        assert kv.nbytes > manager.memory_max_bytes
+        assert coordinator.store_checkpoint(tokens, cache, extra_hash=17)
+        assert manager.resident_bytes() == manager.memory_max_bytes
+        assert manager.lookup_exact_cache(tokens + [15], extra_hash=18) == (None, 0)
+
+        # The live producer and each restored request own independent cache state.
+        kv.keys[..., :1, :] = -1
+        recurrent[0][...] = -1
+        first, first_len = manager.lookup_exact_cache(tokens + [15], extra_hash=17)
+        assert first_len == len(tokens) and first is not None
+        first_kv, first_recurrent = first
+        assert isinstance(first_kv, PreallocKVCache)
+        assert first_kv.prealloc_tokens == first_kv.keys.shape[2] == floor
+        appended_keys, appended_values = first_kv.update_and_fetch(
+            keys[..., :1, :], values[..., :1, :]
+        )
+        assert first_kv.offset == len(tokens) + 1
+        _assert_allclose(
+            appended_keys, mx.concatenate([keys, keys[..., :1, :]], axis=2)
+        )
+        _assert_allclose(
+            appended_values, mx.concatenate([values, values[..., :1, :]], axis=2)
+        )
+        first_kv.keys[..., :1, :] = -2
+        first_recurrent[0][...] = -2
+
+        second, second_len = manager.lookup_exact_cache(tokens + [16], extra_hash=17)
+        assert second_len == len(tokens) and second is not None
+        second_kv, second_recurrent = second
+        _assert_allclose(second_kv.state[0], keys)
+        _assert_allclose(second_kv.state[1], values)
+        _assert_allclose(
+            second_recurrent[0], mx.arange(4, dtype=mx.float16).reshape(1, 2, 2)
+        )
+        assert manager.resident_bytes() == manager.memory_max_bytes
+
+
 def test_exact_disk_hit_is_promoted_to_memory(tmp_path, monkeypatch):
     """After a disk restore, the entry is written to _exact_cache so the next
     identical request is served from memory (disk_hits stays unchanged)."""

@@ -167,6 +167,7 @@ class APCCoordinator:
         safe_lookup_min: int,
         suffix_is_text_only: Callable[[int], bool],
         prefix_has_media: Callable[[int], bool],
+        max_prefix_tokens: Optional[int] = None,
     ) -> Optional[dict]:
         if not self.enabled:
             return None
@@ -180,6 +181,7 @@ class APCCoordinator:
             safe_lookup_min=safe_lookup_min,
             suffix_is_text_only=suffix_is_text_only,
             prefix_has_media=prefix_has_media,
+            max_prefix_tokens=max_prefix_tokens,
         )
         if hit is not None:
             hit["cache_plan"] = self.plan
@@ -313,14 +315,23 @@ class APCCoordinator:
 
         # Batch extraction can itself allocate a full row before store_exact_cache
         # decides whether it can afford another retained snapshot.
-        if _prompt_cache_is_batch_shaped(prompt_cache):
-            if self.manager.disk is not None:
-                self.manager.disk.flush()
-            if not self.manager._make_room(_cache_nbytes(prompt_cache)):
-                with self.manager.lock:
-                    self.manager.stats.memory_skips += 1
-                return False
-        snapshot = snapshot_prompt_cache_row(prompt_cache, batch_idx or 0, clone=False)
+        # Fork: the serial caller already owns a single row. KVCache.extract
+        # would erase the native16 cache type and materialize an extra copy.
+        from .models.cache import PreallocKVCache
+
+        snapshot = prompt_cache
+        native_serial = batch_idx is None and any(
+            type(entry) is PreallocKVCache for entry in prompt_cache
+        )
+        if not native_serial:
+            if _prompt_cache_is_batch_shaped(prompt_cache):
+                if self.manager.disk is not None:
+                    self.manager.disk.flush()
+                if not self.manager._make_room(_cache_nbytes(prompt_cache)):
+                    with self.manager.lock:
+                        self.manager.stats.memory_skips += 1
+                    return False
+            snapshot = snapshot_prompt_cache_row(prompt_cache, batch_idx or 0, clone=False)
         if snapshot is None:
             return False
         return self.manager.store_exact_cache(

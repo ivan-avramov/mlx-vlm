@@ -3553,12 +3553,21 @@ class APCManager:
         if (self._exact_cache_max <= 0 and self.disk is None) or not token_ids:
             return False
         token_tuple = tuple(int(t) for t in token_ids)
-        size = _cache_nbytes(prompt_cache)
+        live_size = _cache_nbytes(prompt_cache)
         self._prefill_reserve_bytes = self.memory_plan.observe_cache(
-            prompt_cache, len(token_tuple), live_bytes=size
+            prompt_cache, len(token_tuple), live_bytes=live_size
         )
         if self.disk is not None:
             self.disk.flush()
+        # Fork: serial native16 caches keep the full physical floor in flight.
+        # Checkpoint clones retain only the valid prefix, not that padding.
+        from .models.cache import PreallocKVCache
+
+        size = live_size - sum(
+            _cache_nbytes(entry) - _cache_nbytes(entry.state)
+            for entry in prompt_cache
+            if type(entry) is PreallocKVCache
+        )
         retain = (
             self._exact_cache_max > 0
             and size <= self.memory_max_bytes
@@ -3596,6 +3605,11 @@ class APCManager:
                     types=types,
                     token_len=len(token_tuple),
                 )
+            return False
+        copied_size = _cache_nbytes(copied)
+        if copied_size > size and not self._make_room(0, retain_bytes=copied_size):
+            with self.lock:
+                self.stats.memory_skips += 1
             return False
         key = _sequence_hash(token_tuple, extra_hash, self.block_size)
         stored = False
@@ -4670,6 +4684,7 @@ def apc_lookup_plan(
     safe_lookup_min: int,
     suffix_is_text_only,
     prefix_has_media,
+    max_prefix_tokens: Optional[int] = None,
 ) -> Optional[dict]:
     """Pick the best APC prefix (disk > exact > block); shared by both generate paths, releases losers, callers apply."""
     n = len(ids_list)
@@ -4678,7 +4693,10 @@ def apc_lookup_plan(
 
     if apc_mode == "exact":
         exact_cache, exact_prefix_len = manager.lookup_exact_cache(
-            ids_list, extra_hash=extra_hash, min_prefix_tokens=safe_lookup_min
+            ids_list,
+            extra_hash=extra_hash,
+            min_prefix_tokens=safe_lookup_min,
+            max_prefix_tokens=max_prefix_tokens,
         )
         if exact_cache is not None and 0 < exact_prefix_len < n:
             if not suffix_is_text_only(exact_prefix_len):

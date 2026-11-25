@@ -894,6 +894,7 @@ def stream_generate(
     # on the same chat id must not replace it; review P7). Popped here so it
     # never reaches generate_step / the model.
     session_retention = kwargs.pop("session_retention", None)
+    apc_checkpoint_on_miss_only = kwargs.pop("_apc_checkpoint_on_miss_only", False)
     apc_manager: Optional[_apc.APCManager] = kwargs.pop("apc_manager", None)
     apc_tenant: Optional[str] = kwargs.pop("apc_tenant", None)
     image = image or None
@@ -1100,19 +1101,7 @@ def stream_generate(
     if prompt_cache_state is not None and reused_prefix_len == 0:
         prompt_cache_state.clear()
 
-    if prompt_cache_state is not None:
-        logger.info(
-            "Prefix Cache Telemetry | Total Prompt: %d | Skipped Context: %d "
-            "| Prompt Delta: %d",
-            original_prompt_length,
-            reused_prefix_len,
-            input_ids.size,
-        )
-
-    # APC: cross-request, hash-based prefix lookup. Only consulted if a per-turn
-    # PromptCacheState didn't already produce a hit.
-    # APC: cross-request, hash-based prefix lookup. Only consulted if a per-turn
-    # PromptCacheState didn't already produce a hit.
+    # APC is a fallback when the per-chat prefix did not match.
     if apc_manager is not None and reused_prefix_len == 0:
         plan = apc_coordinator.lookup(
             full_input_ids_list,
@@ -1120,6 +1109,13 @@ def stream_generate(
             safe_lookup_min=apc_safe_prefix_lookup_min,
             suffix_is_text_only=_apc_suffix_is_text_only,
             prefix_has_media=_apc_prefix_has_media_tokens,
+            # Fork: leave the per-chat retirement boundary reachable after
+            # restoring a shared checkpoint; its recurrent state cannot rewind.
+            max_prefix_tokens=(
+                int(session_retention.boundary)
+                if is_asymmetric_rendering and session_retention is not None
+                else None
+            ),
         )
         if plan is not None:
             plen = plan["prefix_len"]
@@ -1152,6 +1148,15 @@ def stream_generate(
                 )
             elif warm_cache is None and matched_blocks:
                 apc_coordinator.release_hit(plan)
+
+    if prompt_cache_state is not None:
+        logger.info(
+            "Prefix Cache Telemetry | Total Prompt: %d | Skipped Context: %d "
+            "| Prompt Delta: %d",
+            original_prompt_length,
+            reused_prefix_len,
+            input_ids.size,
+        )
 
     if thinking_budget is not None:
         # Fork: detect an open thinking block across ALL registered formats, and
@@ -1253,7 +1258,14 @@ def stream_generate(
         exact_checkpoint_len = None
         exact_checkpoint_lengths = []
         exact_checkpoint = None
-        if apc_coordinator is not None and apc_coordinator.is_checkpoint:
+        if (
+            apc_coordinator is not None
+            and apc_coordinator.is_checkpoint
+            # Fork: a hit does not need another shared checkpoint. In the
+            # two-entry LRU, later conversation tails would evict the useful
+            # intermediate template prefix.
+            and (not apc_checkpoint_on_miss_only or reused_prefix_len == 0)
+        ):
             exact_checkpoint_lengths = [
                 n - reused_prefix_len
                 for n in apc_coordinator.checkpoint_lengths(
