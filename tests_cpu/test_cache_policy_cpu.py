@@ -22,7 +22,8 @@ def source_root():
     (None, False, True, True, 0), (True, False, True, True, 0),
     (True, True, False, True, 0),
 ])
-def test_effective_prefix_and_checkpoint_policy(miss_only, hit, primed, expect_checkpoint, skipped, caplog):
+def test_effective_prefix_and_checkpoint_policy(miss_only, hit, primed, expect_checkpoint, skipped, caplog, monkeypatch):
+    monkeypatch.delenv("MLX_VLM_SERIAL_TEXT_APC_BEFORE_USER", raising=False)
     path = source_root() / "mlx_vlm/generate/dispatch.py"
     stream = next(n for n in ast.parse(path.read_text()).body if getattr(n, "name", None) == "stream_generate")
     source = ast.Module([ast.ImportFrom("__future__", [ast.alias("annotations")], 0), stream], [])
@@ -54,6 +55,7 @@ def test_effective_prefix_and_checkpoint_policy(miss_only, hit, primed, expect_c
 
     env = dict(
         # The patched AST runs synchronously on the NumPy CPU stand-in.
+        os=os,
         on_generation_stream=lambda function: function,
         DEFAULT_THINKING_END_TOKEN="end", DEFAULT_THINKING_START_TOKEN="start",
         _prepare_generation_inputs=lambda *_: (np.asarray([tokens]), None, None, None),

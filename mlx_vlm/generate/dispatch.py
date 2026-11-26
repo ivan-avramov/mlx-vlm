@@ -18,6 +18,7 @@ from .._generation_stream import on_generation_stream
 from ..kv_quant import from_legacy as kv_quant_from_legacy
 from ..models import cache
 from ..prompt_utils import (  # Fork: all but apply_chat_template are fork-only (1c3f1e50, 7e3477b0) — the THINKING_FORMATS registry
+    USER_TURN_OPEN_MARKERS,
     apply_chat_template,
     cached_special_token_encode,
     detect_thinking_format,
@@ -1326,10 +1327,32 @@ def stream_generate(
             # intermediate template prefix.
             and (not apc_checkpoint_on_miss_only or reused_prefix_len == 0)
         ):
+            checkpoint_options = {}
+            if (
+                apc_checkpoint_on_miss_only
+                and os.environ.get("MLX_VLM_SERIAL_TEXT_APC_BEFORE_USER") == "1"
+                and isinstance(prompt, str)
+                and sum(marker in prompt for marker in USER_TURN_OPEN_MARKERS) == 1
+            ):
+                # Reuse the session anchor lookup, including a missing marker.
+                anchor = snapshot_at_offset
+                if not (is_asymmetric_rendering and prompt_cache_state is not None):
+                    try:
+                        anchor = _compute_anchor_before_latest_user_offset(
+                            prompt, tokenizer
+                        )
+                    except (TypeError, ValueError, RuntimeError, OverflowError):
+                        # The prepared input remains valid without a checkpoint hint.
+                        anchor = None
+                if anchor is not None:
+                    checkpoint_options["stable_prefix_len"] = anchor
             exact_checkpoint_lengths = [
                 n - reused_prefix_len
                 for n in apc_coordinator.checkpoint_lengths(
-                    full_input_ids_list, multimodal_token_ids, extra_hash=apc_extra_hash
+                    full_input_ids_list,
+                    multimodal_token_ids,
+                    extra_hash=apc_extra_hash,
+                    **checkpoint_options,
                 )
                 if n > reused_prefix_len
             ]
