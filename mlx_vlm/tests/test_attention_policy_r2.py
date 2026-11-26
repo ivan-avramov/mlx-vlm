@@ -87,7 +87,10 @@ class TestG1EveryTerminalShape:
         assert "timings" not in json.loads(unset.to_sse_json())
 
 
-from test_server import _MuseResponseTemplateTokenizer  # noqa: E402
+from test_server import (  # noqa: E402
+    _MUSE_RESPONSE_TEMPLATE,
+    _ResponseTemplateTokenizer,
+)
 
 
 def _tool_stream(client, monkeypatch, forced, auto):
@@ -130,7 +133,9 @@ def _tool_stream(client, monkeypatch, forced, auto):
             "get_cached_model",
             return_value=(
                 SimpleNamespace(),
-                SimpleNamespace(tokenizer=_MuseResponseTemplateTokenizer()),
+                SimpleNamespace(
+                    tokenizer=_ResponseTemplateTokenizer(_MUSE_RESPONSE_TEMPLATE)
+                ),
                 SimpleNamespace(model_type="muse_glimmer"),
             ),
         ),
