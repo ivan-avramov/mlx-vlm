@@ -66,3 +66,7 @@ known_first_party = ["mlx_vlm"]
 markers = [
     "requires_mlx_serve: needs a runnable sibling mlx-serve copy (FORK.parent / 'mlx-serve' with its venv); the stack's local gate fails when one skips",
 ]
+
+[tool.uv]
+# The Apple Silicon native and TQ4 reference fixtures qualify the 0.32.4 Metal kernels.
+constraint-dependencies = ["mlx!=0.32.5 ; sys_platform == 'darwin' and platform_machine == 'arm64'"]
