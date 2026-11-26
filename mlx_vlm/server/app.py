@@ -221,11 +221,15 @@ def _server_runtime_snapshot() -> dict:
         "preload_failures": dict(runtime.preload_failures),
         "preload_in_progress": runtime.preload_in_progress,
         "model_load_progress": runtime.model_load_progress,
-        "apc": (
-            {"enabled": False}
-            if runtime.apc_manager is None
-            else {"enabled": True, **runtime.apc_manager.stats_snapshot()}
-        ),
+        "apc": {
+            "enabled": runtime.apc_manager is not None,
+            **(runtime.apc_manager.stats_snapshot() if runtime.apc_manager else {}),
+            # Fork: worker eligibility at model load, independent of request hit counts.
+            "serial_before_user": getattr(
+                runtime.response_generator, "serial_before_user", False
+            )
+            is True,
+        },
     }
 
 

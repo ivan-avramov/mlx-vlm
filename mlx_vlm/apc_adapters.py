@@ -470,9 +470,10 @@ def clone_cache_entry(c, *, min_capacity_tokens, eval_targets):
     if type(c) is lm.PreallocKVCache:
         # Fork: detach only valid KV. Allocate the active floor only on restore,
         # directly into one native16 buffer for each of K and V.
+        out = lm.PreallocKVCache(prealloc_tokens=c.prealloc_tokens)
         keys, values = c.state
         if keys is None:
-            return lm.PreallocKVCache()
+            return out
         capacity = c.offset
         if min_capacity_tokens is not None:
             required = max(capacity, int(min_capacity_tokens))
@@ -492,9 +493,8 @@ def clone_cache_entry(c, *, min_capacity_tokens, eval_targets):
             )
             detached_keys[..., : c.offset, :] = keys
             detached_values[..., : c.offset, :] = values
-        out = lm.PreallocKVCache.from_state((detached_keys, detached_values), c.meta_state)
+        out.keys, out.values = detached_keys, detached_values
         out.offset = c.offset
-        out.prealloc_tokens = c.prealloc_tokens
         out._needs_refloor = capacity < out.prealloc_tokens
         eval_targets.extend((detached_keys, detached_values))
         return out

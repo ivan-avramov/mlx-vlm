@@ -4785,7 +4785,9 @@ def apc_lookup_plan(
     safe_lookup_min: int,
     suffix_is_text_only,
     prefix_has_media,
-    max_prefix_tokens: Optional[int] = None,
+    max_prefix_tokens: Optional[
+        int
+    ] = None,  # Fork: bound exact restoration at session retention.
     defer_on_pressure: bool = False,
 ) -> Optional[dict]:
     """Pick the best APC prefix (disk > exact > block); shared by both generate paths, releases losers, callers apply."""

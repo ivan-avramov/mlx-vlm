@@ -732,7 +732,9 @@ def _run_sable_probe(model, policy):
     # The probe's dispatch counters are separate from the newly installed policy.
     probe = JointV1Policy(domain=policy.domain)
     probe._device = policy._device_state()
-    with deadline(SELF_TEST_BUDGET_S, what="synthetic verification sweep", optional_sweep=True):
+    with deadline(
+        SELF_TEST_BUDGET_S, what="synthetic verification sweep", optional_sweep=True
+    ):
         for (heads, kv_heads, head_dim), dtype in dict.fromkeys(zip(geometry, dtypes)):
             _compare_sable_probe_cells(probe, heads, kv_heads, head_dim, dtype)
 

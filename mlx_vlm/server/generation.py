@@ -1783,7 +1783,9 @@ class ResponseGenerator:
                 f"cooldown={draft_model.cooldown or 'off'})."
             )
 
-        if sable_preference:  # Fork: consult the app preference after drafter validation.
+        if (
+            sable_preference
+        ):  # Fork: consult the app preference after drafter validation.
             self.mtp_verify_policy = _mv.apply_sable_preference(
                 model,
                 preference=sable_preference,
@@ -1832,6 +1834,25 @@ class ResponseGenerator:
         if self.apc_manager is not None:
             language_model = getattr(model, "language_model", model)
             self.apc_mode = _apc.model_apc_mode(language_model)
+        self.serial_before_user = False
+        if "MLX_VLM_SERIAL_TEXT_APC_BEFORE_USER" in os.environ:
+            self.serial_before_user = self._serial_before_user_configured()
+            print(
+                f"SABLE_APC serial_before_user={int(self.serial_before_user)}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def _serial_before_user_configured(self):
+        # Fork: expose eligibility for an intermediate checkpoint, independent of hits.
+        if os.environ.get("MLX_VLM_SERIAL_TEXT_APC_BEFORE_USER") != "1":
+            return False
+        manager = self._serial_text_apc()
+        return (
+            manager is not None
+            and manager._exact_cache_max > 1
+            and manager.checkpoint_interval_tokens > 0
+        )
 
     def _effective_draft_block_size(self):
         size = getattr(self, "draft_block_size", _DRAFT_BLOCK_SIZE_FROM_ENV)
@@ -2058,7 +2079,7 @@ class ResponseGenerator:
             if not ended:
                 self._cancel(uid)
 
-    def _serial_text_apc(self, request: QueuedGenerationRequest):
+    def _serial_text_apc(self, request: Optional[QueuedGenerationRequest] = None):
         """Opt in one trusted worker to shared, in-memory text checkpoints."""
         # Headerless HTTP requests inherit APC_DEFAULT_TENANT. Enable this only
         # on a worker whose callers all belong to one trust domain.
@@ -2070,21 +2091,31 @@ class ResponseGenerator:
             manager is None
             or manager.disk is not None
             or not tenant
-            or request.args.tenant_id != tenant
             or self.apc_mode != "exact"
             or self.kv_bits
         ):
             return None
-        if request.images or request.audio or request.videos or any(
-            request.raw_inputs.get(key) is not None
-            for key in (
-                "pixel_values",
-                "pixel_values_videos",
-                "image_grid_thw",
-                "video_grid_thw",
-                "input_features",
-                "input_values",
-                "inputs_embeds",
+        if (
+            request is None
+        ):  # Fork: report worker eligibility before request-specific checks.
+            return manager
+        if request.args.tenant_id != tenant:
+            return None
+        if (
+            request.images
+            or request.audio
+            or request.videos
+            or any(
+                request.raw_inputs.get(key) is not None
+                for key in (
+                    "pixel_values",
+                    "pixel_values_videos",
+                    "image_grid_thw",
+                    "video_grid_thw",
+                    "input_features",
+                    "input_values",
+                    "inputs_embeds",
+                )
             )
         ):
             return None
@@ -3369,7 +3400,9 @@ class ResponseGenerator:
                     if prompt_cache_state is not None:
                         serial_apc = self._serial_text_apc(request)
                         apc_kwargs = (
-                            {"apc_manager": serial_apc} if serial_apc is not None else {}
+                            {"apc_manager": serial_apc}
+                            if serial_apc is not None
+                            else {}
                         )
                         self._process_cached_request(
                             rqueue=rqueue,

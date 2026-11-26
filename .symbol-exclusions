@@ -181,14 +181,10 @@ mlx_vlm/tests/test_generate.py::test_top_p_preserves_tied_maxima_and_dtype  # C1
 mlx_vlm/tests/test_generate.py::test_top_p_sampling_shape  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_generate.py::test_video_sampling_options_are_row_safe_and_not_generation_kwargs  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_generate.py::thinking_processor  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_server.py::_HarmonyResponseTemplateTokenizer  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::_assert_chat_and_responses_messages  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_server.py::_chat_events  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
-mlx_vlm/tests/test_server.py::_harmony_processor  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::_normalized  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::_step_tokens  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::TestResponseGenerator.test_tokenizer_and_budget_criteria_share_lock.criteria  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy [scope-qualified at the v0.7.6 sync]
-mlx_vlm/tests/test_server.py::endpoint_options  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
 mlx_vlm/tests/test_server.py::finish_request  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/tests/test_apc_settings.py)
 mlx_vlm/tests/test_server.py::test_anthropic_tool_image_payloads_follow_normalized_message_order.image  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy (same name also defined in mlx_vlm/generate/image.py) [scope-qualified at the v0.7.6 sync]
 mlx_vlm/tests/test_server.py::image_part  # C104 unported: helper/fixture of upstream tests not carried in the fork-owned copy
@@ -199,7 +195,6 @@ mlx_vlm/tests/test_server.py::test_anthropic_stream_without_tools_keeps_literal_
 mlx_vlm/tests/test_server.py::test_anthropic_system_normalization  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_anthropic_tool_image_payloads_follow_normalized_message_order  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_anthropic_tool_result_normalization  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_server.py::test_anthropic_unfinished_call_matches_stream  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_apc_zero_null_and_replace_override_environment  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06) (same name also defined in mlx_vlm/tests/test_apc_settings.py)
 mlx_vlm/tests/test_server.py::test_assistant_reasoning_normalization  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_attach_harmony_template  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
@@ -240,8 +235,6 @@ mlx_vlm/tests/test_server.py::test_normalization  # C104 unported: upstream test
 mlx_vlm/tests/test_server.py::test_packaged_template  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_queue_timeout_settings  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_response_format_schema  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_server.py::test_response_template_thinking_stream  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
-mlx_vlm/tests/test_server.py::test_response_template_tool_calls  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_responses_native_tool_calls  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_runtime_context_limit  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_server.py::test_sequence_classifier  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)

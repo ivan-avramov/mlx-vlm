@@ -1334,6 +1334,8 @@ def _make_cache(
                     )
                 batch_cache.prealloc_tokens = int(kv_prealloc_tokens)
             return batch_cache
+        if isinstance(c, cache.AttentionSinkKVCache) and c.max_size is not None:
+            return cache.BatchRotatingKVCache(c.max_size, left_padding)
         if isinstance(c, cache.KVCache):
             if kv_bits is not None and quantize:
                 return _make_quant_cache(left_padding)
@@ -2954,6 +2956,9 @@ class PromptProcessingBatch:
                 self._finished_prompt_logits[self.uids[i]] = mx.contiguous(
                     mx.array(logits[i, -1])
                 )
+            del logits
+        # Unused lazy logits can retain previous KV buffers during admission.
+        del output
         eval_targets = [c.state for c in self.prompt_cache]
         eval_targets.extend(
             self._finished_prompt_logits[self.uids[i]] for i in finished_rows

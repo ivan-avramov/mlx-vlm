@@ -405,7 +405,9 @@ class APCCoordinator:
                     with self.manager.lock:
                         self.manager.stats.memory_skips += 1
                     return False
-            snapshot = snapshot_prompt_cache_row(prompt_cache, batch_idx or 0, clone=False)
+            snapshot = snapshot_prompt_cache_row(
+                prompt_cache, batch_idx or 0, clone=False
+            )
         if snapshot is None:
             return False
         return self.manager.store_exact_cache(
