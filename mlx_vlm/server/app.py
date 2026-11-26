@@ -372,6 +372,7 @@ def _split_thinking(
     processor=None,
     *,
     prompt: str = "",
+    allow_reopen: bool = False,  # Fork: match chat streaming across later spans.
 ) -> Tuple[Optional[str], str]:
     """Split thinking tags from content. Returns (reasoning, content)."""
     return _split_thinking_text(
@@ -381,6 +382,7 @@ def _split_thinking(
         starts_in_thinking,
         processor=processor,
         prompt=prompt,
+        allow_reopen=allow_reopen,
     )
 
 

@@ -26,7 +26,7 @@ cat handoff.md 2>/dev/null                                   # the one handoff, 
 grep -cE '^mlx_vlm' .symbol-exclusions .deletion-exclusions .fork-marker-allowlist \
     .dead-helper-exclusions .body-divergence-exclusions .registry-exclusions \
     .call-argument-exclusions .upstream-test-copy-failures
-# expect 165, 672, 3, 2, 44, 33, 20, 183 (2026-11-26, sync e8035ae3) — see "Exclusion baselines" below
+# expect 165, 672, 3, 2, 44, 33, 20, 187 (2026-11-26, sync e8035ae3) — see "Exclusion baselines" below
 grep -cE '^mlx_vlm.*# baseline: pre-existing divergence, unreviewed' .symbol-exclusions
 # expect 0 — every remaining exclusion carries a real reason
 ```
@@ -53,7 +53,7 @@ and update this table in the merge commit when a number moves.
 | `.body-divergence-exclusions` | **44** | misalignments claimed deliberate, each reviewed |
 | `.registry-exclusions` | **33** | API replacements, re-exports and retired fields, all reviewed |
 | `.call-argument-exclusions` | **20** | calls passing fewer args, reviewed (`[**]` / `[arity]` tagged) |
-| `.upstream-test-copy-failures` | **183** | upstream's copies of the C104 test files: failures that are fork divergence or upstream bugs (211 parametrized ids) |
+| `.upstream-test-copy-failures` | **187** | upstream's copies of the C104 test files: failures that are fork divergence or upstream bugs (including four mixed-thinking cases that expose reopened reasoning in upstream content) |
 
 An empty file is **not** a reason to delete it — each keeps its header and RESOLVED
 notes, and the next merge that adds a fork hunk to a shared file will need an entry.

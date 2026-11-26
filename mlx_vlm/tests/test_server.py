@@ -16553,7 +16553,7 @@ def test_chat_fallback_parses_tool_calls(client, stream, fallback_processor):
         ),
         (
             f"<mm:think>First</mm:think>Before{_WEATHER_CALL}<think>Second</think>After",
-            "Before SecondAfter",
+            "Before After",  # Fork: the second marked span is reasoning.
         ),
     ],
     ids=["literal-close-marker", "mixed-thinking-markers"],
@@ -16573,7 +16573,26 @@ def test_chat_nonstream_tool_cleanup_preserves_fallback_content(
         response = _post(client, tools=[_tool()])
     parsed = _chat_tool_result(response, stream=False)
     assert parsed.content == expected
+    if "<mm:think>" in text:
+        assert parsed.reasoning_content == "FirstSecond"
     assert parsed.calls == [("get_weather", {})]
+
+
+@pytest.mark.parametrize("with_tools", [False, True])
+def test_chat_stream_without_batcher_keeps_reopened_reasoning_private(
+    client, with_tools, fallback_processor
+):
+    # Fork: the direct stream and the batched stream must agree on public text.
+    parts = ["<mm:think>First</mm:think>Before", "<thi", "nk>Second</think>After"]
+    chunks = [
+        _result(part, finish_reason="stop" if i == len(parts) - 1 else None)
+        for i, part in enumerate(parts)
+    ]
+    with _endpoint(chunks=chunks, parser=_JSON_TOOLS, processor=fallback_processor):
+        response = _post(client, stream=True, tools=[_tool()] if with_tools else None)
+    deltas = _deltas(response)
+    assert _joined(deltas, "content") == "BeforeAfter"
+    assert _joined(deltas, "reasoning_content") == "FirstSecond"
 
 
 @pytest.mark.parametrize("fallback", [False, True])

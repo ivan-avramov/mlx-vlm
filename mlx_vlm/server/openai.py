@@ -3304,6 +3304,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             gen_args.thinking_start_token,
                             gen_args.thinking_end_token,
                             prompt=formatted_prompt,
+                            allow_reopen=True,  # Fork: hide later reasoning in fallback chat.
                         )
                         tool_call_state = ToolCallStreamState(
                             tool_module.tool_call_start if tool_module else None,
@@ -3690,6 +3691,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             gen_args.thinking_end_token,
                         ),
                         prompt=formatted_prompt,
+                        allow_reopen=True,  # Fork: match the streaming delimiter fallback.
                     )
 
                 # Count raw generated tokens minus thinking tag tokens (clamped,
