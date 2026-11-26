@@ -320,6 +320,18 @@ def _apply_mtp_verify_from_env(
     return policy
 
 
+def _sable_mtp_verify_preference(draft_kind):  # Fork: Sable-managed workers only.
+    preference = os.environ.get("SABLE_MTP_VERIFY_WORKER")
+    if (
+        preference in ("joint-first", "per-query")
+        and os.environ.get("MLX_VLM_MTP_VERIFY_SCAN") == "joint_v1"
+        and os.environ.get("MLX_VLM_MTP_VERIFY_AB", "0") != "1"
+        and draft_kind == "mtp"
+    ):
+        return preference
+    return None
+
+
 def _apply_lazy_embeddings_from_env(model):
     # Fork (M57): `--lazy-prompt-embeddings`, resolved ONCE at load onto the model.
     on = os.environ.get("MLX_VLM_LAZY_PROMPT_EMBEDDINGS", "0") == "1"
@@ -1632,6 +1644,20 @@ class ResponseGenerator:
                 pass
 
     def _initialize_model(self):
+        # Fork (M77): the configured drafter kind, before any drafter is loaded ("mtp" = MTP ON).
+        draft_loader = getattr(self, "draft_loader", load_local_drafter)
+        draft_kind = self.draft_kind_override
+        draft_model_path = self.draft_model_path
+        if draft_loader is load_local_drafter:
+            # Fork: local direct constructors historically honor the environment.
+            draft_kind = draft_kind or os.environ.get("MLX_VLM_DRAFT_KIND")
+            draft_model_path = draft_model_path or os.environ.get("MLX_VLM_DRAFT_MODEL")
+        configured_draft_kind = draft_kind
+        sable_preference = _sable_mtp_verify_preference(configured_draft_kind)
+        if sable_preference:  # Fork: report the runtime before loading weights.
+            from .. import mtp_verify_scan as _mv
+
+            _mv.log_sable_runtime_versions()
         callback = getattr(self, "load_progress_callback", None)
         model, processor, config = load_model_resources(
             self.model_path,
@@ -1651,15 +1677,6 @@ class ResponseGenerator:
         if moe_expand_spec:
             _apply_moe_expand_and_log(model, moe_expand_spec)
 
-        # Fork (M77): the configured drafter kind, before any drafter is loaded ("mtp" = MTP ON).
-        draft_loader = getattr(self, "draft_loader", load_local_drafter)
-        draft_kind = self.draft_kind_override
-        draft_model_path = self.draft_model_path
-        if draft_loader is load_local_drafter:
-            # Fork: local direct constructors historically honor the environment.
-            draft_kind = draft_kind or os.environ.get("MLX_VLM_DRAFT_KIND")
-            draft_model_path = draft_model_path or os.environ.get("MLX_VLM_DRAFT_MODEL")
-        configured_draft_kind = draft_kind
         tq4_mode = (
             _resolve_tq4_mode_from_env(  # Fork (M72): resolve + environment first
                 kv_bits=getattr(self, "kv_bits", None),
@@ -1668,14 +1685,18 @@ class ResponseGenerator:
             )
         )
         self.attention_policy = _apply_attention_policy_from_env(model)  # Fork (M57)
-        _mtp_tq4 = {} if tq4_mode is None else {"tq4_mode": tq4_mode}  # Fork (M72)
-        self.mtp_verify_policy = _apply_mtp_verify_from_env(  # Fork (M58)
-            model,
-            draft_kind=configured_draft_kind,
-            kv_bits=self.kv_bits,
-            kv_quant_scheme=getattr(self, "kv_quant_scheme", None),
-            **_mtp_tq4,
-        )
+        # Fork: TQ4 requires the strict verifier stamp before its own self-test.
+        if tq4_mode is not None:
+            sable_preference = None
+        if not sable_preference:
+            _mtp_tq4 = {} if tq4_mode is None else {"tq4_mode": tq4_mode}  # Fork (M72)
+            self.mtp_verify_policy = _apply_mtp_verify_from_env(  # Fork (M58)
+                model,
+                draft_kind=configured_draft_kind,
+                kv_bits=self.kv_bits,
+                kv_quant_scheme=getattr(self, "kv_quant_scheme", None),
+                **_mtp_tq4,
+            )
         # Fork (M77): "mtp" keeps the M72 call (the omitted draft_kind means MTP ON).
         _tq4_dk = (
             {}
@@ -1762,7 +1783,15 @@ class ResponseGenerator:
                 f"cooldown={draft_model.cooldown or 'off'})."
             )
 
-        if (
+        if sable_preference:  # Fork: consult the app preference after drafter validation.
+            self.mtp_verify_policy = _mv.apply_sable_preference(
+                model,
+                preference=sable_preference,
+                draft_model=draft_model,
+                draft_kind=draft_kind,
+                kv_bits=self.kv_bits,
+            )
+        elif (
             self.mtp_verify_policy is not None
         ):  # Fork (M58): the default path imports nothing
             from .. import mtp_verify_scan as _mv

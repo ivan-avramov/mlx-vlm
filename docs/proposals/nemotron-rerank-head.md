@@ -1,7 +1,7 @@
 # Sequence-classification reranking for bidirectional Llama (llama-nemotron-rerank-1b-v2)
 
 Status: specification, draft 4 (2026-10-17), after three review-panel rounds (two members each; the
-round-three findings are applied here and not re-reviewed). Not approved for build. Repository: this fork of mlx-vlm. Requested by the operator for Premisa's retrieval
+round-three findings are applied here and not re-reviewed). Not approved for build. Repository: this fork of mlx-vlm. Requested by the operator for the desktop app's retrieval
 study (revision 6 reranker arm) and the stack's reranker socket.
 
 ## Goal
@@ -184,7 +184,7 @@ Procedure:
 ## Non-goals
 
 Qwen3-Reranker and mxbai templates; the 8B Nemotron reranker; `cls` or `last` pooling; CLI changes;
-Open WebUI; Premisa's host switch to the external reranking engine.
+Open WebUI; the desktop app's host switch to the external reranking engine.
 
 ## Open questions
 

@@ -23,10 +23,12 @@ today's behaviour and never creates a policy object.
 
 import contextlib
 import os
+import re
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from importlib.metadata import PackageNotFoundError, version
 from typing import Optional, Tuple
 
 import mlx.core as mx
@@ -48,6 +50,24 @@ SELF_TEST_KEYS = 2048
 SELF_TEST_STRADDLE_PREFIX = 1022  # keys 1023..1025 cross the 1024 threshold
 SELF_TEST_BUDGET_S = 30.0
 SELF_TEST_SEED = 58
+SABLE_RETRY_ENV = "SABLE_MTP_VERIFY_RETRY"
+SABLE_PROBE_TIMEOUT_EXIT = 76
+SABLE_PROBE_TIMEOUT_LINE = "SABLE_MTP_VERIFY_PROBE_TIMEOUT"
+_SABLE_REASONS = frozenset(
+    {
+        "disabled",
+        "qualified",
+        "experimental",
+        "unsupported_device",
+        "dispatch_override",
+        "quantized_cache",
+        "unsupported_geometry",
+        "probe_mismatch",
+        "probe_invalid",
+        "probe_unsupported",
+        "probe_timeout",
+    }
+)
 
 BLOCK_KEYS = (
     "verify_blocks_joint_v1",
@@ -99,7 +119,10 @@ def _device_class() -> Optional[str]:
         info = (
             mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
         )
-        return str(info.get("architecture", ""))
+        architecture = info.get("architecture")
+        return architecture if isinstance(architecture, str) else None
+    except MemoryError:
+        raise
     except (
         Exception
     ):  # noqa: BLE001 - undiscoverable device: fail closed (not in any domain)
@@ -220,13 +243,17 @@ def _hard_exit(code):  # indirection so tests can observe the expiry without dyi
 
 
 @contextlib.contextmanager
-def deadline(budget_s, what="self-test"):
+def deadline(budget_s, what="self-test", *, optional_sweep=False):
     """Worker-level deadline: if the guarded block has not finished after ``budget_s`` seconds
     (a hung Metal call cannot be interrupted from Python), a watchdog thread prints one stderr
     line and terminates the whole process with a nonzero code, so the router's readiness timeout
     is never the only guard. Cancelled on normal exit."""
 
     def expire():
+        if optional_sweep:
+            print(SABLE_PROBE_TIMEOUT_LINE, file=sys.stderr, flush=True)
+            _hard_exit(SABLE_PROBE_TIMEOUT_EXIT)
+            return
         print(
             f"mtp-verify-scan joint_v1: {what} exceeded its {budget_s:.0f}s deadline; "
             f"terminating the worker (exit {SELF_TEST_EXIT_CODE})",
@@ -551,11 +578,7 @@ def apply_to_model(model, policy) -> int:
     """Stamp ``policy`` on ``model``, its language model and every qwen3_5
     attention module (the verifier reads the module). Refuses an unsupported
     family. Returns the number of stamped modules."""
-    qualified = _qualified_class()
-    target = getattr(model, "language_model", model)
-    config = getattr(model, "config", None) or getattr(target, "config", None)
-    model_type = getattr(config, "model_type", None)
-    targets = [m for _, m in target.named_modules() if type(m) is qualified]
+    target, model_type, targets = _model_attention(model)
     if model_type != "qwen3_5" or not targets:
         _fail(
             f"no qualified verifier call sites (model_type={model_type!r}); "
@@ -566,6 +589,218 @@ def apply_to_model(model, policy) -> int:
     model.mtp_verify_policy = policy
     target.mtp_verify_policy = policy
     return len(targets)
+
+
+def _model_attention(model):
+    qualified = _qualified_class()
+    target = getattr(model, "language_model", model)
+    config = getattr(model, "config", None) or getattr(target, "config", None)
+    modules = [m for _, m in target.named_modules() if type(m) is qualified]
+    return target, getattr(config, "model_type", None), modules
+
+
+class _SableProbeRejected(Exception):
+    """A classified failure of the optional optimization."""
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
+def log_sable_runtime_versions():
+    from .version import __version__
+
+    def safe(value):
+        return value if re.fullmatch(r"[A-Za-z0-9._+-]{1,40}", value) else "unknown"
+
+    try:
+        mlx_version = version("mlx")
+    except PackageNotFoundError:
+        mlx_version = "unknown"
+    print(
+        f"SABLE_MTP_RUNTIME mlx_vlm={safe(__version__)} mlx={safe(mlx_version)}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def apply_sable_preference(model, *, preference, draft_model, draft_kind, kv_bits):
+    """Select verification for a managed Sable worker after drafter resolution."""
+    requested = {"joint-first": "joint-first", "per-query": "per_query"}[preference]
+    # The drafter is required even when the joint optimization is disabled.
+    require_loaded_mtp_drafter(True, draft_model, draft_kind)
+    experimental = False
+
+    def report(effective, reason):
+        if reason not in _SABLE_REASONS:
+            raise ValueError("Unclassified Sable verification result")
+        print(
+            f"SABLE_MTP_VERIFY requested={requested} effective={effective} "
+            f"reason={reason} experimental={str(experimental).lower()}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    if preference == "per-query":
+        report("per_query", "disabled")
+        return None
+
+    policy = JointV1Policy()
+    live, mirror_ok = policy.refresh_device()
+    identified = bool(re.fullmatch(r"applegpu_g[0-9]+[a-z]", live or ""))
+    experimental = identified and live not in QUALIFIED_DOMAIN.device_classes
+    if os.environ.get(SABLE_RETRY_ENV) == "probe_timeout":
+        report("per_query", "probe_timeout")
+        return None
+    if not identified or not mirror_ok:
+        report("per_query", "unsupported_device")
+        return None
+    if os.environ.get("MLX_SDPA_BLOCKS"):
+        report("per_query", "dispatch_override")
+        return None
+    if kv_bits:
+        report("per_query", "quantized_cache")
+        return None
+    policy.domain = replace(QUALIFIED_DOMAIN, device_classes=(live,))
+    try:
+        _run_sable_probe(model, policy)
+    except _SableProbeRejected as rejected:
+        report("per_query", rejected.reason)
+        return None
+
+    apply_to_model(model, policy)
+    report("joint_v1", "experimental" if experimental else "qualified")
+    return policy
+
+
+def _sable_probe_cells(heads, kv_heads):
+    """Sample stable regions and straddles through the initial dispatch transitions."""
+    from .models.qwen3_5.language import _qwen3_5_sdpa_vector_plan as plan
+
+    longest = VECTOR_QUERY_BOUND // (heads // kv_heads)
+    # The pinned dispatch mirror first changes by key 4096 on every supported suffix.
+    # Include changes to the two-pass block count, e.g. at key 1025 on suffix s.
+    boundaries = []
+    previous = plan(1, heads, kv_heads)
+    for keys in range(2, 4097):
+        current = plan(keys, heads, kv_heads)
+        if current != previous:
+            boundaries.append(keys)
+            previous = current
+    if not boundaries:
+        raise _SableProbeRejected("unsupported_geometry")
+    cells = []
+    for length in range(MIN_LENGTH, longest + 1):
+        cells.append((length, boundaries[0] - 1, "joint"))
+        for i, boundary in enumerate(boundaries):
+            cells.append((length, boundary + length - 2, "straddle"))
+            if i == len(boundaries) - 1:
+                keys = max(SELF_TEST_KEYS, boundary + length - 1)
+                cells.append((length, keys, "joint"))
+            elif boundary + length - 1 < boundaries[i + 1]:
+                cells.append((length, boundary + length - 1, "joint"))
+    return tuple(cells)
+
+
+def _run_sable_probe(model, policy):
+    from . import attention_policy as ap
+
+    target, model_type, modules = _model_attention(model)
+    if model_type != "qwen3_5" or not modules:
+        raise _SableProbeRejected("unsupported_geometry")
+    geometry = []
+    for module in modules:
+        heads, kv_heads = module.num_attention_heads, module.num_key_value_heads
+        if (
+            kv_heads <= 0
+            or heads % kv_heads
+            or heads // kv_heads not in policy.domain.gqa
+            or module.head_dim != policy.domain.head_dim
+        ):
+            raise _SableProbeRejected("unsupported_geometry")
+        geometry.append((heads, kv_heads, module.head_dim))
+
+    # This ordinary model forward proves the loaded dtype. A failure here belongs to
+    # model startup, and its watchdog must never request an optimization retry.
+    with deadline(SELF_TEST_BUDGET_S, what="model dtype probe"):
+        dtypes = ap._observe_query_dtypes(target, modules)
+    if len(dtypes) != len(geometry) or any(
+        dtype not in policy.domain.dtypes for dtype in dtypes
+    ):
+        raise _SableProbeRejected("unsupported_geometry")
+
+    # The probe's dispatch counters are separate from the newly installed policy.
+    probe = JointV1Policy(domain=policy.domain)
+    probe._device = policy._device_state()
+    with deadline(SELF_TEST_BUDGET_S, what="synthetic verification sweep", optional_sweep=True):
+        for (heads, kv_heads, head_dim), dtype in dict.fromkeys(zip(geometry, dtypes)):
+            _compare_sable_probe_cells(probe, heads, kv_heads, head_dim, dtype)
+
+
+def _compare_sable_probe_cells(policy, heads, kv_heads, head_dim, dtype):
+    cache = _SelfTestCache()
+    args = dict(cache=cache, scale=head_dim**-0.5)
+    qualified = policy._device_state()[0] in QUALIFIED_DOMAIN.device_classes
+
+    def compare(a, b, expected):
+        if a.shape != expected.shape or a.dtype != expected.dtype:
+            raise _SableProbeRejected("probe_invalid")
+        bad = _invalid(a, b)
+        if bad is True or bool(bad.item()):
+            raise _SableProbeRejected("probe_invalid")
+        return bool(_bits_differ(a, b).item())
+
+    def check_managed_route(q, k, v, reference, mask, route, known_positive):
+        if policy.classify(q, k, v, cache, mask).route != route:
+            raise _SableProbeRejected("probe_unsupported")
+        try:
+            served = policy.attend(queries=q, keys=k, values=v, mask=mask, **args)
+            if served is None:
+                raise _SableProbeRejected("probe_unsupported")
+            mx.eval(served)
+            if known_positive:
+                joint = joint_attention(q, k, v, mask=mask, **args)
+                if not compare(joint, reference, q):
+                    raise _SableProbeRejected("probe_mismatch")
+        except (RuntimeError, ValueError) as exc:
+            if (route == "joint" or known_positive) and str(exc).startswith(
+                (
+                    "[scaled_dot_product_attention] Received unsupported type ",
+                    "[scaled_dot_product_attention] force_fused=True but no fused kernel is available: ",
+                )
+            ):
+                raise _SableProbeRejected("probe_unsupported") from exc
+            raise
+        if compare(served, reference, q):
+            raise _SableProbeRejected("probe_mismatch")
+
+    for length, keys, route in _sable_probe_cells(heads, kv_heads):
+        kq, kk, kv = mx.random.split(
+            mx.random.key(SELF_TEST_SEED + length * 7919 + keys), 3
+        )
+        q = mx.random.normal((1, heads, length, head_dim), key=kq).astype(dtype)
+        k = mx.random.normal((1, kv_heads, keys, head_dim), key=kk).astype(dtype)
+        v = mx.random.normal((1, kv_heads, keys, head_dim), key=kv).astype(dtype)
+        # Exercise the same mask forms admitted by the serve-time policy.
+        contiguous = step_mask(length, keys) & (mx.arange(keys) >= 2)
+        for mask in ("causal", contiguous):
+            reference = per_query_attention(q, k, v, mask=mask, **args)
+            mx.eval(reference)
+            if (
+                reference.shape != q.shape
+                or reference.dtype != q.dtype
+                or not bool(mx.all(mx.isfinite(reference)).item())
+            ):
+                raise VerifyScanError("MTP per-query probe returned invalid output")
+            # Keep the qualified M58 straddle's known positive. On other devices,
+            # straddles must take the reference path regardless of numerical agreement.
+            known_positive = (
+                qualified
+                and keys == SELF_TEST_STRADDLE_PREFIX + 3
+                and length == 3
+                and isinstance(mask, str)
+            )
+            check_managed_route(q, k, v, reference, mask, route, known_positive)
 
 
 def self_test(

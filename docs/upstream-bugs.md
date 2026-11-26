@@ -15,10 +15,10 @@ defect, and to explain the one divergence we carry *because* upstream is wrong
   task; it was never asked for and nothing else in `AGENTS.md`, `upstream-gaps.md` or
   `memory.md` ever proposed it. Don't re-propose it.
 * **Patched here only when something downstream needs it** (rule changed 2026-10-22 by
-  the operator, Premisa P600). A local fix to upstream code is a new permanent conflict
+  the operator, the desktop app decision P600). A local fix to upstream code is a new permanent conflict
   site, so items 1-3, 5, 9, 10, 11 and 13, which block nothing, stay byte-identical to upstream. Items
   4, 6, 7, 8 and 12 are deliberate divergences: each carries a `# Fork:` marker, a test, and an
-  entry below saying what upstream does wrong. A fix that a Premisa candidate or the
+  entry below saying what upstream does wrong. A fix that a the desktop app candidate or the
   stack needs goes in the same way, as ordinary fork work; it is not avoided as a
   one-off and never patched in a downstream repository.
 
@@ -278,7 +278,7 @@ reproduces it on a tiny random model and fails against upstream's `_masks`.
 item 4: `_masks` uses `mx.finfo(dtype).min` instead of `-1e9`, as `bert.py` and
 `xlm_roberta.py` already do, marked `# Fork:`. The fused kernel keeps a fully masked
 row finite with that constant even at scores of several thousand (checked directly).
-Decided 2026-10-21 in the Premisa forest (P570): the embedder cannot move onto the
+Decided 2026-10-21 for the desktop app (P570): the embedder cannot move onto the
 MLX task server with NaN rows in batched embedding, and the server batches.
 
 The fix upstream is the same one-line constant change.
@@ -306,7 +306,7 @@ is rendered from the format on the model card (system block, `<Instruct>`, `<Que
 `<Document>`, then the fixed assistant suffix the code already appended as tokens),
 with no dependency on whatever template the checkpoint carries. After the change the
 same five documents score 1.0, 0.0, 1.0, 0.0, 0.0004. Test:
-`tests/test_qwen3_reranker_prompt.py`. Decided in the Premisa forest (P568 screening,
+`tests/test_qwen3_reranker_prompt.py`. Decided for the desktop app (P568 screening,
 2026-10-22): the candidate cannot be screened, nor served, with constant scores.
 
 The fix upstream is the same: render the published format, or pass `query` and
@@ -324,7 +324,7 @@ settings change fails with `RuntimeError: Already borrowed`. The server turns th
 a 500 for one of two concurrent requests to the same served model.
 
 Measured 2026-10-23 on an in-memory `PreTrainedTokenizerFast` (`tokenizers` 0.22.2;
-`transformers` 5.14.1 here, 5.15.0 in Premisa's interpreter): one thread alternating
+`transformers` 5.14.1 here, 5.15.0 in the desktop app's interpreter): one thread alternating
 `padding=True` and `padding=False` against a second thread running `encode` fails
 within the first iterations, 5 of 5 runs. The same mutator against `decode` of 3200
 ids, `batch_decode` of 64 sequences of 400 ids and `convert_tokens_to_ids` of 600
@@ -343,7 +343,7 @@ threads). The fork's retention and anchor encodes in `server/openai.py` and
 `generate/common.py` are fork-only too. **Upstream is exposed only where two request
 threads use one tokenizer with differing settings outside `_tokenizer_lock`**, which
 its embeddings and reranking routes allow (text against image requests). That
-exposure is reasoned, not reproduced upstream. In Premisa's task server it shows at
+exposure is reasoned, not reproduced upstream. In the desktop app's task server it shows at
 every chat start, when Open WebUI sends title generation and query generation
 together.
 
