@@ -361,7 +361,7 @@ def test_v3e_a_verifier_bypassing_a_routed_projection_fails_the_verdict(
     for layer in lm.model.layers:
         switch = layer.mlp.switch_mlp
         up = switch.up_proj
-        monkeypatch.setattr(
+        monkeypatch.setitem(
             switch, "gate_proj", lambda x, idx, *a, _up=up, **k: _up(x, idx, *a, **k)
         )
     tel, _, _ = _observed_turn(lm, drafter)
@@ -381,7 +381,7 @@ def test_v15_a_drafter_skipping_its_routed_experts_fails_the_draft_verdict(
     zeros = lambda x, inds, *a, **k: mx.zeros(
         (*inds.shape, x.shape[-1]), dtype=x.dtype
     )  # noqa: E731
-    monkeypatch.setattr(mlp, "switch_mlp", zeros)
+    monkeypatch.setitem(mlp, "switch_mlp", zeros)
     tel, _, _ = _observed_turn(lm, drafter)
     d = telemetry.draft_verdict(tel, drafter)
     assert (
@@ -778,8 +778,8 @@ def test_n3_a_routed_invocation_running_another_layers_bank_fails(served):
 
     def swap(mp):
         g0, g1 = s0.gate_proj, s1.gate_proj
-        mp.setattr(s0, "gate_proj", g1)
-        mp.setattr(s1, "gate_proj", g0)
+        mp.setitem(s0, "gate_proj", g1)
+        mp.setitem(s1, "gate_proj", g0)
 
     with pytest.MonkeyPatch.context() as mp:
         tel, _, _ = _observed_turn(lm, drafter, sabotage=swap, monkeypatch=mp)
@@ -882,7 +882,7 @@ def test_r2_a_drafter_running_a_foreign_routed_bank_fails_the_draft_verdict(serv
     foreign = lm.model.layers[0].mlp.switch_mlp.gate_proj
 
     def swap(mp):
-        mp.setattr(switch, "gate_proj", foreign)
+        mp.setitem(switch, "gate_proj", foreign)
 
     with pytest.MonkeyPatch.context() as mp:
         tel, _, _ = _observed_turn(lm, drafter, sabotage=swap, monkeypatch=mp)
@@ -911,7 +911,7 @@ def test_r2_a_fused_helper_resolves_each_bank_by_identity(monkeypatch):
         return g
 
     glu, other = glu_(), glu_()
-    monkeypatch.setattr(glu, "gate_proj", other.gate_proj)
+    monkeypatch.setitem(glu, "gate_proj", other.gate_proj)
     tel = telemetry.KernelTelemetry(tiny_moe_target())
     block = object()
     tel._names.update(

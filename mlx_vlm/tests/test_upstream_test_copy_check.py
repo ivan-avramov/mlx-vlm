@@ -555,19 +555,20 @@ def test_r2_valid_stale_bytecode_cannot_replace_ref_assertions(
     assert generated.returncode == 0, generated.stdout + generated.stderr
     caches = list((destination.parent / "__pycache__").glob("test_zz_up_*.pyc"))
     assert len(caches) == 1
-    header = caches[0].read_bytes()[:16]
-    timestamp = int.from_bytes(header[8:12], "little")
-    assert int.from_bytes(header[12:16], "little") == len(failing_source.encode())
     real_run = subprocess.run
+    pytest_started = False
 
-    def same_timestamp_run(command, *args, **kwargs):
+    def check_cache_removed(command, *args, **kwargs):
+        nonlocal pytest_started
         if list(command[:3]) == [sys.executable, "-m", "pytest"]:
-            # Reproduce a same-second, same-size overwrite deterministically.
-            os.utime(destination, (timestamp, timestamp))
+            # Inspect the audit boundary directly for timestamp- and hash-based pycs.
+            assert not caches[0].exists()
+            pytest_started = True
         return real_run(command, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", same_timestamp_run)
+    monkeypatch.setattr(subprocess, "run", check_cache_removed)
     assert set(_run(audit, root, ref, (_SERVER,))) == {_SERVER + "::test_cache"}
+    assert pytest_started
     _assert_clean(root)
 
 

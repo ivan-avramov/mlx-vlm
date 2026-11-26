@@ -119,7 +119,7 @@ def _device_class() -> Optional[str]:
         info = (
             mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
         )
-        architecture = info.get("architecture")
+        architecture = info.get("architecture", "")
         return architecture if isinstance(architecture, str) else None
     except MemoryError:
         raise

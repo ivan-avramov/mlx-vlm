@@ -279,11 +279,9 @@ class EmbeddingGemma2Processor(ProcessorMixin):
         audio: AudioInput = None,
         **kwargs: Unpack[ProcessingKwargs],
     ):
-        super().validate_inputs(images=images, text=text, **kwargs)
-        if text is None and images is None and (videos is None) and (audio is None):
-            raise ValueError(
-                "You must provide at least one of `text`, `images`, `videos`, or `audio`."
-            )
+        super().validate_inputs(
+            images=images, text=text, videos=videos, audio=audio, **kwargs
+        )
         if audio is not None and (
             self.audio_token is None or self.boa_token is None or self.eoa_token is None
         ):
@@ -465,7 +463,12 @@ class EmbeddingGemma2Processor(ProcessorMixin):
         processor.__dict__ = {k: v for k, v in self.__dict__.items() if k in saved}
         return ProcessorMixin.to_dict(processor)
 
-    def _merge_kwargs(self, ModelProcessorKwargs, tokenizer_init_kwargs=None, **kwargs):
+    def _merge_kwargs(
+        self,
+        ModelProcessorKwargs=EmbeddingGemma2ProcessorKwargs,
+        tokenizer_init_kwargs=None,
+        **kwargs,
+    ):
         # Tokenizer reload adds unset defaults; do not override audio defaults with None.
         tokenizer_init_kwargs = {
             k: v for k, v in (tokenizer_init_kwargs or {}).items() if v is not None

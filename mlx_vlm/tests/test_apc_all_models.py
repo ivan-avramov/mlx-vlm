@@ -28,6 +28,7 @@ from mlx_vlm.apc_adapters import (
 )
 from mlx_vlm.models.cache import (
     ArraysCache,
+    AttentionSinkKVCache,
     CacheList,
     ChunkedKVCache,
     KVCache,
@@ -86,6 +87,7 @@ def _cache_samples():
             KVCache(), budget=16
         ),  # Fork: checkpoint adapter.
         "ArraysCache": ArraysCache(2),
+        "AttentionSinkKVCache": AttentionSinkKVCache(max_size=4),
         "CacheList": CacheList(KVCache(), ArraysCache(1)),
         "ChunkedKVCache": ChunkedKVCache(chunk_size=16),
         "HyV4KVCache": HyV4KVCache(),
@@ -182,6 +184,11 @@ def _populated_cache(name: str, token_count: int):
     # Fork: the generic checkpoint adapter must retain wrapper eviction state.
     if name == "EpiCacheKVCache":
         return EpiCacheKVCache(_populated_cache("KVCache", token_count), budget=16)
+    if name == "AttentionSinkKVCache":
+        cache = AttentionSinkKVCache(max_size=4)
+        keys = mx.arange(token_count * 4).reshape(shape)
+        cache.update_and_fetch(keys, -keys)
+        return cache
     if name == "HyV4KVCache":
         cache = HyV4KVCache()
         cache.keys = mx.ones(shape)
