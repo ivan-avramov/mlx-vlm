@@ -61,6 +61,7 @@ class EmbeddingGemma2ProcessorKwargs(ProcessingKwargs, total=False):
 
 
 class EmbeddingGemma2Processor(ProcessorMixin):
+    # Fork: support modality validation and kwargs merging on Transformers 5.14 through 5.24.
     valid_processor_kwargs = EmbeddingGemma2ProcessorKwargs
 
     def check_argument_for_proper_class(self, argument_name, argument):

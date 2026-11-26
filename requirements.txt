@@ -11,6 +11,8 @@ httpx>=0.28.1
 llguidance>=1.7.0
 mlx-audio>=0.6.2
 opencv-python>=4.12.0.88
+# The embedded Apple Silicon video decoder reads the FFmpeg 61 ABI shipped before OpenCV 5.1.
+opencv-python<5.1; sys_platform == "darwin" and platform_machine == "arm64"
 json-repair
 fastapi>=0.95.1
 python-multipart>=0.0.9
