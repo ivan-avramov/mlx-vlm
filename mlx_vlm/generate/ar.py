@@ -731,18 +731,9 @@ def generate_step(
             for n in checkpoint_lengths
             if prompt_cache_checkpoint is not None and 0 < n < inputs_embeds.shape[1]
         )
-        # Fork: a restored TurboQuant cache is sensitive to forward grouping.
-        # Only the final guarded checkpoint can split a warm packed prefill.
-        checkpoint_cut_index = 0
-        if (
-            serial_apc_warm_start
-            and len(checkpoint_lengths) > 1
-            and any(
-                isinstance(entry, TurboQuantKVCache)
-                for entry in cache_leaves(prompt_cache)
-            )
-        ):
-            checkpoint_cut_index = -1
+        # Fork: only the final guarded checkpoint may split a warm serial
+        # prefill. Optional targets use boundaries the model already reaches.
+        checkpoint_cut_index = -1 if serial_apc_warm_start else 0
         # Cumulative offset of "tokens already in the cache": the prior turn's
         # cached tokens (if any) plus tokens processed so far in this prefill
         # loop. ``_first_kv_offset`` skips layers without ``.offset``

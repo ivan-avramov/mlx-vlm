@@ -24,6 +24,10 @@ class TurboQuantKVCache(cache.KVCache):
     This double supplies no TurboQuant arithmetic or numerical parity oracle.
     """
 
+    # Single-row TurboQuant uses its snapshot protocol. Only its batch
+    # counterpart implements extract; KVCache supplies this double's storage.
+    extract = None
+
     def __init__(self, bits=4, max_kv_size=None, prealloc_tokens=None, **kwargs):
         super().__init__()
         assert bits == 4
@@ -231,6 +235,32 @@ class Route:
             ),
         )
         chunks = list(stream)
+        return self.check_result(ids, start, chunks, retain, canonical, echoed_text)
+
+    def send_direct(self, ids, *, start):
+        """Public standalone APC dispatch, without a serial worker or live owner."""
+        self.forwards.clear()
+        chunks = list(
+            dispatch.stream_generate(
+                self.worker.model,
+                self.worker.processor,
+                render(ids),
+                apc_manager=self.manager,
+                apc_tenant="oracle-owner",
+                prefill_step_size=self.worker.prefill_step_size,
+                max_tokens=1,
+                temperature=0.0,
+                enable_thinking=False,
+                kv_bits=self.worker.kv_bits,
+                kv_quant_scheme=self.worker.kv_quant_scheme,
+                quantized_kv_start=self.worker.quantized_kv_start,
+            )
+        )
+        return self.check_result(ids, start, chunks)
+
+    def check_result(
+        self, ids, start, chunks, retain=None, canonical=(), echoed_text=()
+    ):
         assert chunks[-1].finish_reason == "length"
         actual = chunks[-1].cached_tokens
         if isinstance(start, range):
@@ -332,13 +362,27 @@ def test_packed_guard_published_when_earlier_candidate_is_inside_chunk(route_fac
     route.send(target[:-1] + (71,), start=len(target) - 1)
 
 
-def test_native_warm_still_captures_learned_divergence(route_factory):
-    shape = OFF_GRID
+@pytest.mark.parametrize(
+    "shape",
+    [RECORDED, Shape(anchor=73, shared=80, suffix=18, step=11)],
+    ids=["recorded-7017", "different-grid"],
+)
+def test_native_live_rewind_preserves_geometry_and_guard(route_factory, shape):
     route = route_factory(shape, packed=False)
     target = primed(route, shape)
-    route.send(target, start=shape.anchor, retain=len(target) - 1)
+    lengths = route.send(target, start=shape.anchor, retain=len(target) - 1)
+    full, tail = divmod(shape.suffix - 1, shape.step)
+    expected = (shape.step,) * full + ((tail,) if tail else ()) + (1, 1)
+    print(
+        f"native restore={shape.anchor} candidate={shape.shared} actual={lengths} expected={expected}"
+    )
     route.retire()
-    route.send(target[: shape.shared] + (75, 76), start=shape.shared)
+    route.send(target[:-1] + (75,), start=len(target) - 1)
+    route.retire()
+    # An off-grid candidate has no saved recurrent state unless some other
+    # required target landed there. The branch may instead use an earlier hit.
+    route.send(target[: shape.shared] + (75, 76), start=range(shape.shared + 1))
+    assert lengths == expected
 
 
 def test_cold_packed_still_captures_learned_divergence(route_factory):
@@ -370,7 +414,15 @@ def test_packed_apc_hit_skips_off_grid_interval_without_losing_guard(route_facto
 
 def test_warm_packed_preserves_recurrent_anchor_and_assistant_retention(route_factory):
     shape = Shape(anchor=51, shared=54, suffix=24, step=32)
-    route = route_factory(shape)
+    check_retention_geometry(route_factory(shape), shape)
+
+
+def test_native_warm_preserves_recurrent_anchor_and_assistant_retention(route_factory):
+    shape = Shape(anchor=51, shared=54, suffix=24, step=32)
+    check_retention_geometry(route_factory(shape, packed=False), shape)
+
+
+def check_retention_geometry(route, shape):
     ids = list(primed(route, shape))
     user_anchor = shape.anchor + 9
     retained = shape.anchor + 14
@@ -443,7 +495,15 @@ def test_tool_result_reuses_verified_history(route_factory, retire):
 
 def test_warm_packed_captures_chunk_end_shifted_by_retention(route_factory):
     shape = Shape(anchor=51, shared=67, suffix=32, step=11)
-    route = route_factory(shape)
+    check_shifted_landing(route_factory(shape), shape)
+
+
+def test_native_warm_publishes_chunk_end_shifted_by_retention(route_factory):
+    shape = Shape(anchor=51, shared=67, suffix=32, step=11)
+    check_shifted_landing(route_factory(shape, packed=False), shape)
+
+
+def check_shifted_landing(route, shape):
     ids = primed(route, shape)
     # The first natural chunk stops five tokens in for assistant retention.
     # The following 11-token chunk ends at the learned candidate. Its absolute
@@ -465,3 +525,54 @@ def test_sibling_at_uncapturable_packed_boundary_can_take_a_shorter_route(
     # There is no natural forward ending at shared. A verified earlier state
     # or a full cold replay must remain correct when this branch requests it.
     route.send(target[: shape.shared] + (45, 46, 47), start=range(shape.shared + 1))
+
+
+def test_cold_native_preserves_off_grid_checkpoint_and_shared_reuse(route_factory):
+    shape = OFF_GRID
+    route = route_factory(shape, packed=False)
+    prime, target = shape.prompts()
+    route.send(prime, start=0, retain=len(prime) - 1)
+    route.retire()
+    route.send(target, start=0, retain=len(target) - 1)
+    ends = [f.offset + len(f.tokens) for f in route.forwards]
+    assert shape.shared in ends and len(target) - 1 in ends
+    route.retire()
+    route.send(target[: shape.shared] + (75, 76), start=shape.shared)
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["native", "packed"])
+@pytest.mark.parametrize(
+    "branch", [48, 72, 82], ids=["first-natural", "later-natural", "guard"]
+)
+def test_serial_apc_restore_publishes_multiple_natural_targets(
+    route_factory, packed, branch
+):
+    route = route_factory(ON_GRID, packed=packed)
+    route.manager._exact_cache_max = 4
+    route.manager.checkpoint_interval_tokens = 12
+    target = tuple(range(300, 383))
+    route.send(target[:41], start=0)
+    # Remove the prime's three earlier ancestors with unrelated short stores.
+    # Only its 40-token guard matches, and the live owner is now disjoint.
+    for first, size in ((1100, 4), (1200, 5), (1300, 6)):
+        route.send(tuple(range(first, first + size)), start=0)
+    lengths = route.send(target, start=40)
+    # Planner intervals 48,60,72 plus final guard 82. The warm decoder
+    # naturally reaches both 48 and 72. Crossing 60 must leave 72 eligible.
+    route.retire()
+    route.send(target[:branch] + (98,), start=branch)
+    print(f"APC restore=40 packed={packed} forwards={lengths} sibling={branch}")
+    assert lengths == (8, 8, 8, 8, 8, 2, 1, 1)
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["native", "packed"])
+def test_nonserial_apc_restore_keeps_requested_checkpoint_cut(route_factory, packed):
+    # Only warm SERIAL scheduling is being changed. Restore through the
+    # ordinary public dispatch with a shared manager and no session state.
+    route = route_factory(OFF_GRID, packed=packed)
+    target = tuple(range(600, 639))
+    route.send_direct(target[:24], start=0)
+    route.manager.checkpoint_interval_tokens = 16
+    lengths = route.send_direct(target, start=23)
+    assert lengths == (9, 6, 1, 1)
+    route.send_direct(target[:32] + (88,), start=32)

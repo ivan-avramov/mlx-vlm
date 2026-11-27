@@ -4,7 +4,7 @@ The serial policy applies to ordinary text chat on an operator-declared single-p
 
 The candidate covers native exact layouts and the zero-start, four-bit TurboQuant policy used by the registry. Packed snapshots carry the codec coordinates and valid rows. Active restores refill the requested capacity. Other quantization policies, split codecs, block-mode models, distributed workers and media require their own admission and parity evidence. Unset the serial flag or disable APC to use the previous routing. With the serial flag active, the ordinary batch route and explicit inference continuations serve without sharing the serial manager.
 
-On a warm continuation with restored TurboQuant state, optional APC checkpoints can publish only at an existing prefill boundary. The guarded prompt checkpoint and the recurrent and assistant-retention boundaries keep their existing placement. A skipped intermediate target leaves later targets eligible.
+On a warm serial continuation from the live slot or an APC restore, optional APC checkpoints can publish only at an existing prefill boundary. The guarded prompt checkpoint and the recurrent and assistant-retention boundaries keep their existing placement. A skipped intermediate target leaves later targets eligible.
 
 | Function or retained state | Disposition and consumers | Lifetime and budget |
 | --- | --- | --- |

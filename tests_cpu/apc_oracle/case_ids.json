@@ -66,7 +66,8 @@
     "test_warm_packed_optional_cut_does_not_repartition_target[same-call-count]",
     "test_natural_warm_packed_checkpoint_serves_an_actual_sibling",
     "test_packed_guard_published_when_earlier_candidate_is_inside_chunk",
-    "test_native_warm_still_captures_learned_divergence",
+    "test_native_live_rewind_preserves_geometry_and_guard[recorded-7017]",
+    "test_native_live_rewind_preserves_geometry_and_guard[different-grid]",
     "test_cold_packed_still_captures_learned_divergence",
     "test_packed_apc_hit_skips_off_grid_interval_without_losing_guard",
     "test_warm_packed_preserves_recurrent_anchor_and_assistant_retention",
@@ -74,6 +75,17 @@
     "test_tool_result_reuses_verified_history[live-canonical]",
     "test_tool_result_reuses_verified_history[shared-guard]",
     "test_warm_packed_captures_chunk_end_shifted_by_retention",
-    "test_sibling_at_uncapturable_packed_boundary_can_take_a_shorter_route"
+    "test_sibling_at_uncapturable_packed_boundary_can_take_a_shorter_route",
+    "test_native_warm_preserves_recurrent_anchor_and_assistant_retention",
+    "test_native_warm_publishes_chunk_end_shifted_by_retention",
+    "test_cold_native_preserves_off_grid_checkpoint_and_shared_reuse",
+    "test_serial_apc_restore_publishes_multiple_natural_targets[first-natural-native]",
+    "test_serial_apc_restore_publishes_multiple_natural_targets[first-natural-packed]",
+    "test_serial_apc_restore_publishes_multiple_natural_targets[later-natural-native]",
+    "test_serial_apc_restore_publishes_multiple_natural_targets[later-natural-packed]",
+    "test_serial_apc_restore_publishes_multiple_natural_targets[guard-native]",
+    "test_serial_apc_restore_publishes_multiple_natural_targets[guard-packed]",
+    "test_nonserial_apc_restore_keeps_requested_checkpoint_cut[native]",
+    "test_nonserial_apc_restore_keeps_requested_checkpoint_cut[packed]"
   ]
 }
