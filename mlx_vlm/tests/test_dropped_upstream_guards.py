@@ -1295,8 +1295,15 @@ class TestServerGenerationLogging:
         if not upstream:
             pytest.skip(f"upstream sync ref {ref} unavailable")
 
-        # The ordinary dispatch logs before choosing the cached or batched backend.
-        expected = sites(upstream) + Counter({("_run_impl", "_log_prefill_started"): 1})
+        # Ordinary dispatch logs before selecting a backend. Serial dequeue logs
+        # prefill after accepting the request, or identifies a queued cancellation.
+        expected = sites(upstream) + Counter(
+            {
+                ("_run_impl", "_log_prefill_started"): 1,
+                ("_process_serial_request", "_log_prefill_started"): 1,
+                ("_process_serial_request", "_request_log_id"): 1,
+            }
+        )
         actual = sites(Path(_generation_path()).read_text())
         missing, extra = expected - actual, actual - expected
         assert actual == expected, f"Missing sites: {missing}. Extra sites: {extra}."

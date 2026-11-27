@@ -144,6 +144,8 @@ def _harness(
 
     namespace["cache"] = SimpleNamespace(make_prompt_cache=allocate)
     namespace["generate_step"] = generate_step
+    _definition("dispatch.py", "_probe_live_prefix", namespace)
+    _definition("dispatch.py", "_restore_live_prefix", namespace)
     stream = _definition("dispatch.py", "stream_generate", namespace)
     model = SimpleNamespace(language_model=object(), config=SimpleNamespace())
     processor = SimpleNamespace(stopping_criteria=lambda token: False)
@@ -281,12 +283,15 @@ def test_apc_materialization_also_releases_discarded_session_first():
         h.calls.append("materialize")
         return [_Layer()]
 
+    plan = {"prefix_len": 1}
+    released = []
     coordinator = SimpleNamespace(
         enabled=True,
         is_checkpoint=False,
         prepare_prefill=lambda *a: None,
-        lookup=lambda *a, **kw: {"prefix_len": 1},
+        lookup=lambda *a, **kw: plan,
         materialize_single=materialize,
+        release_hit=released.append,
         commit=lambda *a, **kw: None,
     )
     h.namespace["_apc"].APCCoordinator = lambda *a: coordinator
@@ -295,6 +300,7 @@ def test_apc_materialization_also_releases_discarded_session_first():
     h.namespace["kv_quant_from_legacy"] = lambda *a: None
     list(h.run(apc_manager=object()))
     assert h.calls[0] == "materialize"
+    assert released == [plan]
     assert h.state.token_ids == [9, 8, 7, 7]
 
 
