@@ -1,6 +1,6 @@
 """Per-chat session cache + anonymous hash-chain routing.
 
-This module owns the server's per-conversation ``PromptCacheState``
+This module owns the rollback path's per-conversation ``PromptCacheState``
 sessions: an LRU-capped ``OrderedDict`` keyed by chat_id, plus the
 chained-sha256 turn-hash machinery that routes anonymous requests (no
 explicit chat_id) to the session whose conversation prefix matches.
@@ -371,25 +371,12 @@ def _compute_turn_hashes(messages: list) -> List[str]:
     return hashes
 
 
-def _hash_assistant_turn(
-    prev_hash_hex: str,
-    content: Optional[str],
-    tool_calls: Optional[list],
-) -> str:
-    """Compute h[k] for the just-generated assistant message.
-
-    Mirrors ``_canonical_message`` for an assistant turn so the resulting
-    hash equals what we'd get if the same content+tool_calls dict were
-    echoed back in a future request and re-hashed via the request path.
-    """
-    msg_dict: dict = {"role": "assistant"}
-    if content is not None:
-        msg_dict["content"] = content
-    if tool_calls:
-        msg_dict["tool_calls"] = _coerce_hashable(list(tool_calls))
-    canon = json.dumps(msg_dict, sort_keys=True, ensure_ascii=False, default=str)
-    prev = bytes.fromhex(prev_hash_hex) if prev_hash_hex else b""
-    return _chain_hash(prev, canon).hex()
+def _new_prompt_cache_state() -> PromptCacheState:
+    """Create the writable owner with the configured live-rewind policy."""
+    return PromptCacheState(
+        snapshot_ring=DeltaNetSnapshotRing(max_size=_deltanet_ring_size),
+        rewind_enabled=_deltanet_rewind_enabled,
+    )
 
 
 def get_or_create_prompt_cache_state(chat_id: str) -> PromptCacheState:
@@ -410,17 +397,12 @@ def get_or_create_prompt_cache_state(chat_id: str) -> PromptCacheState:
             _evict_for_headroom(chat_id)
             return entry["state"]
 
-        state = PromptCacheState(
-            snapshot_ring=DeltaNetSnapshotRing(max_size=_deltanet_ring_size),
-            rewind_enabled=_deltanet_rewind_enabled,
-        )
+        state = _new_prompt_cache_state()
         _session_caches[chat_id] = {
             "state": state,
             "last_used": time.time(),
-            # Chained per-message sha256s. Populated by ``_sync_session_hashes``
-            # on each request and ``_append_session_assistant_hash`` after each
-            # generation. Used by ``_find_session_by_hash_prefix`` to route
-            # anonymous requests to the right session.
+            # Chained hashes from the incoming messages. Legacy anonymous
+            # admission uses these only when serial APC ownership is disabled.
             "turn_hashes": [],
         }
         while max_sessions > 0 and len(_session_caches) > max_sessions:
@@ -488,20 +470,6 @@ def _sync_session_hashes(session_id: str, request_hashes: List[str]) -> None:
         entry = _session_caches.get(session_id)
         if entry is not None:
             entry["turn_hashes"] = list(request_hashes)
-            entry["last_used"] = time.time()
-
-
-def _append_session_assistant_hash(session_id: str, assistant_hash: str) -> None:
-    """Append the just-generated assistant turn's hash to the session.
-
-    Called after generation completes so the next request — which echoes
-    that assistant message back as part of the conversation history —
-    can match through it via ``_find_session_by_hash_prefix``.
-    """
-    with _session_caches_lock:
-        entry = _session_caches.get(session_id)
-        if entry is not None:
-            entry["turn_hashes"].append(assistant_hash)
             entry["last_used"] = time.time()
 
 

@@ -6835,16 +6835,18 @@ class TurboQuantKVCache(_TurboQuantAttentionMixin, _BaseCache):
     def nbytes(self):
         return _state_nbytes(self.state)
 
-    def prefix_cache_snapshot(self):
+    def prefix_cache_snapshot(self, *, compact=False):
         """Capture packed state and the codec coordinates needed to decode it."""
+        # Fork: RAM APC restores the live capacity explicitly at admission.
+        meta = self.meta_state
         return {
-            "meta_state": self.meta_state,
+            "meta_state": (*meta[:5], "0", "0") if compact else meta,
             "keys": _slice_state(self.keys, self.offset),
             "values": _slice_state(self.values, self.offset),
             "key_codec": _snapshot_kv_codec(self.key_codec),
             "value_codec": _snapshot_kv_codec(self.value_codec),
             # Fork: packed snapshots retain the storage floor and attention flags.
-            "capacity": _state_length(self.keys),
+            "capacity": self.offset if compact else _state_length(self.keys),
             "options": {
                 "fused_prefill": self._fused_prefill_enabled,
                 "kv_quant_mode": self._kv_quant_mode,

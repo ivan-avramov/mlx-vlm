@@ -50,7 +50,11 @@ from ..speculative.utils import (
     speculative_hidden_state,
     speculative_prefill_kwargs,
 )
-from ..turboquant import BatchTurboQuantKVCache, turboquant_enabled
+from ..turboquant import (  # Fork: size packed storage on first prefill.
+    BatchTurboQuantKVCache,
+    TurboQuantKVCache,
+    turboquant_enabled,
+)
 from ..utils import group_images_by_shape, prepare_inputs, should_add_special_tokens
 from .common import (  # Fork: the 5e9b9503 engine port's own helpers
     DEFAULT_COMPLETION_BATCH_SIZE,
@@ -404,6 +408,11 @@ def generate_step(
     # replaces upstream's eager `generation_stream` so importing the package does
     # not create a Metal stream.
 
+    serial_prefill_admission = kwargs.pop("_serial_prefill_admission", None)
+    serial_whole_prefill_check = kwargs.pop("_serial_whole_prefill_check", None)
+    whole_prefill_shape = None
+    serial_cancelled = kwargs.pop("_serial_decode_cancelled", None)
+    serial_apc_warm_start = kwargs.pop("_serial_apc_warm_start", False)  # Fork
     serialize_kv_quantization = kwargs.pop("serialize_kv_quantization", False)
     quantize_cache_fn = functools.partial(
         _generate_module_override("maybe_quantize_kv_cache", maybe_quantize_kv_cache),
@@ -496,10 +505,64 @@ def generate_step(
             model.language_model,
             max_kv_size=max_kv_size,
         )
-        if kv_bits is None:
+        if kv_bits is None and serial_prefill_admission is None:
             preallocate_cache_fn(
                 prompt_cache
             )  # fp16 model: pre-alloc empty caches before prefill
+
+    # Fork: measure the first real, bounded prefill allocation before full-cap
+    # padding. The token states are consumed by this request and never replayed.
+    deferred_floors = {}
+
+    def cache_leaves(entries):
+        for entry in entries:
+            if isinstance(entry, (tuple, list)):
+                yield from cache_leaves(entry)
+            elif isinstance(entry, cache.CacheList):
+                yield from cache_leaves(entry.caches)
+            else:
+                yield entry
+
+    if serial_prefill_admission is not None:
+        for entry in cache_leaves(prompt_cache):
+            floor = getattr(entry, "prealloc_tokens", None)
+            limit = entry.max_kv_size if isinstance(entry, TurboQuantKVCache) else None
+            if floor or limit:
+                deferred_floors[id(entry)] = (floor, limit)
+                entry.prealloc_tokens = 0
+                if limit:
+                    entry.max_kv_size = None
+
+    def update_prompt_cache():
+        nonlocal serial_prefill_admission
+        if serial_prefill_admission is None:
+            quantize_cache_fn(prompt_cache)
+            preallocate_cache_fn(prompt_cache)
+            return
+
+        # Packed measurement also has to precede its full-cap allocation,
+        # including TurboQuant's separate max_kv_size allocation floor.
+        quantize_cache_fn(prompt_cache, kv_prealloc_tokens=0, max_kv_size=None)
+        mx.eval([entry.state for entry in prompt_cache])
+        model_floor = max(
+            (max(n or 0, m or 0) for n, m in deferred_floors.values()), default=0
+        )
+        serial_prefill_admission(
+            prompt_cache, _first_kv_offset(prompt_cache), model_floor
+        )
+        serial_prefill_admission = None
+        preallocate_cache_fn(prompt_cache)
+        for entry in cache_leaves(prompt_cache):
+            floor, limit = deferred_floors.get(id(entry), (None, None))
+            if isinstance(entry, TurboQuantKVCache):
+                entry.prealloc_tokens = kv_prealloc_tokens or floor
+                entry.max_kv_size = max_kv_size or limit
+            elif floor is not None and not kv_prealloc_tokens:
+                entry.prealloc_tokens = floor
+            if isinstance(entry, TurboQuantKVCache) or floor is not None:
+                reserve = getattr(entry, "prefix_cache_reserve", None)
+                if reserve is not None:
+                    mx.eval(reserve(max(entry.prealloc_tokens or 0, limit or 0)))
 
     # Speculative decoding setup
     last_outputs = None
@@ -564,12 +627,17 @@ def generate_step(
 
             last_outputs = outputs
             logits = outputs.logits[:, -1, :]
+            if whole_prefill_shape is not None and serial_prefill_admission is not None:
+                serial_whole_prefill_check(
+                    whole_prefill_shape, prompt_cache, measured=True
+                )
+                # Finish the whole-input graph before allocating cache floors.
+                mx.eval(logits)
 
             for processor in processors:
                 logits = processor(tokens, logits)
 
-            quantize_cache_fn(prompt_cache)
-            preallocate_cache_fn(prompt_cache)
+            update_prompt_cache()
 
             logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
             y = _sample_with_positions(
@@ -634,6 +702,11 @@ def generate_step(
         prefill_step_size = _default_prefill_step_size_for_offload(
             model, prefill_step_size, draft_model, DEFAULT_PREFILL_STEP_SIZE
         )
+        if serial_prefill_admission is not None:
+            prefill_step_size = min(
+                prefill_step_size or DEFAULT_PREFILL_STEP_SIZE,
+                DEFAULT_PREFILL_STEP_SIZE,
+            )
         if prefill_step_size is not None and not _chunked_prefill_enabled(
             model,
             input_ids=input_ids,
@@ -644,6 +717,12 @@ def generate_step(
             prefill_kwargs=policy_kwargs,
         ):
             prefill_step_size = None
+        if (
+            serial_prefill_admission is not None
+            and prefill_step_size is None
+            and inputs_embeds.shape[1] > DEFAULT_PREFILL_STEP_SIZE
+        ):
+            whole_prefill_shape = inputs_embeds.shape
         checkpoint_lengths = set(prompt_cache_checkpoint_lengths or [])
         if prompt_cache_checkpoint_len is not None:
             checkpoint_lengths.add(int(prompt_cache_checkpoint_len))
@@ -652,6 +731,18 @@ def generate_step(
             for n in checkpoint_lengths
             if prompt_cache_checkpoint is not None and 0 < n < inputs_embeds.shape[1]
         )
+        # Fork: a restored TurboQuant cache is sensitive to forward grouping.
+        # Only the final guarded checkpoint can split a warm packed prefill.
+        checkpoint_cut_index = 0
+        if (
+            serial_apc_warm_start
+            and len(checkpoint_lengths) > 1
+            and any(
+                isinstance(entry, TurboQuantKVCache)
+                for entry in cache_leaves(prompt_cache)
+            )
+        ):
+            checkpoint_cut_index = -1
         # Cumulative offset of "tokens already in the cache": the prior turn's
         # cached tokens (if any) plus tokens processed so far in this prefill
         # loop. ``_first_kv_offset`` skips layers without ``.offset``
@@ -730,12 +821,12 @@ def generate_step(
                 prefill_profile.finalizing(_pp),
             ):
                 while inputs_embeds.shape[1] > 1:
+                    if serial_cancelled is not None and serial_cancelled():
+                        return
                     n_to_process = min(prefill_step_size, inputs_embeds.shape[1] - 1)
-                    if (
-                        checkpoint_lengths
-                        and processed_tokens + n_to_process > checkpoint_lengths[0]
-                    ):
-                        n_to_process = checkpoint_lengths[0] - processed_tokens
+                    if checkpoint_lengths:
+                        cut = checkpoint_lengths[checkpoint_cut_index]  # Fork
+                        n_to_process = min(n_to_process, cut - processed_tokens)
                     # Asymmetric-rendering snapshot landing: shrink the chunk
                     # so it ends EXACTLY on ``snapshot_at_offset`` when
                     # crossing it. ``cumulative_offset`` is absolute (includes
@@ -778,8 +869,9 @@ def generate_step(
                         _pp.after_forward(prompt_cache)
                     speculative_prefill.append(chunk_output)
                     del chunk_output
-                    quantize_cache_fn(prompt_cache)
-                    preallocate_cache_fn(prompt_cache)
+                    if serial_cancelled is not None and serial_cancelled():
+                        return
+                    update_prompt_cache()
                     mx.eval([c.state for c in prompt_cache])
                     # EpiCache: after each prefill chunk, evict every budget-bounded
                     # full-attn cache back to its budget, so peak KV stays ~budget+chunk
@@ -794,6 +886,12 @@ def generate_step(
                         _pp.safe_mark("cache_post", [c.state for c in prompt_cache])
                     processed_tokens += n_to_process
                     cumulative_offset += n_to_process
+                    # Fork: optional targets passed by an existing chunk have
+                    # no state at their boundary; later targets remain eligible.
+                    while (
+                        checkpoint_lengths and checkpoint_lengths[0] < processed_tokens
+                    ):
+                        checkpoint_lengths.pop(0)
                     if checkpoint_lengths and processed_tokens == checkpoint_lengths[0]:
                         prompt_cache_checkpoint(processed_tokens, prompt_cache)
                         checkpoint_lengths.pop(0)
@@ -847,6 +945,10 @@ def generate_step(
 
             input_ids = input_ids[:, -1:]
 
+        if serial_cancelled is not None and serial_cancelled():
+            return
+        if whole_prefill_shape is not None:
+            serial_whole_prefill_check(whole_prefill_shape, prompt_cache)
         if hasattr(inputs_embeds, "materialize"):  # Fork (M57): lazy remainder
             inputs_embeds = inputs_embeds.materialize()
         y, logprobs = _step(input_ids, inputs_embeds=inputs_embeds)

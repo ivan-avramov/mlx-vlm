@@ -771,6 +771,7 @@ class PromptCacheState:
         self.cache: Optional[List[Any]] = None
         self.token_ids: Optional[List[int]] = None
         self.video_timing: tuple[float, ...] = ()
+        self.serial_apc_hash: Optional[int] = None
         self.rewind_enabled = rewind_enabled
         self.is_asymmetric_rendering: bool = False
         # Local import so this module stays importable without snapshot.py
@@ -786,6 +787,7 @@ class PromptCacheState:
         self.cache = None
         self.token_ids = None
         self.video_timing = ()
+        self.serial_apc_hash = None
         if self.snapshot_ring is not None:
             self.snapshot_ring.clear()
 

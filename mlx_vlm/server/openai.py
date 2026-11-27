@@ -15,6 +15,7 @@ from datetime import datetime
 from functools import partial
 from io import BytesIO
 from pathlib import Path
+from threading import Event  # Fork: cancel a queued request on disconnect.
 from typing import Any, List, Optional, Tuple
 
 import anyio
@@ -122,7 +123,7 @@ from .schemas import (  # Fork: adds the /v1/completions response models and Cha
     UsageStats,
 )
 from .session_manager import (  # noqa: F401  # Fork: fork-only session store
-    _append_session_assistant_hash,
+    _resolve_chat_id,
     _resolve_session,
 )
 
@@ -172,6 +173,21 @@ async def _with_keepalives(source):
                         await pending
             finally:
                 await source.aclose()
+
+
+async def _wait_for_serial_chat(request, generate, cancellation):
+    # Fork: Keep a non-streaming request cancellable while queued.
+    task = asyncio.create_task(asyncio.to_thread(generate))
+    try:
+        while not task.done():
+            await asyncio.wait({task}, timeout=0.1)
+            if not task.done() and await request.is_disconnected():
+                raise HTTPException(status_code=499, detail="Client disconnected")
+        return task.result()
+    finally:
+        if not task.done():
+            cancellation.set()
+            task.cancel()
 
 
 def _finish_tool_stream(
@@ -2730,6 +2746,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         stable_messages = compaction.with_transient_context(
             processed_messages, request, include_suffix=False
         )
+        recovered_tool_context = stable_messages is not processed_messages
         processed_messages = compaction.with_transient_context(
             processed_messages, request
         )
@@ -2789,17 +2806,30 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         # preserve_thinking for unsloth-modified Qwen templates) so prior-turn
         # renderings stay token-aligned with what was previously cached. The
         # kwargs are silent no-ops on templates that don't reference them.
-        if continuation.ACTIVE.get() is None:
-            chat_id, prompt_cache_state, request_turn_hashes = _resolve_session(
-                http_request, request
-            )
+        active_continuation = continuation.ACTIVE.get() is not None
+        serial_policy = getattr(
+            runtime.response_generator, "serial_prefix_policy", None
+        )
+        serial_prefix = (
+            not active_continuation and callable(serial_policy) and serial_policy()
+        )
+        gen_args.serial_prefix = serial_prefix
+        gen_args.serial_request_id = (
+            f"chatcmpl-{uuid.uuid4()}" if serial_prefix else None
+        )
+        gen_args.serial_request_local = recovered_tool_context
+        gen_args.serial_cancel = Event() if serial_prefix else None
+        if serial_prefix:
+            chat_id, prompt_cache_state = _resolve_chat_id(http_request, request), None
+        elif not active_continuation:
+            chat_id, prompt_cache_state, _ = _resolve_session(http_request, request)
         else:
-            # Fork: a live continuation owns its decoder and cannot publish a
-            # second cache for the same assistant turn.
-            chat_id, prompt_cache_state, request_turn_hashes = None, None, []
+            # Fork: a live continuation already owns its decoder.
+            chat_id, prompt_cache_state = None, None
 
+        has_prefix_policy = serial_prefix or prompt_cache_state is not None
         template_kwargs = gen_args.to_template_kwargs()
-        if prompt_cache_state is not None:
+        if has_prefix_policy:
             template_kwargs.update(get_cache_alignment_kwargs())
         if tool_choice is not None:
             template_kwargs["tool_choice"] = tool_choice
@@ -2873,7 +2903,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
 
         # Mark the session's cache as asymmetric so stream_generate can anchor
         # the cache at end-of-user on multi-turn thinking conversations.
-        if prompt_cache_state is not None:
+        if has_prefix_policy:
             # Fork (P369 round-6 F23): the flag rides on THIS request (forwarded
             # through generate()), never on the shared session another queued
             # request on the same chat could be reading.
@@ -3017,14 +3047,14 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             else {}
                         )
                         if (
-                            prompt_cache_state is not None
+                            has_prefix_policy
                             and kwargs.get("session_retention") is not None
                         ):
                             _gen_extra["session_retention"] = kwargs[
                                 "session_retention"
                             ]  # Fork (M48)
                         if (
-                            prompt_cache_state is not None
+                            has_prefix_policy
                             and kwargs.get("is_asymmetric_rendering") is not None
                         ):
                             _gen_extra["is_asymmetric_rendering"] = kwargs[
@@ -3044,7 +3074,9 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         )
 
                         output_tokens = 0
-                        request_id = f"chatcmpl-{uuid.uuid4()}"
+                        request_id = (
+                            gen_args.serial_request_id or f"chatcmpl-{uuid.uuid4()}"
+                        )
                         # Fork: upstream builds a single `thinking_state` here and
                         # drives it with `.feed()`. We build the same object, but
                         # only USE it when it is the response-template state --
@@ -3524,12 +3556,14 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     yield f"data: {error_data}\n\n"
 
                 finally:
-                    # Close the token iterator to trigger cleanup (important for ResponseGenerator)
+                    # The request can close before the submission thread returns.
                     if token_iter is not None:
                         try:
                             token_iter.close()
                         except Exception:
                             pass
+                    elif gen_args.serial_cancel is not None:
+                        gen_args.serial_cancel.set()
                     if not metrics_finalized:
                         runtime.metrics.record_failure(
                             endpoint="/chat/completions",
@@ -3546,6 +3580,11 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     "Cache-Control": "no-cache",
                     "Connection": "keep-alive",
                     "X-Accel-Buffering": "no",
+                    **(
+                        {"X-Request-ID": gen_args.serial_request_id}
+                        if serial_prefix
+                        else {}
+                    ),
                 },
             )
 
@@ -3583,14 +3622,14 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             else {}
                         )
                         if (
-                            prompt_cache_state is not None
+                            has_prefix_policy
                             and kwargs.get("session_retention") is not None
                         ):
                             _gen_extra["session_retention"] = kwargs[
                                 "session_retention"
                             ]  # Fork (M48)
                         if (
-                            prompt_cache_state is not None
+                            has_prefix_policy
                             and kwargs.get("is_asymmetric_rendering") is not None
                         ):
                             _gen_extra["is_asymmetric_rendering"] = kwargs[
@@ -3606,26 +3645,30 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             **_gen_extra,
                         )
                         pt = ctx.prompt_tokens
-                        for token in token_iter:
-                            text += token.text
-                            gt += getattr(token, "token_count", 1)
-                            metrics.record_chunk(token)
-                            if (
-                                request.logprobs
-                                and token.finish_reason != "stop"
-                                and getattr(token, "token_count", 1)
-                                > 0  # Fork (P369 round-6 F21)
-                            ):
-                                logprobs.append(
-                                    (token.token, token.logprobs, token.top_logprobs)
-                                )
-                            if token.finish_reason:
-                                fr = token.finish_reason
-                                break
                         try:
-                            token_iter.close()
-                        except Exception:
-                            pass
+                            for token in token_iter:
+                                text += token.text
+                                gt += getattr(token, "token_count", 1)
+                                metrics.record_chunk(token)
+                                if (
+                                    request.logprobs
+                                    and token.finish_reason != "stop"
+                                    and getattr(token, "token_count", 1)
+                                    > 0  # Fork (P369 round-6 F21)
+                                ):
+                                    logprobs.append(
+                                        (
+                                            token.token,
+                                            token.logprobs,
+                                            token.top_logprobs,
+                                        )
+                                    )
+                                if token.finish_reason:
+                                    fr = token.finish_reason
+                                    break
+                        finally:
+                            with suppress(Exception):
+                                token_iter.close()
                         # Fork: the trailing element is the path the GPU worker
                         # actually took. ctx is local to this closure, so the
                         # label has to ride out with the rest of the results.
@@ -3647,7 +3690,13 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         metrics,
                         collected_logprobs,
                         backend,
-                    ) = await asyncio.to_thread(_blocking_generate)
+                    ) = await (
+                        _wait_for_serial_chat(
+                            http_request, _blocking_generate, gen_args.serial_cancel
+                        )
+                        if serial_prefix
+                        else asyncio.to_thread(_blocking_generate)
+                    )
                 else:
                     gen_result = generate(
                         model=model,
@@ -3779,7 +3828,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     )
                 ]
                 result = ChatResponse(
-                    id=f"chatcmpl-{uuid.uuid4()}",
+                    id=gen_args.serial_request_id or f"chatcmpl-{uuid.uuid4()}",
                     created=int(time.time()),
                     model=request.model,
                     usage=usage_stats,

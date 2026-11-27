@@ -15,6 +15,9 @@ from transformers import PreTrainedTokenizer
 
 from .. import apc as _apc
 from .._generation_stream import on_generation_stream
+from ..apc_adapters import (
+    cache_memory_components,  # Fork: measure cold-prefix storage before allocation.
+)
 from ..kv_quant import from_legacy as kv_quant_from_legacy
 from ..models import cache
 from ..prompt_utils import (  # Fork: all but apply_chat_template are fork-only (1c3f1e50, 7e3477b0) — the THINKING_FORMATS registry
@@ -825,6 +828,231 @@ def _prime_cached_prefix_rope_state(
     return True
 
 
+def _probe_live_prefix(state, tokens, *, video_timing, maximum, suffix_is_text_only):
+    # Fork: Inspect the available rewind before restoring or trimming any layer.
+    if state is None or state.cache is None:
+        return 0, None, 0
+    shared = state.find_prefix_length(tokens, video_timing=video_timing)
+    if maximum is not None:
+        shared = min(shared, maximum)
+    elif shared >= len(tokens):
+        return 0, None, 0
+    if shared <= 0:
+        return 0, None, 0
+    snapshot = None
+    if shared < len(state.token_ids) and _has_non_trimmable(state.cache):
+        ring = state.snapshot_ring
+        if ring is None or not ring.enabled or not state.rewind_enabled:
+            return 0, None, shared
+        snapshot = ring.find_nearest(shared)
+        if snapshot is None:
+            return 0, None, shared
+        if maximum is not None and (
+            len(snapshot.states) != len(state.cache)
+            or any(
+                _has_non_trimmable([layer])
+                and (not isinstance(layer, cache.ArraysCache) or saved is None)
+                for layer, saved in zip(state.cache, snapshot.states)
+            )
+        ):
+            return 0, None, shared
+    boundary = snapshot.offset if snapshot is not None else shared
+    if (
+        boundary <= 0
+        or not suffix_is_text_only(boundary)
+        or (
+            boundary < len(state.token_ids)
+            and not _rotating_rewind_safe(state.cache, boundary)
+        )
+    ):
+        return 0, None, shared
+    return boundary, snapshot, shared
+
+
+def _restore_live_prefix(state, boundary, snapshot):
+    if snapshot is not None:
+        _restore_deltanet_state(state.cache, snapshot.states)
+        logger.info("DeltaNet snapshot rewind: restored from offset %d", boundary)
+    for layer in state.cache:
+        _trim_cache(layer, boundary)
+    return state.cache
+
+
+def _serial_whole_prefill_bytes(model, shape, cache_layers):
+    """Allow for a dense, unfused one-shot prefill before cache shapes exist."""
+    batch, tokens, hidden = shape
+    config = getattr(model, "config", None)
+    text_config = getattr(config, "text_config", None) or config
+    heads = getattr(text_config, "num_attention_heads", None) or max(32, hidden // 64)
+    vocab = getattr(text_config, "vocab_size", None) or (1 << 18)
+    intermediate = getattr(text_config, "intermediate_size", None) or 8 * hidden
+    expert_width = getattr(text_config, "moe_intermediate_size", None) or 0
+    routed_experts = getattr(text_config, "num_experts_per_tok", None) or 0
+    shared_width = getattr(text_config, "shared_expert_intermediate_size", None) or 0
+    intermediate = max(intermediate, expert_width * routed_experts + shared_width)
+    kv_heads = max(
+        getattr(text_config, "num_key_value_heads", None) or heads,
+        getattr(text_config, "num_global_key_value_heads", None) or 0,
+    )
+    head_dim = max(
+        getattr(text_config, "head_dim", None) or ((hidden + heads - 1) // heads),
+        getattr(text_config, "global_head_dim", None) or 0,
+    )
+    # Budget FP32 scores and probabilities, a causal mask, full logits (some
+    # models ignore logits_to_keep), and projection/activation staging.
+    workspace = (
+        batch
+        * 4
+        * (
+            (2 * heads + 1) * tokens * tokens
+            + tokens * (vocab + (8 + cache_layers) * hidden + 3 * intermediate)
+        )
+    )
+    # Allow a native K/V pair and a second copy for staging. Use prompt-sized
+    # slabs here. Explicit floors are checked using the measured layout later.
+    rows = ((tokens + 255) // 256) * 256
+    native_stage = (
+        batch * 4 * 4 * rows * max(hidden, kv_heads * head_dim) * cache_layers
+    )
+    return workspace, native_stage
+
+
+def _select_serial_prefix(
+    coordinator,
+    state,
+    tokens,
+    *,
+    extra_hash,
+    maximum,
+    capacity,
+    chunk_size,
+    suffix_is_text_only,
+    prime_rope,
+    request_id,
+):
+    manager = coordinator.manager
+    memory = manager.memory_plan
+    live, snapshot, shared = _probe_live_prefix(
+        (
+            state
+            if (
+                state is not None
+                and state.serial_apc_hash == extra_hash
+                and _apc.serial_cache_boundary(state.cache or ())
+                == len(state.token_ids or ())
+            )
+            else None
+        ),
+        tokens,
+        video_timing=(),
+        maximum=maximum,
+        suffix_is_text_only=suffix_is_text_only,
+    )
+    old_cache = state.cache if state is not None else None
+    old_count = len(state.token_ids or ()) if state is not None else 0
+    # A useful live fallback must survive an unsuccessful APC restore.
+    release_bytes = (
+        sum(c.source_bytes for c in cache_memory_components(old_cache, old_count))
+        if old_cache is not None
+        else 0
+    )
+    del old_cache
+    live_required = (
+        memory.serial_bytes(
+            state.cache, live, capacity, min(chunk_size, len(tokens) - live), live=True
+        )
+        if live
+        else 0
+    )
+    if live and not manager.serial_headroom(live_required):
+        live, snapshot = 0, None
+    matches = coordinator.probe_serial_exact(
+        tokens,
+        extra_hash=extra_hash,
+        max_prefix_tokens=maximum,
+        capacity=capacity,
+        chunk_size=chunk_size,
+    )
+    branch_point = None
+    if (
+        0 < shared < min(old_count, len(tokens))
+        and state.token_ids[shared] != tokens[shared]
+    ):
+        branch_point = next(
+            (candidate for candidate in matches if candidate.prefix_len == shared),
+            None,
+        )
+    candidates = (
+        candidate
+        for candidate in matches
+        if suffix_is_text_only(candidate.prefix_len)
+        and manager.serial_headroom(
+            candidate.required_bytes, release_bytes=0 if live else release_bytes
+        )
+    )
+
+    def report(route, boundary, layers=0, reason="none", replay=0):
+        print(
+            f"SABLE_APC request={request_id} route={route} restored_tokens={boundary} "
+            f"prefill_tokens={len(tokens) - boundary} layers={layers} "
+            f"replayed_tokens={replay} reason={reason}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def release_live():
+        nonlocal live, snapshot, release_bytes
+        if state is not None:
+            state.clear()
+        live, snapshot, release_bytes = 0, None, 0
+
+    candidate = next(candidates, None)
+    reason = "pressure" if (matches or shared) else "no_match"
+    if live or candidate is not None:
+        if prime_rope():
+            while candidate is not None and candidate.prefix_len > live:
+                if not live and not manager.serial_headroom(candidate.required_bytes):
+                    # We have no affordable live fallback. Try the real
+                    # headroom after release before allocating any APC state.
+                    release_live()
+                restored = coordinator.restore_serial_exact(
+                    candidate,
+                    tokens,
+                    extra_hash=extra_hash,
+                    capacity=capacity,
+                )
+                if restored is not None:
+                    if branch_point is not None:
+                        manager.promote_serial_root(branch_point)
+                    release_live()
+                    report("apc", candidate.prefix_len, len(restored))
+                    return restored, candidate.prefix_len
+                reason = "restore_invalidated"
+                candidate = next(candidates, None)
+            if live and manager.serial_headroom(live_required):
+                if branch_point is not None:
+                    manager.promote_serial_root(branch_point)
+                restored = _restore_live_prefix(state, live, snapshot)
+                report("live", live, len(restored), replay=shared - live)
+                return restored, live
+        else:
+            reason = "rope"
+
+    release_live()
+    # Until a real prefill measures the layout, this is admission for a
+    # bounded initial chunk only. The decoder checks the full allocation later.
+    required = (
+        memory.serial_bytes(None, 0, capacity, min(chunk_size, len(tokens)))
+        if memory.has_serial_layout()
+        else 0
+    )
+    if not manager.prepare_serial_cold(required):
+        report("rejected", 0, reason="pressure")
+        raise _apc.APCAdmissionError("Insufficient memory for serial prefill")
+    report("cold", 0, reason=reason)
+    return None, 0
+
+
 from .ar import generate_step
 
 
@@ -926,7 +1154,13 @@ def stream_generate(
     # on the same chat id must not replace it; review P7). Popped here so it
     # never reaches generate_step / the model.
     session_retention = kwargs.pop("session_retention", None)
-    apc_checkpoint_on_miss_only = kwargs.pop("_apc_checkpoint_on_miss_only", False)
+    serial_apc = kwargs.pop("_serial_apc", False)
+    serial_request_id = kwargs.pop("_serial_request_id", None)
+    serial_before_user = kwargs.pop("_serial_before_user", False)
+    serial_cancelled = kwargs.pop("_serial_cancelled", None)
+    serial_prefix_limit = kwargs.pop("_serial_prefix_limit", None)
+    if serial_cancelled is not None and serial_cancelled():
+        return
     apc_manager: Optional[_apc.APCManager] = kwargs.pop("apc_manager", None)
     apc_tenant: Optional[str] = kwargs.pop("apc_tenant", None)
     image = image or None
@@ -1022,10 +1256,12 @@ def stream_generate(
 
     if apc_manager is not None:
         apc_coordinator = _apc.APCCoordinator(apc_manager, model.language_model)
-        if not apc_coordinator.enabled:
+        if not apc_coordinator.enabled or (
+            serial_apc and not apc_coordinator.is_checkpoint
+        ):
             apc_coordinator = None
             apc_manager = None
-        else:
+        elif not serial_apc:
             apc_coordinator.prepare_prefill(len(full_input_ids_list))
 
     video_timing = ()
@@ -1045,148 +1281,205 @@ def stream_generate(
                 "second_per_grid_ts": video_timing,
                 "embeddings": custom_inputs_embeds,
                 "masks": custom_mask,
+                "position_ids": kwargs.get("position_ids") if serial_apc else None,
+                "rope_deltas": kwargs.get("rope_deltas") if serial_apc else None,
+                "serial_cache_layout": (
+                    tuple(
+                        kwargs.get(key)
+                        for key in (
+                            "kv_bits",
+                            "kv_quant_scheme",
+                            "kv_group_size",
+                            "kv_key_bits",
+                            "kv_key_scheme",
+                            "kv_value_bits",
+                            "kv_value_scheme",
+                            "quantized_kv_start",
+                            "max_kv_size",
+                            "kv_prealloc_tokens",
+                        )
+                    )
+                    if serial_apc
+                    else None
+                ),
             },
             model=model,
             processor=processor,
         )
 
-    if prompt_cache_state is not None and prompt_cache_state.cache is not None:
-        prefix_len = prompt_cache_state.find_prefix_length(
-            full_input_ids_list, video_timing=video_timing
-        )
+    def apply_prefix(prefix_len, kv_cache):
+        nonlocal input_ids, pixel_values, reused_prefix_len
+        reused_prefix_len = prefix_len
+        input_ids = input_ids[:, prefix_len:]
+        pixel_values = None
+        kwargs.pop("cached_image_features", None)
+        kwargs.pop("pixel_values_videos", None)
+        kwargs["prompt_cache"] = kv_cache
 
-        # SWA Ring Buffer Corruption Guard: a RotatingKVCache that wrapped
-        # during a prior turn can't be rewound into its overwritten region.
-        # Falling back to full re-prefill is the only safe option.
-        if prefix_len > 0 and prefix_len < len(prompt_cache_state.token_ids):
-            if not _rotating_rewind_safe(prompt_cache_state.cache, prefix_len):
-                logger.debug(
-                    "SWA Ring Buffer Corruption Guard: rewind to token %d "
-                    "is in the overwritten region. Forcing full re-prefill.",
-                    prefix_len,
-                )
-                prefix_len = 0
+    maximum = (
+        int(session_retention.boundary)
+        if is_asymmetric_rendering and session_retention is not None
+        else None
+    )
+    if serial_apc and apc_coordinator is not None:
+        # The server screens out explicit masks, media and other payloads.
+        # A direct caller or an accidental media placeholder must also stay cold.
+        if (
+            apc_tenant is None
+            or apc_manager.disk is not None
+            or apc_safe_prefix_min
+            or image is not None
+            or pixel_values is not None
+            or audio is not None
+            or video is not None
+            or custom_inputs_embeds is not None
+            or custom_mask is not None
+            or video_timing
+        ):
+            apc_coordinator = None
+            if prompt_cache_state is not None:
+                prompt_cache_state.clear()
+            prompt_cache_state = None
+        else:
+            guard = min(
+                bound
+                for bound in (original_prompt_length - 1, maximum, serial_prefix_limit)
+                if bound is not None
+            )
+            capacity = max(
+                original_prompt_length
+                + max(1, kwargs.get("max_tokens", DEFAULT_MAX_TOKENS) or 1),
+                kwargs.get("kv_prealloc_tokens") or _apc._kv_prealloc_floor(),
+                kwargs.get("max_kv_size") or 0,
+                apc_manager.memory_plan.serial_capacity_floor,
+            )
+            chunk_size = kwargs.get("prefill_step_size", DEFAULT_PREFILL_STEP_SIZE)
+            chunk_size = chunk_size or original_prompt_length
+            restored, prefix_len = _select_serial_prefix(
+                apc_coordinator,
+                prompt_cache_state,
+                full_input_ids_list,
+                extra_hash=apc_extra_hash,
+                maximum=guard,
+                capacity=capacity,
+                chunk_size=chunk_size,
+                suffix_is_text_only=_apc_suffix_is_text_only,
+                prime_rope=lambda: _prime_cached_prefix_rope_state(
+                    model, input_ids, mask, kwargs
+                ),
+                request_id=serial_request_id,
+            )
+            if restored is not None:
+                apply_prefix(prefix_len, restored)
+            elif not apc_manager.memory_plan.has_serial_layout():
 
-        # Hybrid-Cache Rewind Guard: models with non-trimmable recurrent
-        # layers (GatedDeltaNet/Mamba via ArraysCache) can only rewind via a
-        # captured snapshot. Restore from the nearest snapshot and replay from
-        # there, or fall back to full re-prefill when none is available.
-        if prefix_len > 0 and prefix_len < len(prompt_cache_state.token_ids):
-            if _has_non_trimmable(prompt_cache_state.cache):
-                ring = getattr(prompt_cache_state, "snapshot_ring", None)
-                rewind_enabled = getattr(prompt_cache_state, "rewind_enabled", True)
-                snap = (
-                    ring.find_nearest(prefix_len)
-                    if (ring is not None and ring.enabled and rewind_enabled)
-                    else None
-                )
-                if snap is None:
-                    logger.warning(
-                        "Hybrid-Cache Rewind Guard: no snapshot available "
-                        "for rewind to %d (ring=%s, rewind_enabled=%s). "
-                        "Forcing full re-prefill.",
-                        prefix_len,
-                        len(ring) if ring else "none",
-                        rewind_enabled,
+                def admit_cold_cache(prompt_cache, offset, floor):
+                    memory = apc_manager.memory_plan
+                    memory.observe_cache(prompt_cache, offset)
+                    memory.serial_capacity_floor = max(
+                        memory.serial_capacity_floor, floor
                     )
-                    prefix_len = 0
-                else:
-                    _restore_deltanet_state(prompt_cache_state.cache, snap.states)
-                    logger.warning(
-                        "DeltaNet snapshot rewind: restored from offset %d, "
-                        "replaying %d tokens to reach prefix %d.",
-                        snap.offset,
-                        prefix_len - snap.offset,
-                        prefix_len,
+                    if not memory.has_serial_layout():
+                        raise _apc.APCAdmissionError(
+                            "Could not measure the serial prompt cache layout"
+                        )
+                    required = memory.serial_bytes(
+                        prompt_cache,
+                        offset,
+                        max(capacity, floor),
+                        min(
+                            chunk_size,
+                            DEFAULT_PREFILL_STEP_SIZE,
+                            original_prompt_length,
+                        ),
+                        live=True,
                     )
-                    # Treat the snapshot offset as the new prefix point; the
-                    # trim+prefill below advances both KV and DeltaNet state
-                    # from the restored snapshot.
-                    prefix_len = snap.offset
-                    # Fork: the ring/cache own restored state; do not pin this
-                    # snapshot if media or RoPE checks reject reuse below.
-                    del snap
+                    if not apc_manager.prepare_serial_cold(required):
+                        raise _apc.APCAdmissionError(
+                            "Insufficient memory for the measured serial prompt cache"
+                        )
 
-        if prefix_len > 0 and prefix_len < input_ids.shape[1]:
-            if _apc_suffix_is_text_only(prefix_len) and _prime_cached_prefix_rope_state(
-                model, input_ids, mask, kwargs
-            ):
-                reused_prefix_len = prefix_len
-                # Trim to only new tokens
-                input_ids = input_ids[:, prefix_len:]
-                # Only skip vision if the new (trimmed) tokens carry no image
-                # tokens — otherwise the trimmed prefill still needs them.
-                image_token_id = getattr(
-                    model.config, "image_token_id", None
-                ) or getattr(model.config, "image_token_index", None)
-                new_ids = input_ids.flatten().tolist()
-                has_image_in_new = (
-                    image_token_id is not None and image_token_id in new_ids
-                )
-                if not has_image_in_new:
-                    pixel_values = None
-                    kwargs.pop("cached_image_features", None)
-                    kwargs.pop("pixel_values_videos", None)
-                # Reuse the saved KV cache (recursively trimmed to prefix_len;
-                # handles hybrid/rotating/quantized layouts correctly, unlike a
-                # blind physical slice).
-                kv_cache = prompt_cache_state.cache
-                for c in kv_cache:
-                    _trim_cache(c, prefix_len)
-                kwargs["prompt_cache"] = kv_cache
+                def check_whole_prefill(shape, prompt_cache, *, measured=False):
+                    workspace, native_stage = _serial_whole_prefill_bytes(
+                        model, shape, len(prompt_cache)
+                    )
+                    if measured:
+                        components = cache_memory_components(prompt_cache, shape[1])
+                        if not components or not all(
+                            c.source_bytes for c in components
+                        ):
+                            raise _apc.APCAdmissionError(
+                                "Could not measure the serial prompt cache layout"
+                            )
+                        native_stage = max(
+                            native_stage, 2 * sum(c.source_bytes for c in components)
+                        )
+                    if not apc_manager.prepare_serial_cold(workspace + native_stage):
+                        raise _apc.APCAdmissionError(
+                            "Insufficient memory for whole-input serial prefill"
+                        )
 
-    # Fork: discard an unusable session cache before APC materialization or
-    # fresh full-cap allocation; retaining it until update doubles residency.
-    if prompt_cache_state is not None and reused_prefix_len == 0:
-        prompt_cache_state.clear()
-
-    # APC is a fallback when the per-chat prefix did not match.
-    if apc_manager is not None and reused_prefix_len == 0:
-        plan = apc_coordinator.lookup(
+                kwargs["_serial_prefill_admission"] = admit_cold_cache
+                kwargs["_serial_whole_prefill_check"] = check_whole_prefill
+            if prompt_cache_state is not None:
+                prompt_cache_state.serial_apc_hash = apc_extra_hash
+    elif serial_apc:
+        if prompt_cache_state is not None:
+            prompt_cache_state.clear()
+        prompt_cache_state = None
+    else:
+        prefix_len, snapshot, _ = _probe_live_prefix(
+            prompt_cache_state,
             full_input_ids_list,
-            extra_hash=apc_extra_hash,
-            safe_lookup_min=apc_safe_prefix_lookup_min,
+            video_timing=video_timing,
+            maximum=None,
             suffix_is_text_only=_apc_suffix_is_text_only,
-            prefix_has_media=_apc_prefix_has_media_tokens,
-            # Fork: leave the per-chat retirement boundary reachable after
-            # restoring a shared checkpoint; its recurrent state cannot rewind.
-            max_prefix_tokens=(
-                int(session_retention.boundary)
-                if is_asymmetric_rendering and session_retention is not None
-                else None
-            ),
         )
-        if plan is not None:
-            plen = plan["prefix_len"]
-            warm_cache = plan.get("warm_cache")
-            matched_blocks = plan.get("matched_blocks") or []
-            primed = _prime_cached_prefix_rope_state(model, input_ids, mask, kwargs)
-            if primed:
-                reused_prefix_len = plen
-                input_ids = input_ids[:, plen:]
-                pixel_values = None
-                kwargs.pop("pixel_values_videos", None)
-                kwargs.pop("cached_image_features", None)
-                apc_blocks_in_use = matched_blocks
-                _quant_policy = kv_quant_from_legacy(
-                    kwargs.get("kv_bits"),
-                    kwargs.get("kv_quant_scheme"),
-                    kwargs.get("kv_group_size", 64),
-                    kwargs.get("kv_key_bits"),
-                    kwargs.get("kv_value_bits"),
-                    kwargs.get("kv_key_scheme"),
-                    kwargs.get("kv_value_scheme"),
-                )
-                _quant_cfg = (
-                    _quant_policy.to_config() if _quant_policy is not None else None
-                )
-                kwargs["prompt_cache"] = apc_coordinator.materialize_single(
-                    plan,
-                    min_capacity_tokens=plen + input_ids.shape[1] + 1,
-                    kv_quant_config=_quant_cfg,
-                )
-            elif warm_cache is None and matched_blocks:
-                apc_coordinator.release_hit(plan)
+        if prefix_len and _prime_cached_prefix_rope_state(
+            model, input_ids, mask, kwargs
+        ):
+            apply_prefix(
+                prefix_len,
+                _restore_live_prefix(prompt_cache_state, prefix_len, snapshot),
+            )
+        del snapshot
+        if prompt_cache_state is not None and not reused_prefix_len:
+            prompt_cache_state.clear()
+
+        if apc_coordinator is not None and not reused_prefix_len:
+            plan = apc_coordinator.lookup(
+                full_input_ids_list,
+                extra_hash=apc_extra_hash,
+                safe_lookup_min=apc_safe_prefix_lookup_min,
+                suffix_is_text_only=_apc_suffix_is_text_only,
+                prefix_has_media=_apc_prefix_has_media_tokens,
+                max_prefix_tokens=maximum,
+            )
+            if plan is not None:
+                try:
+                    if _prime_cached_prefix_rope_state(model, input_ids, mask, kwargs):
+                        quant_policy = kv_quant_from_legacy(
+                            kwargs.get("kv_bits"),
+                            kwargs.get("kv_quant_scheme"),
+                            kwargs.get("kv_group_size", 64),
+                            kwargs.get("kv_key_bits"),
+                            kwargs.get("kv_value_bits"),
+                            kwargs.get("kv_key_scheme"),
+                            kwargs.get("kv_value_scheme"),
+                        )
+                        restored = apc_coordinator.materialize_single(
+                            plan,
+                            min_capacity_tokens=original_prompt_length + 1,
+                            kv_quant_config=(
+                                quant_policy.to_config() if quant_policy else None
+                            ),
+                        )
+                        if restored is not None:
+                            apply_prefix(plan["prefix_len"], restored)
+                            apc_blocks_in_use = plan.get("matched_blocks") or []
+                finally:
+                    if not apc_blocks_in_use:
+                        apc_coordinator.release_hit(plan)
 
     if prompt_cache_state is not None:
         logger.info(
@@ -1272,6 +1565,22 @@ def stream_generate(
             max_kv_size=kwargs.get("max_kv_size", None),
         )
     tracked_cache = kwargs["prompt_cache"]
+    if "_serial_prefill_admission" in kwargs:
+        # Every reserved row of ordinary KV consumes at least one byte.
+        # Reject an impossible declared floor before the measured first chunk.
+        configured_floor = kwargs.get("kv_prealloc_tokens") or 0
+        minimum_bytes = max(
+            (
+                configured_floor or (getattr(entry, "prealloc_tokens", 0) or 0)
+                for entry in tracked_cache
+                if isinstance(entry, cache.KVCache)
+            ),
+            default=0,
+        )
+        if minimum_bytes and not apc_manager.prepare_serial_cold(minimum_bytes):
+            raise _apc.APCAdmissionError(
+                "Insufficient memory for the serial cache capacity floor"
+            )
 
     total_prompt_tokens = reused_prefix_len + input_ids.size
 
@@ -1319,18 +1628,11 @@ def stream_generate(
         exact_checkpoint_len = None
         exact_checkpoint_lengths = []
         exact_checkpoint = None
-        if (
-            apc_coordinator is not None
-            and apc_coordinator.is_checkpoint
-            # Fork: a hit does not need another shared checkpoint. In the
-            # two-entry LRU, later conversation tails would evict the useful
-            # intermediate template prefix.
-            and (not apc_checkpoint_on_miss_only or reused_prefix_len == 0)
-        ):
+        if apc_coordinator is not None and apc_coordinator.is_checkpoint:
             checkpoint_options = {}
             if (
-                apc_checkpoint_on_miss_only
-                and os.environ.get("MLX_VLM_SERIAL_TEXT_APC_BEFORE_USER") == "1"
+                serial_apc
+                and serial_before_user
                 and isinstance(prompt, str)
                 and sum(marker in prompt for marker in USER_TURN_OPEN_MARKERS) == 1
             ):
@@ -1346,26 +1648,59 @@ def stream_generate(
                         anchor = None
                 if anchor is not None:
                     checkpoint_options["stable_prefix_len"] = anchor
+            checkpoints = apc_coordinator.checkpoint_lengths(
+                full_input_ids_list,
+                multimodal_token_ids,
+                extra_hash=apc_extra_hash,
+                **checkpoint_options,
+            )
+            if serial_apc:
+                if serial_prefix_limit is not None:
+                    checkpoints = sorted(
+                        {min(n, serial_prefix_limit) for n in checkpoints}
+                    )
+                if apc_manager.has_serial_root(
+                    full_input_ids_list, extra_hash=apc_extra_hash
+                ):
+                    checkpoints = checkpoints[-1:]
+                checkpoints = [
+                    n for n in checkpoints if n >= apc_manager.exact_cache_min_tokens
+                ]
             exact_checkpoint_lengths = [
-                n - reused_prefix_len
-                for n in apc_coordinator.checkpoint_lengths(
-                    full_input_ids_list,
-                    multimodal_token_ids,
-                    extra_hash=apc_extra_hash,
-                    **checkpoint_options,
-                )
-                if n > reused_prefix_len
+                n - reused_prefix_len for n in checkpoints if n > reused_prefix_len
             ]
             if exact_checkpoint_lengths:
                 exact_checkpoint_len = exact_checkpoint_lengths[-1]
 
             def exact_checkpoint(prefix_len: int, prompt_cache: List[Any]) -> None:
-                apc_coordinator.store_checkpoint(
-                    full_input_ids_list[: reused_prefix_len + prefix_len],
+                boundary = reused_prefix_len + prefix_len
+                if serial_apc and (
+                    (serial_cancelled is not None and serial_cancelled())
+                    or _apc.serial_cache_boundary(prompt_cache) != boundary
+                ):
+                    return
+                options = (
+                    {"serial_root": boundary == checkpoints[0]} if serial_apc else {}
+                )
+                stored = apc_coordinator.store_checkpoint(
+                    full_input_ids_list[:boundary],
                     prompt_cache,
                     extra_hash=apc_extra_hash,
+                    **options,
                 )
+                if serial_apc:
+                    print(
+                        f"SABLE_APC request={serial_request_id} store={int(stored)} "
+                        f"boundary={boundary} layers={len(prompt_cache)} phase=prefill",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
+        if serial_cancelled is not None:
+            kwargs["_serial_decode_cancelled"] = serial_cancelled
+        if serial_apc and reused_prefix_len:
+            # Fork: identify the warm serial phase without inferring it from policy.
+            kwargs["_serial_apc_warm_start"] = True
         gen = generate_step(
             input_ids,
             model,
@@ -1386,6 +1721,10 @@ def stream_generate(
         # boundary (fallback when the mid-prefill anchor wasn't reached).
         rotating_snapshots: List[Any] = []
         for n, (token, logprobs) in enumerate(gen):
+            if serial_cancelled is not None and serial_cancelled():
+                if prompt_cache_state is not None:
+                    prompt_cache_state.clear()
+                return
             if n == 0:
                 prompt_time = time.perf_counter() - tic
                 prompt_tps = total_prompt_tokens / prompt_time
@@ -1471,6 +1810,10 @@ def stream_generate(
             )
             return
 
+        if serial_cancelled is not None and serial_cancelled():
+            if prompt_cache_state is not None:
+                prompt_cache_state.clear()
+            return
         detokenizer.finalize()
         yield GenerationResult(
             text=detokenizer.last_segment,
@@ -1528,6 +1871,16 @@ def stream_generate(
         #
         # SYMMETRIC (e.g. Qwen 3.x official, Gemma 3, Llama): persist the FULL
         # end-of-asst state; the next request's prefix-match extends naturally.
+        serial_consumed = _apc.serial_cache_boundary(tracked_cache) if serial_apc else 0
+        if serial_apc and apc_coordinator is not None and serial_consumed:
+            apc_manager.memory_plan.observe_cache(tracked_cache, serial_consumed)
+        if prompt_cache_state is not None and (
+            (serial_cancelled is not None and serial_cancelled())
+            or serial_prefix_limit is not None
+        ):
+            # No writable state derived from request-local evidence survives.
+            prompt_cache_state.clear()
+            prompt_cache_state = None
         if prompt_cache_state is not None:
             prefill_len = len(full_input_ids_list)
             retain_boundary = (
@@ -1687,10 +2040,62 @@ def stream_generate(
                         len(rotating_snapshots),
                     )
             else:
-                # Symmetric: persist full end-of-asst state.
-                prompt_cache_state.update(
-                    all_ids, tracked_cache, video_timing=video_timing
+                # The serial slot's label must describe consumed target state,
+                # even if the sampler yielded more tokens than it ingested.
+                consumed = serial_consumed if serial_apc else len(all_ids)
+                if original_prompt_length <= consumed <= len(all_ids):
+                    prompt_cache_state.update(
+                        all_ids[:consumed], tracked_cache, video_timing=video_timing
+                    )
+                else:
+                    prompt_cache_state.clear()
+
+        if (
+            serial_apc
+            and apc_coordinator is not None
+            and prompt_cache_state is not None
+        ):
+            retained = prompt_cache_state.token_ids or []
+            consumed = _apc.serial_cache_boundary(prompt_cache_state.cache or [])
+            if len(retained) != consumed:
+                prompt_cache_state.clear()
+                retained, consumed = [], 0
+            # An advancing canonical history can make a reusable anchor even
+            # when the warm suffix was too short for an intermediate capture.
+            guarded = apc_coordinator.checkpoint_len(
+                full_input_ids_list, multimodal_token_ids
+            )
+            if (
+                reused_prefix_len > 0
+                and len(retained) == consumed
+                and consumed > original_prompt_length
+                and (is_asymmetric_rendering or not exact_checkpoint_lengths)
+                and not (
+                    guarded > 0
+                    and apc_manager.has_serial_exact(
+                        full_input_ids_list[:guarded], extra_hash=apc_extra_hash
+                    )
                 )
+            ):
+                stored = apc_coordinator.store_checkpoint(
+                    retained,
+                    prompt_cache_state.cache,
+                    extra_hash=apc_extra_hash,
+                    serial_root=False,
+                )
+                print(
+                    f"SABLE_APC request={serial_request_id} store={int(stored)} "
+                    f"boundary={consumed} layers={len(prompt_cache_state.cache)} phase=retire",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            print(
+                f"SABLE_APC request={serial_request_id} sampled_tokens={len(generated_tokens)} "
+                f"consumed_tokens={serial_consumed} retained_tokens={consumed} "
+                f"prompt_tokens={original_prompt_length}",
+                file=sys.stderr,
+                flush=True,
+            )
 
         # Cleanup after generation
         mx.clear_cache()

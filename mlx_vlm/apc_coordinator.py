@@ -31,6 +31,7 @@ class PrefillMemoryPlan:
         self.prefix_lengths: List[int] = []
         self.chunk_size: Optional[int] = None
         self.extra_reserve_bytes = 0
+        self.serial_capacity_floor = 0
 
     def prepare(
         self, lengths, *, chunk_size=None, prefix_lengths=None, extra_reserve_bytes=0
@@ -96,6 +97,44 @@ class PrefillMemoryPlan:
                 if k.shape[2]
             ),
             live_bytes=live_bytes,
+        )
+
+    # Fork: estimate the live footprint and transient append/replay workspace
+    # from shape metadata. An owned cache gets credit only for its own buffers.
+    def has_serial_layout(self):
+        return bool(self.components) and all(c.source_bytes for c in self.components)
+
+    def serial_bytes(
+        self,
+        prompt_cache,
+        token_count,
+        capacity,
+        chunk_size,
+        *,
+        live=False,
+        restoring=False,
+    ):
+        components = (
+            cache_memory_components(prompt_cache, token_count)
+            if prompt_cache is not None
+            else self.components
+        )
+        required = 0
+        for component in components:
+            footprint = component.footprint(capacity, chunk_size)
+            if not live or footprint > component.source_bytes:
+                required += footprint
+            required += component.footprint(chunk_size)
+            if restoring:
+                # Packed restore can temporarily own compact detached staging
+                # alongside the destination floor.
+                required += component.source_bytes
+        return required
+
+    def serial_snapshot_bytes(self, prompt_cache, token_count):
+        return sum(
+            c.footprint(token_count) if c.window_size is None else c.source_bytes
+            for c in cache_memory_components(prompt_cache, token_count)
         )
 
     def restore_bytes(self, prompt_cache, token_count, capacity) -> int:
@@ -209,6 +248,33 @@ class APCCoordinator:
         if hit is not None:
             hit["cache_plan"] = self.plan
         return hit
+
+    # Fork: the serial worker compares candidate metadata with its live boundary.
+    def probe_serial_exact(
+        self, token_ids, *, extra_hash, max_prefix_tokens, capacity, chunk_size
+    ):
+        return self.manager.probe_serial_exact(
+            token_ids,
+            extra_hash=extra_hash,
+            max_prefix_tokens=max_prefix_tokens,
+            capacity=capacity,
+            chunk_size=chunk_size,
+        )
+
+    def restore_serial_exact(
+        self,
+        candidate,
+        token_ids,
+        *,
+        extra_hash,
+        capacity,
+    ):
+        return self.manager.restore_serial_exact(
+            candidate,
+            token_ids,
+            extra_hash=extra_hash,
+            capacity=capacity,
+        )
 
     def checkpoint_len(
         self, token_ids: Sequence[int], media_token_ids: set[int]
@@ -378,6 +444,7 @@ class APCCoordinator:
         *,
         extra_hash: int = 0,
         batch_idx: Optional[int] = None,
+        serial_root: Optional[bool] = None,
     ) -> bool:
         if not self.enabled or not self.is_checkpoint:
             return False
@@ -392,6 +459,12 @@ class APCCoordinator:
         # Fork: the serial caller already owns a single row. KVCache.extract
         # would erase the native16 cache type and materialize an extra copy.
         from .models.cache import PreallocKVCache
+
+        if serial_root is not None:
+            self.manager.memory_plan.observe_cache(prompt_cache, len(token_ids))
+            return self.manager.store_exact_cache(
+                token_ids, prompt_cache, extra_hash=extra_hash, serial_root=serial_root
+            )
 
         snapshot = prompt_cache
         native_serial = batch_idx is None and any(

@@ -641,40 +641,6 @@ class TestComputeTurnHashes:
         assert a != b
 
 
-class TestHashAssistantTurn:
-    def test_extends_chain(self):
-        prior = srv._compute_turn_hashes([_make_msg("user", "hi")])
-        asst_hash = srv._hash_assistant_turn(prior[-1], "hello", None)
-        assert asst_hash != prior[-1]
-        assert len(asst_hash) == 64
-
-    def test_matches_request_recomputed_chain(self):
-        # Server pre-computes h[k] for an assistant message it just
-        # generated; if the next request echoes that assistant verbatim,
-        # the request-side _compute_turn_hashes must reproduce h[k]
-        # identically. This is the "no extra prefill on multi-turn"
-        # invariant that makes the whole design pay off.
-        msgs = [_make_msg("user", "hi")]
-        prior = srv._compute_turn_hashes(msgs)
-        asst_hash = srv._hash_assistant_turn(prior[-1], "hello", None)
-
-        echoed = msgs + [_make_msg("assistant", "hello")]
-        recomputed = srv._compute_turn_hashes(echoed)
-        assert recomputed[0] == prior[0]
-        assert recomputed[1] == asst_hash
-
-    def test_tool_calls_included(self):
-        prior = srv._compute_turn_hashes([_make_msg("user", "do x")])
-        a = srv._hash_assistant_turn(prior[-1], None, [{"id": "1", "f": "x"}])
-        b = srv._hash_assistant_turn(prior[-1], None, [{"id": "2", "f": "x"}])
-        assert a != b
-
-    def test_empty_prev_hash_handled(self):
-        # If somehow called with no prior chain (defensive), shouldn't crash.
-        h = srv._hash_assistant_turn("", "hi", None)
-        assert len(h) == 64
-
-
 class TestFindSessionByHashPrefix:
     def test_empty_pool_returns_none(self):
         assert srv._find_session_by_hash_prefix(["a", "b"]) == (None, 0)
@@ -722,7 +688,7 @@ class TestFindSessionByHashPrefix:
         assert sid is None and n == 0
 
 
-class TestSyncAndAppendHashHelpers:
+class TestSyncHashHelpers:
     def test_sync_replaces_chain(self):
         srv.get_or_create_prompt_cache_state("S1")
         srv._sync_session_hashes("S1", ["a", "b"])
@@ -732,15 +698,6 @@ class TestSyncAndAppendHashHelpers:
     def test_sync_no_op_for_unknown_session(self):
         # Should not crash if session was evicted between resolve and sync.
         srv._sync_session_hashes("never-existed", ["a", "b"])
-
-    def test_append_extends_chain(self):
-        srv.get_or_create_prompt_cache_state("S1")
-        srv._sync_session_hashes("S1", ["a", "b"])
-        srv._append_session_assistant_hash("S1", "c")
-        assert srv._session_caches["S1"]["turn_hashes"] == ["a", "b", "c"]
-
-    def test_append_no_op_for_unknown_session(self):
-        srv._append_session_assistant_hash("never-existed", "c")
 
     def test_sync_updates_last_used(self):
         srv.get_or_create_prompt_cache_state("S1")

@@ -205,13 +205,11 @@ from .schemas import (  # Fork: adds the fork's Completion* legacy-endpoint mode
     VLMRequest,
 )
 from .session_manager import (  # Fork: the whole session manager is fork-only
-    _append_session_assistant_hash,
     _canonical_message,
     _compute_turn_hashes,
     _env_choice,
     _env_int,
     _find_session_by_hash_prefix,
-    _hash_assistant_turn,
     _resolve_chat_id,
     _resolve_session,
     _sync_session_hashes,

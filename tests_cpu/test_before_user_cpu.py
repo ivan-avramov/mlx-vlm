@@ -5,7 +5,6 @@ import logging
 import os
 import sys
 from contextlib import nullcontext
-from queue import Queue
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
@@ -48,6 +47,11 @@ def test_serial_dispatch_selects_restorable_checkpoints(
     manager._exact_cache_max = 2
     manager.block_size = 4
     manager.checkpoint_prefix_length = lambda *a, **kw: learned
+    manager.has_serial_root = lambda *a, **kw: False
+    manager.memory_plan = SimpleNamespace(
+        has_serial_layout=lambda: False, serial_capacity_floor=0
+    )
+    manager.prepare_serial_cold = lambda *_: True
     if not eligible:
         manager.disk = object()
 
@@ -60,6 +64,7 @@ def test_serial_dispatch_selects_restorable_checkpoints(
                 "adjust_prefix_to_text_suffix_boundary",
                 "media_safe_prefix_min",
                 "media_token_spans",
+                "serial_cache_boundary",
             ],
         ),
         APC,
@@ -79,10 +84,16 @@ def test_serial_dispatch_selects_restorable_checkpoints(
         is_checkpoint=True,
         prepare_prefill=lambda *_: None,
         lookup=lambda *a, **kw: None,
+        probe_serial_exact=lambda *a, **kw: [],
     )
     coord.checkpoint_len = lambda *a: apc.checkpoint_len(coord, *a)
     coord.checkpoint_lengths = lambda *a, **kw: apc.checkpoint_lengths(coord, *a, **kw)
-    coord.store_checkpoint = lambda ids, cache, **kw: resident.append(tuple(ids))
+
+    def store_checkpoint(ids, cache, **kwargs):
+        resident.append(tuple(ids))
+        return True
+
+    coord.store_checkpoint = store_checkpoint
     apc.APCCoordinator = lambda *_: coord
     apc.multimodal_token_ids_from_config = lambda _: set()
     apc.video_timing_key = lambda _: ()
@@ -92,7 +103,13 @@ def test_serial_dispatch_selects_restorable_checkpoints(
     dispatch = sys.modules["sable_cpu.generate"]
     path = PKG / "generate/dispatch.py"
     dispatch.on_generation_stream = lambda fn: fn
-    bind(dispatch, selected(path, ["stream_generate"]), path)
+    bind(
+        dispatch,
+        selected(
+            path, ["_probe_live_prefix", "_select_serial_prefix", "stream_generate"]
+        ),
+        path,
+    )
     qwen = "<|im_start|>user\n"
     phi = "<|user|>\n"
     if anchor == "mixed":
@@ -159,9 +176,12 @@ def test_serial_dispatch_selects_restorable_checkpoints(
     dispatch.wired_limit = lambda *a: nullcontext()
     dispatch.make_streaming_detokenizer = lambda *_: None
     dispatch.DEFAULT_THINKING_START_TOKEN = dispatch.DEFAULT_THINKING_END_TOKEN = ""
-    dispatch._apc, dispatch.os = apc, os
+    dispatch._apc, dispatch.os, dispatch.sys = apc, os, sys
+    dispatch.DEFAULT_MAX_TOKENS = dispatch.DEFAULT_PREFILL_STEP_SIZE = 32
     dispatch.logger = SimpleNamespace(info=lambda *a: None)
-    dispatch.cache = SimpleNamespace(make_prompt_cache=lambda *a, **kw: [])
+    dispatch.cache = SimpleNamespace(
+        make_prompt_cache=lambda *a, **kw: [], KVCache=modules.cache.KVCache
+    )
 
     # Capture the callback contract immediately before tensor prefill.
     class PrefillReached(Exception):
@@ -169,25 +189,16 @@ def test_serial_dispatch_selects_restorable_checkpoints(
 
     def prefill(*args, **kwargs):
         for length in kwargs["prompt_cache_checkpoint_lengths"]:
-            kwargs["prompt_cache_checkpoint"](length, [])
+            kwargs["prompt_cache_checkpoint"](length, [SimpleNamespace(offset=length)])
         raise PrefillReached()
 
     dispatch.generate_step = prefill
     modules.gen.logger = SimpleNamespace(error=lambda *a, **kw: None)
-    q = Queue()
-    state = SimpleNamespace(cache=None, clear=lambda: None)
-    modules.gen._process_cached_request(
-        host,
-        q,
-        rendered,
-        [],
-        req.args,
-        64,
-        state,
-        apc_manager=modules.gen._serial_text_apc(host, req),
-    )
-    q.get_nowait()
-    error = q.get_nowait()
+    host.serial_before_user = host._serial_before_user_configured()
+    req.prompt, req.prompt_tokens = rendered, 64
+    modules.gen._process_serial_request(host, req)
+    assert isinstance(req.rqueue.get_nowait(), modules.gen.KeepAlive)
+    error = req.rqueue.get_nowait()
     assert isinstance(error, PrefillReached), repr(error)
     assert [len(tokens) for tokens in resident] == expected
     if anchor == 52 and eligible and learned in (0, 33):

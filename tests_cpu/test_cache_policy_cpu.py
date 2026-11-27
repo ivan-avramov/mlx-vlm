@@ -23,27 +23,21 @@ def source_root():
 
 
 @pytest.mark.parametrize(
-    "miss_only,hit,primed,expect_checkpoint,skipped",
-    [
-        (None, True, True, True, 3),
-        (True, True, True, False, 3),
-        (None, False, True, True, 0),
-        (True, False, True, True, 0),
-        (True, True, False, True, 0),
-    ],
+    "hit,primed,skipped",
+    [(True, True, 3), (False, True, 0), (True, False, 0)],
 )
 def test_effective_prefix_and_checkpoint_policy(
-    miss_only, hit, primed, expect_checkpoint, skipped, caplog, monkeypatch
+    hit, primed, skipped, caplog, monkeypatch
 ):
     monkeypatch.delenv("MLX_VLM_SERIAL_TEXT_APC_BEFORE_USER", raising=False)
     path = source_root() / "mlx_vlm/generate/dispatch.py"
-    stream = next(
+    nodes = [
         n
         for n in ast.parse(path.read_text()).body
-        if getattr(n, "name", None) == "stream_generate"
-    )
+        if getattr(n, "name", None) in ("_probe_live_prefix", "stream_generate")
+    ]
     source = ast.Module(
-        [ast.ImportFrom("__future__", [ast.alias("annotations")], 0), stream], []
+        [ast.ImportFrom("__future__", [ast.alias("annotations")], 0), *nodes], []
     )
     tokens = [10, 20, 30, 40, 50, 60]
     state = SimpleNamespace(cache=None, clear=Mock())
@@ -53,6 +47,7 @@ def test_effective_prefix_and_checkpoint_policy(
         prepare_prefill=Mock(),
         lookup=Mock(return_value={"prefix_len": 3, "warm_cache": [1]} if hit else None),
         materialize_single=Mock(return_value=[1]),
+        release_hit=Mock(),
         checkpoint_lengths=Mock(return_value=[4]),
         store_checkpoint=Mock(),
     )
@@ -71,15 +66,12 @@ def test_effective_prefix_and_checkpoint_policy(
     def decode(ids, *args, **kwargs):
         assert ids.tolist() == [tokens[skipped:]]
         cb = kwargs["prompt_cache_checkpoint"]
-        assert callable(cb) == expect_checkpoint
-        assert kwargs["prompt_cache_checkpoint_lengths"] == (
-            [4 - skipped] if expect_checkpoint else []
+        assert callable(cb)
+        assert kwargs["prompt_cache_checkpoint_lengths"] == [4 - skipped]
+        cb(4 - skipped, ["checkpoint"])
+        coord.store_checkpoint.assert_called_once_with(
+            tokens[:4], ["checkpoint"], extra_hash=17
         )
-        if cb:
-            cb(4 - skipped, ["checkpoint"])
-            coord.store_checkpoint.assert_called_once_with(
-                tokens[:4], ["checkpoint"], extra_hash=17
-            )
         raise AtDecoder
 
     env = dict(
@@ -102,8 +94,6 @@ def test_effective_prefix_and_checkpoint_policy(
     )
     exec(compile(ast.fix_missing_locations(source), str(path), "exec"), env)
     kwargs = {"prompt_cache_state": state, "apc_manager": object()}
-    if miss_only is not None:
-        kwargs["_apc_checkpoint_on_miss_only"] = miss_only
     model = SimpleNamespace(config=SimpleNamespace(), language_model=object())
     with (
         caplog.at_level(logging.INFO, logger="cpu_worker_dispatch"),

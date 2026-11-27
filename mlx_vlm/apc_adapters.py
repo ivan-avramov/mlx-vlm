@@ -151,9 +151,19 @@ class CheckpointAdapter:
             fallback=True,
         )
 
-    def capture(self, cache: Any, prefix_len: int) -> Optional[StateFragment]:
+    def capture(
+        self, cache: Any, prefix_len: int, *, compact: bool = False
+    ) -> Optional[StateFragment]:
         if not _is_snapshotable(cache):
             return None
+        # Fork: copy packed TurboQuant rows without re-allocating the live floor.
+        if compact:
+            from .turboquant import TurboQuantKVCache
+
+            if type(cache) is TurboQuantKVCache:
+                return StateFragment(
+                    payload=_snapshot_tree(cache.prefix_cache_snapshot(compact=True))
+                )
         snap = getattr(cache, "prefix_cache_snapshot", None)
         raw = (
             snap()
@@ -444,10 +454,13 @@ def _state_clone(c, eval_targets, min_capacity_tokens):
     return out
 
 
-def _snapshot_contract_clone(c, eval_targets, min_capacity_tokens):
+def _snapshot_contract_clone(c, eval_targets, min_capacity_tokens, *, compact=False):
     """Clone a cache that explicitly implements the snapshot protocol."""
+    # Fork: Preserve codec and occupied rows for packed checkpoints.
     adapter = CheckpointAdapter()
-    fragment = adapter.capture(c, prefix_len=int(getattr(c, "offset", 0) or 0))
+    fragment = adapter.capture(
+        c, prefix_len=int(getattr(c, "offset", 0) or 0), compact=compact
+    )
     if fragment is None:
         return None
     _eval_tree(fragment.payload, eval_targets)
@@ -464,7 +477,7 @@ def _snapshot_contract_clone(c, eval_targets, min_capacity_tokens):
     return out
 
 
-def clone_cache_entry(c, *, min_capacity_tokens, eval_targets):
+def clone_cache_entry(c, *, min_capacity_tokens, eval_targets, compact=False):
     from .models import cache as lm
 
     if type(c) is lm.PreallocKVCache:
@@ -511,11 +524,15 @@ def clone_cache_entry(c, *, min_capacity_tokens, eval_targets):
             c.extract(0),
             min_capacity_tokens=min_capacity_tokens,
             eval_targets=eval_targets,
+            compact=compact,
         )
     if isinstance(c, lm.CacheList):
         subs = [
             clone_cache_entry(
-                s, min_capacity_tokens=min_capacity_tokens, eval_targets=eval_targets
+                s,
+                min_capacity_tokens=min_capacity_tokens,
+                eval_targets=eval_targets,
+                compact=compact,
             )
             for s in c.caches
         ]
@@ -523,7 +540,10 @@ def clone_cache_entry(c, *, min_capacity_tokens, eval_targets):
     if isinstance(c, tuple):
         subs = [
             clone_cache_entry(
-                s, min_capacity_tokens=min_capacity_tokens, eval_targets=eval_targets
+                s,
+                min_capacity_tokens=min_capacity_tokens,
+                eval_targets=eval_targets,
+                compact=compact,
             )
             for s in c
         ]
@@ -532,7 +552,9 @@ def clone_cache_entry(c, *, min_capacity_tokens, eval_targets):
     # float-K/V fallback. Quantized caches use this to preserve their packed
     # representation end to end.
     if _has_explicit_snapshot_contract(c):
-        return _snapshot_contract_clone(c, eval_targets, min_capacity_tokens)
+        return _snapshot_contract_clone(
+            c, eval_targets, min_capacity_tokens, compact=compact
+        )
     if hasattr(c, "dequantize_for_apc"):
         dk, dv = c.dequantize_for_apc()
         if dk is None or dv is None:

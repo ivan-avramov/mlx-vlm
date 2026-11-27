@@ -3,6 +3,7 @@ import gc
 import json  # Fork: --generation-defaults JSON payload (see get_server_generation_defaults)
 import logging
 import os
+import secrets  # Fork: independent default seed for each sampled serial request.
 import sys  # Fork: M34 startup evidence must reach worker stderr.
 import time
 from collections import deque
@@ -67,6 +68,7 @@ from ..tokenizer_utils import _ServerTokenStreamer, make_streaming_detokenizer
 from ..utils import ThinkingBudgetCriteria, load, prepare_inputs, resolve_eos_token_ids
 from ..vision_cache import processed_image_key
 from .runtime import runtime
+from .session_manager import _new_prompt_cache_state  # Fork: live rewind configuration.
 from .sessions import DecodeProgress, InferenceSession
 
 # Fork: MLX_VLM_LOG_NAME (5e9b9503) so an embedding host can re-root the logger
@@ -1113,6 +1115,11 @@ class GenerationArguments:
     # Internal rendered boundary, never accepted as an unchecked token offset.
     cache_prefix: Optional[str] = None
     cache_checkpoint_len: int = 0
+    # Fork: only the ordinary chat endpoint opts into the worker's serial plan.
+    serial_prefix: bool = False
+    serial_request_id: Optional[str] = None
+    serial_request_local: bool = False
+    serial_cancel: Optional[Event] = None
     emit_prompt_progress: bool = False
 
     def __post_init__(self):
@@ -1272,6 +1279,8 @@ class QueuedGenerationRequest:
     # Fork (P369 round-6 F23): per-request asymmetric-rendering flag.
     is_asymmetric_rendering: Optional[bool] = None
     session: Optional[InferenceSession] = None
+    # Fork: the request owns cancellation from admission through consumption.
+    serial_cancel: Optional[Event] = None
 
 
 @dataclass
@@ -1457,11 +1466,23 @@ class _TokenIterator:
     blocked in __next__ waiting for the next token.
     """
 
-    def __init__(self, rqueue, uid, cancel_fn, queue_timeout):
+    def __init__(
+        self,
+        rqueue,
+        uid,
+        cancel_fn,
+        queue_timeout,
+        *,
+        serial_cancel=None,
+        worker_alive=None,
+    ):
         self._rqueue = rqueue
         self._uid = uid
         self._cancel_fn = cancel_fn
         self._queue_timeout = queue_timeout
+        self._serial_cancel = serial_cancel
+        self._worker_alive = worker_alive
+        self._started = serial_cancel is None
         self._ended = False
         self._closed = False
         self._lock = Lock()
@@ -1472,10 +1493,34 @@ class _TokenIterator:
     def __next__(self):
         if self._ended:
             raise StopIteration
+        deadline = None
         while True:
+            timeout = self._queue_timeout
+            if self._serial_cancel is not None:
+                if self._serial_cancel.is_set():
+                    self._ended = True
+                    raise StopIteration
+                # Poll for close and worker shutdown while queued. Only a
+                # dequeue heartbeat (or a token) arms the per-token deadline.
+                if self._started and timeout is not None and deadline is None:
+                    deadline = time.monotonic() + timeout
+                timeout = (
+                    0.1
+                    if deadline is None
+                    else min(0.1, max(0, deadline - time.monotonic()))
+                )
             try:
-                item = self._rqueue.get(timeout=self._queue_timeout)
+                item = self._rqueue.get(timeout=timeout)
             except QueueEmpty as exc:
+                if self._serial_cancel is not None:
+                    if self._serial_cancel.is_set():
+                        self._ended = True
+                        raise StopIteration from None
+                    if not self._worker_alive():
+                        self._ended = True
+                        raise RuntimeError("The generation worker stopped.") from exc
+                    if deadline is None or time.monotonic() < deadline:
+                        continue
                 # Consumer is stalled or upstream is wedged — treat as cancel.
                 self.close()
                 label = (
@@ -1491,7 +1536,12 @@ class _TokenIterator:
                 ) from exc
             # KeepAlive heartbeats from the daemon's prefill loop reset the
             # queue timer but are invisible to the consumer.
+            if self._serial_cancel is not None and self._serial_cancel.is_set():
+                self._ended = True
+                raise StopIteration
+            self._started = True
             if isinstance(item, KeepAlive):
+                deadline = None
                 continue
             if item is None:
                 self._ended = True
@@ -1834,14 +1884,6 @@ class ResponseGenerator:
         if self.apc_manager is not None:
             language_model = getattr(model, "language_model", model)
             self.apc_mode = _apc.model_apc_mode(language_model)
-        self.serial_before_user = False
-        if "MLX_VLM_SERIAL_TEXT_APC_BEFORE_USER" in os.environ:
-            self.serial_before_user = self._serial_before_user_configured()
-            print(
-                f"SABLE_APC serial_before_user={int(self.serial_before_user)}",
-                file=sys.stderr,
-                flush=True,
-            )
 
     def _serial_before_user_configured(self):
         # Fork: expose eligibility for an intermediate checkpoint, independent of hits.
@@ -1896,12 +1938,24 @@ class ResponseGenerator:
             )
         ):
             raise ValueError("This diffusion model does not expose resumable blocks.")
+        serial = (
+            session is None
+            and self.serial_prefix_policy()
+            and (
+                getattr(args, "serial_prefix", False) or prompt_cache_state is not None
+            )
+            and getattr(self, "draft_kind", None) not in ("dflash", "eagle3")
+            and not is_diffusion_model(self.model)
+        )
+        if serial:
+            # No HTTP admission owns a pointer into the worker's live slot.
+            prompt_cache_state = None
         # Fork: retain path-specific structured output and drafter policy.
         _conflict = _drafter_conflict(
             getattr(self, "draft_kind", None),
             self.draft_model is not None,
             args,
-            cached=prompt_cache_state is not None,
+            cached=serial or prompt_cache_state is not None,
         )
         if _conflict is not None:
             raise ValueError(_conflict)
@@ -1933,7 +1987,10 @@ class ResponseGenerator:
         _apply_generation_budget(args, prompt_tokens)
 
         apc_semantic_hash = None
-        if getattr(self, "apc_mode", None) is not None:
+        if (
+            getattr(self, "apc_mode", None) is not None
+            and not self.serial_prefix_policy()
+        ):
             pixel_values = raw_inputs.get("pixel_values")
             image_hash = 0
             if pixel_values is not None:
@@ -1956,7 +2013,7 @@ class ResponseGenerator:
         # (stream_generate accepts a string and re-tokenizes internally against
         # the cache's prefix). Carrying it through the queue lets the daemon
         # dispatch to either path with full context.
-        request_id = f"{id(rqueue):x}"
+        request_id = getattr(args, "serial_request_id", None) or f"{id(rqueue):x}"
         if runtime.distributed_worker is not None:
             from .distributed_schedule import request_scope
 
@@ -1983,6 +2040,9 @@ class ResponseGenerator:
             session_retention=session_retention,
             is_asymmetric_rendering=is_asymmetric_rendering,
             session=session,
+            serial_cancel=(
+                (getattr(args, "serial_cancel", None) or Event()) if serial else None
+            ),
         )
         logger.info(
             "Generation queued: request=%s prompt_tokens=%d max_tokens=%d "
@@ -1995,6 +2055,22 @@ class ResponseGenerator:
             len(videos or []),
         )
         self.requests.put(queued_request)
+
+        if serial:
+            cancelled = queued_request.serial_cancel
+            ctx = GenerationContext(
+                uid=id(rqueue),
+                prompt_tokens=prompt_tokens,
+                backend=BACKEND_CACHED_SESSION,
+            )
+            return ctx, _TokenIterator(
+                rqueue,
+                ctx.uid,
+                lambda uid: cancelled.set(),
+                get_token_queue_timeout(),
+                serial_cancel=cancelled,
+                worker_alive=self._thread.is_alive,
+            )
 
         # Block until the GPU thread sends back the context
         ctx = rqueue.get()
@@ -2079,30 +2155,47 @@ class ResponseGenerator:
             if not ended:
                 self._cancel(uid)
 
+    # Fork: explicit operator declaration. A caller's tenant header can only
+    # further restrict reuse inside this boundary.
+    def serial_prefix_policy(self):
+        return (
+            os.environ.get("MLX_VLM_SERIAL_TEXT_APC") == "1"
+            and getattr(self, "apc_manager", None) is not None
+            and runtime.distributed_worker is None
+        )
+
     def _serial_text_apc(self, request: Optional[QueuedGenerationRequest] = None):
-        """Opt in one trusted worker to shared, in-memory text checkpoints."""
-        # Headerless HTTP requests inherit APC_DEFAULT_TENANT. Enable this only
-        # on a worker whose callers all belong to one trust domain.
-        if os.environ.get("MLX_VLM_SERIAL_TEXT_APC") != "1":
+        if not self.serial_prefix_policy():
             return None
         manager = self.apc_manager
         tenant = os.environ.get("APC_DEFAULT_TENANT")
         if (
-            manager is None
+            not tenant
             or manager.disk is not None
-            or not tenant
             or self.apc_mode != "exact"
-            or self.kv_bits
+            or (
+                self.kv_bits
+                and (
+                    self.kv_bits != 4
+                    or self.kv_quant_scheme != "turboquant"
+                    or self.quantized_kv_start != 0
+                    or any(
+                        getattr(self, name, None) is not None
+                        for name in (
+                            "kv_key_bits",
+                            "kv_value_bits",
+                            "kv_key_scheme",
+                            "kv_value_scheme",
+                        )
+                    )
+                )
+            )
         ):
             return None
-        if (
-            request is None
-        ):  # Fork: report worker eligibility before request-specific checks.
-            return manager
-        if request.args.tenant_id != tenant:
-            return None
-        if (
-            request.images
+        if request is not None and (
+            request.args.tenant_id != tenant
+            or request.args.serial_request_local
+            or request.images
             or request.audio
             or request.videos
             or any(
@@ -2115,11 +2208,54 @@ class ResponseGenerator:
                     "input_features",
                     "input_values",
                     "inputs_embeds",
+                    "position_ids",
+                    "rope_deltas",
+                    "mm_token_type_ids",
                 )
             )
         ):
             return None
         return manager
+
+    @staticmethod
+    def _report_serial_cancel(request_id, stage, generated_tokens):
+        print(
+            f"SABLE_APC request={request_id} cancellation_consumed=1 "
+            f"stage={stage} emitted_tokens={generated_tokens}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def _process_serial_request(self, request):
+        # All live-state inspection and mutation starts here on the GPU owner.
+        if request.serial_cancel.is_set():
+            self._report_serial_cancel(self._request_log_id(request), "queued", 0)
+            request.rqueue.put(None)
+            return
+        request.rqueue.put(KeepAlive())
+        self._log_prefill_started(request, backend=BACKEND_CACHED_SESSION)
+        manager = self._serial_text_apc(request)
+        if manager is None:
+            print(
+                f"SABLE_APC request={request.request_id} route=bypass restored_tokens=0 "
+                f"prefill_tokens={request.prompt_tokens} reason=ineligible",
+                file=sys.stderr,
+                flush=True,
+            )
+        self._process_cached_request(
+            rqueue=request.rqueue,
+            prompt=request.prompt,
+            images=request.images,
+            args=request.args,
+            prompt_tokens=request.prompt_tokens,
+            prompt_cache_state=(
+                self._serial_prefix_state if manager is not None else None
+            ),
+            session_retention=request.session_retention,
+            is_asymmetric_rendering=request.is_asymmetric_rendering,
+            apc_manager=manager,
+            serial_request=request,
+        )
 
     def _process_cached_request(
         self,
@@ -2128,43 +2264,32 @@ class ResponseGenerator:
         images: Optional[List],
         args: GenerationArguments,
         prompt_tokens: int,
-        prompt_cache_state: "PromptCacheState",
+        prompt_cache_state: Optional["PromptCacheState"],
         session_retention=None,
         is_asymmetric_rendering: Optional[bool] = None,  # Fork (P369 round-6 F23)
         apc_manager: Optional["_apc.APCManager"] = None,
+        serial_request: Optional[QueuedGenerationRequest] = None,
     ) -> None:
-        """Run a chat_id'd request inline on the daemon thread.
+        """Run one inline decoder on the GPU-owning thread.
 
-        Handles prefix-cache reuse, DeltaNet snapshot rewind, prefill on the
-        suffix only, and token-by-token generation. Pushes ``StreamingToken``
-        instances to ``rqueue`` as tokens are produced so the async endpoint
-        can stream them back to the client.
-
-        Runs synchronously on the GPU/model-owning thread; cancellation is
-        cooperative via ``self._cancelled``.
-
-        Notes / limitations:
-          - Speculative decoding is bypassed for cached requests; the cached
-            path uses non-speculative generation.
-          - Single-sequence semantics (B=1). Multiple concurrent cached
-            requests are processed serially via the daemon's request queue.
+        Legacy callers provide their own session state. APC requests can use
+        the worker's sole writable slot, and eligible drafters still run
+        through the existing inline generation path.
         """
-        # Reserve a uid so cancellation can target this request. Matches the
-        # BatchGenerator path so the _cancel(uid) / _drain_cancellations
-        # machinery works uniformly.
         uid = id(rqueue)
 
         # Send back the GenerationContext so generate() can return its
         # iterator on the caller side. Mirrors the BatchGenerator path, except
         # for the backend label: this path is B=1 and serial (see the docstring
         # above), so the metrics envelope must not report it as batched.
-        rqueue.put(
-            GenerationContext(
-                uid=uid,
-                prompt_tokens=prompt_tokens,
-                backend=BACKEND_CACHED_SESSION,
+        if serial_request is None:
+            rqueue.put(
+                GenerationContext(
+                    uid=uid,
+                    prompt_tokens=prompt_tokens,
+                    backend=BACKEND_CACHED_SESSION,
+                )
             )
-        )
 
         # Build kwargs for stream_generate. Mirrors the legacy fallback call
         # in chat_completions_endpoint, plus prompt_cache_state.
@@ -2172,7 +2297,19 @@ class ResponseGenerator:
         gen_kwargs["prompt_cache_state"] = prompt_cache_state
         if apc_manager is not None:
             gen_kwargs["apc_manager"] = apc_manager
-            gen_kwargs["_apc_checkpoint_on_miss_only"] = True
+        if serial_request is not None:
+            if args.temperature > 0 and args.seed is None:
+                gen_kwargs["seed"] = secrets.randbits(32)
+            gen_kwargs["_serial_apc"] = apc_manager is not None
+            gen_kwargs["_serial_request_id"] = serial_request.request_id
+            gen_kwargs["_serial_before_user"] = self.serial_before_user
+            gen_kwargs["_serial_cancelled"] = serial_request.serial_cancel.is_set
+            if args.cache_prefix is not None:
+                gen_kwargs["_serial_prefix_limit"] = args.cache_checkpoint_len
+            if serial_request.audio:
+                gen_kwargs["audio"] = serial_request.audio
+            if serial_request.videos:
+                gen_kwargs["video"] = serial_request.videos
         if session_retention is not None:
             gen_kwargs["session_retention"] = session_retention  # Fork (M48)
         if is_asymmetric_rendering is not None:
@@ -2182,7 +2319,14 @@ class ResponseGenerator:
         # DEFAULT_PREFILL_STEP_SIZE (2048), 4x-ing the QK^2 prefill scratch and
         # OOMing at long context. generate_step nullifies it internally when
         # chunked prefill isn't enabled, so passing it is always safe.
-        gen_kwargs.setdefault("prefill_step_size", get_prefill_step_size())
+        gen_kwargs.setdefault(
+            "prefill_step_size",
+            (
+                self._effective_prefill_step_size()
+                if serial_request is not None
+                else get_prefill_step_size()
+            ),
+        )
         # Thread the KV pre-alloc floor independently of kv_bits: fp16 caches
         # (kv_bits is None, e.g. Ornith) still benefit from pre-allocating the
         # KV buffer up front to avoid incremental reallocation during decode.
@@ -2204,6 +2348,14 @@ class ResponseGenerator:
             gen_kwargs["kv_group_size"] = self.kv_group_size
             gen_kwargs["kv_quant_scheme"] = self.kv_quant_scheme
             gen_kwargs["quantized_kv_start"] = self.quantized_kv_start
+            for key in (
+                "kv_key_bits",
+                "kv_value_bits",
+                "kv_key_scheme",
+                "kv_value_scheme",
+            ):
+                if getattr(self, key, None) is not None:
+                    gen_kwargs[key] = getattr(self, key)
         # Speculative decoding on this inline single-chat path (B==1) via
         # generate_step: suffix (drafter-free) and mtp (O40) both wire through;
         # structured output falls back to plain decode (grammar-blind drafts, no
@@ -2265,22 +2417,29 @@ class ResponseGenerator:
 
         # Fork (P369 round-2 F5): hold the stream so every exit closes it NOW; a
         # closed (not exhausted) stream retires the session (see dispatch).
-        stream = _stream_generate(
-            model=self.model,
-            processor=self.processor,
-            prompt=prompt,
-            image=images if images else None,
-            vision_cache=self.vision_cache,
-            **gen_kwargs,
-        )
+        stream = None
         try:
+            stream = _stream_generate(
+                model=self.model,
+                processor=self.processor,
+                prompt=prompt,
+                image=images if images else None,
+                vision_cache=self.vision_cache,
+                **gen_kwargs,
+            )
             for chunk in stream:
-                # Cooperative cancellation: drain any pending cancel for this
-                # uid and break early if matched.
+                # Serial APC has a queue-safe request-owned cancellation event.
+                if serial_request is not None and serial_request.serial_cancel.is_set():
+                    self._report_serial_cancel(
+                        serial_request.request_id, "running", counted_tokens
+                    )
+                    return
                 with self._cancel_lock:
                     if uid in self._cancelled:
                         self._cancelled.discard(uid)
-                        rqueue.put(None)
+                        self._report_serial_cancel(
+                            f"{uid:x}", "running", counted_tokens
+                        )
                         return
 
                 # Convert GenerationResult chunks to StreamingToken format so
@@ -2401,6 +2560,10 @@ class ResponseGenerator:
                         )
                         tel_last_at = tel_n
                         tel_last_time = now
+            if serial_request is not None and serial_request.serial_cancel.is_set():
+                self._report_serial_cancel(
+                    serial_request.request_id, "running", counted_tokens
+                )
         except Exception as e:
             logger.error(
                 "Error in cached-request generation (uid=%d): %s",
@@ -2410,14 +2573,13 @@ class ResponseGenerator:
             )
             rqueue.put(e)
         finally:
-            getattr(stream, "close", lambda: None)()  # Fork (P369 round-2 F5)
-            # Stop the heartbeat watchdog before pushing the terminator so any
-            # straggling KeepAlive lands BEFORE the None sentinel in the queue.
-            heartbeat_done.set()
-            heartbeat_thread.join(timeout=1.0)
-            # Sentinel: signal end of stream. The iterator treats None as a
-            # terminator (matches BatchGenerator path).
-            rqueue.put(None)
+            try:
+                getattr(stream, "close", lambda: None)()  # Fork (P369 round-2 F5)
+            finally:
+                # Stop heartbeats before delivering the terminal sentinel.
+                heartbeat_done.set()
+                heartbeat_thread.join(timeout=1.0)
+                rqueue.put(None)
 
     # -- internals --
 
@@ -2957,6 +3119,7 @@ class ResponseGenerator:
                 # The worker can finish after an unload timeout. Release its
                 # model owners before clearing Metal's allocator cache.
                 self.model = self.processor = self.tokenizer = self.draft_model = None
+                self._serial_prefix_state = None
                 self.apc_manager = None
                 del manager
                 clear_mlx_streams()
@@ -2993,7 +3156,7 @@ class ResponseGenerator:
                 top_logprobs_k=self.top_logprobs_k if args.logprobs else 0,
                 stream=generation_stream,
                 manage_wired_limit=False,
-                apc_manager=self.apc_manager,
+                apc_manager=None if self.serial_prefix_policy() else self.apc_manager,
                 # Fork: suffix stays on the inline single-sequence path.
                 draft_model=None if self.draft_kind == "suffix" else self.draft_model,
                 draft_kind=None if self.draft_kind == "suffix" else self.draft_kind,
@@ -3241,6 +3404,17 @@ class ResponseGenerator:
         """Own batch scheduling and publish each decode phase before prefill."""
         try:
             self._initialize_model()
+            self._serial_prefix_state = (
+                _new_prompt_cache_state() if self.serial_prefix_policy() else None
+            )
+            self.serial_before_user = False
+            if "MLX_VLM_SERIAL_TEXT_APC_BEFORE_USER" in os.environ:
+                self.serial_before_user = self._serial_before_user_configured()
+                print(
+                    f"SABLE_APC serial_before_user={int(self.serial_before_user)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         except ModelLoadCancelled as e:
             # Do not retain loader frames and their partially materialized weights.
             self._load_error = ModelLoadCancelled(str(e))
@@ -3335,6 +3509,14 @@ class ResponseGenerator:
                     args = request.args
                     images = request.images
                     prompt_cache_state = request.prompt_cache_state
+                    serial = getattr(request, "serial_cancel", None) is not None
+                    if serial and (
+                        args.max_tokens is None
+                        or int(args.max_tokens) > 0
+                        or request.serial_cancel.is_set()
+                    ):
+                        self._process_serial_request(request)
+                        continue
                     if (
                         prompt_cache_state is None
                         and args.max_tokens is not None
@@ -3343,13 +3525,14 @@ class ResponseGenerator:
                         # Fork (P369 round-6 F26): a zero budget is answered
                         # before any embedding / generator construction / prefill,
                         # and (round-7 F29) before the "Prefill started" line.
-                        rqueue.put(
-                            GenerationContext(
-                                uid=id(rqueue),
-                                prompt_tokens=prompt_tokens,
-                                backend=BACKEND_CONTINUOUS_BATCHING,
+                        if not serial:
+                            rqueue.put(
+                                GenerationContext(
+                                    uid=id(rqueue),
+                                    prompt_tokens=prompt_tokens,
+                                    backend=BACKEND_CONTINUOUS_BATCHING,
+                                )
                             )
-                        )
                         sink = getattr(request, "session", None) or rqueue
                         sink.put(
                             StreamingToken(
@@ -3398,12 +3581,6 @@ class ResponseGenerator:
                     # model) and skip continuous batching — single-chat
                     # semantics, snapshot rewind, prefix reuse.
                     if prompt_cache_state is not None:
-                        serial_apc = self._serial_text_apc(request)
-                        apc_kwargs = (
-                            {"apc_manager": serial_apc}
-                            if serial_apc is not None
-                            else {}
-                        )
                         self._process_cached_request(
                             rqueue=rqueue,
                             prompt=formatted_prompt,
@@ -3413,7 +3590,6 @@ class ResponseGenerator:
                             prompt_cache_state=prompt_cache_state,
                             session_retention=request.session_retention,
                             is_asymmetric_rendering=request.is_asymmetric_rendering,
-                            **apc_kwargs,
                         )
                         continue
 

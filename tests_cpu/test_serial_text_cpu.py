@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import hashlib
 import os
 import sys
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 from threading import Event, Lock, Thread
 from types import ModuleType, SimpleNamespace
 
@@ -119,32 +121,46 @@ def modules(monkeypatch):
     )
     bind(
         apc,
-        selected(APC, ["store_exact_cache", "lookup_exact_cache"], "APCManager"),
+        selected(
+            APC,
+            ["_put_exact_locked", "store_exact_cache", "lookup_exact_cache"],
+            "APCManager",
+        ),
         APC,
     )
     new("server")
     gen = new("server.generation")
     calls = []
     new("generate").stream_generate = lambda **kw: (calls.append(kw), iter(()))[1]
-    gen.os, gen.time, gen.Event, gen.Thread = os, time, Event, Thread
+    gen.os, gen.sys, gen.time, gen.Event, gen.Thread = os, sys, time, Event, Thread
+    gen.runtime = SimpleNamespace(distributed_worker=None)
+    gen.Lock, gen.QueueEmpty = Lock, Empty
     gen.GenerationContext, gen.BACKEND_CACHED_SESSION = (
         SimpleNamespace,
         "cached_session",
     )
     gen.get_prefill_step_size, gen.get_kv_prealloc_tokens = lambda: 32, lambda: None
     gen.CACHED_PATH_HEARTBEAT_INTERVAL_SECS = 60
-    bind(gen, selected(GEN, ["_inline_draft_kwargs"]), GEN)
-    cls = SimpleNamespace(
-        **{
-            n.name: n
-            for n in selected(
-                GEN,
-                ["_serial_text_apc", "_process_cached_request"],
-                "ResponseGenerator",
-            )
-        }
+    bind(
+        gen, selected(GEN, ["_inline_draft_kwargs", "_TokenIterator", "KeepAlive"]), GEN
     )
-    bind(gen, [cls._serial_text_apc, cls._process_cached_request], GEN)
+    bind(
+        gen,
+        selected(
+            GEN,
+            [
+                "_effective_prefill_step_size",
+                "_process_cached_request",
+                "_process_serial_request",
+                "_request_log_id",
+                "_serial_before_user_configured",
+                "_serial_text_apc",
+                "serial_prefix_policy",
+            ],
+            "ResponseGenerator",
+        ),
+        GEN,
+    )
     return SimpleNamespace(cache=cache, apc=apc, gen=gen, calls=calls)
 
 
@@ -152,18 +168,50 @@ def modules(monkeypatch):
 def route(monkeypatch, modules):
     monkeypatch.setenv("MLX_VLM_SERIAL_TEXT_APC", "1")
     monkeypatch.setenv("APC_DEFAULT_TENANT", "synthetic-owner")
-    args = SimpleNamespace(tenant_id="synthetic-owner", to_generate_kwargs=lambda: {})
+    args = SimpleNamespace(
+        tenant_id="synthetic-owner",
+        to_generate_kwargs=lambda: {},
+        serial_request_local=False,
+        cache_prefix=None,
+        temperature=0,
+        seed=None,
+    )
+    args.to_generate_kwargs = lambda: {"apc_tenant": args.tenant_id}
     manager = SimpleNamespace(disk=None)
     host = SimpleNamespace(
         apc_mode="exact",
         kv_bits=None,
+        kv_quant_scheme="turboquant",
+        quantized_kv_start=0,
         apc_manager=manager,
         model=object(),
         processor=object(),
         vision_cache=None,
+        _serial_prefix_state=None,
+        _log_prefill_started=lambda *a, **kw: None,
     )
+    for name in (
+        "_effective_prefill_step_size",
+        "_process_cached_request",
+        "_request_log_id",
+        "_serial_before_user_configured",
+        "_serial_text_apc",
+        "serial_prefix_policy",
+    ):
+        setattr(host, name, getattr(modules.gen, name).__get__(host))
     request = SimpleNamespace(
-        args=args, images=[], videos=[], audio=[], raw_inputs={"input_ids": [1, 2]}
+        args=args,
+        images=[],
+        videos=[],
+        audio=[],
+        raw_inputs={"input_ids": [1, 2]},
+        request_id="test",
+        prompt="x",
+        prompt_tokens=2,
+        serial_cancel=Event(),
+        session_retention=None,
+        is_asymmetric_rendering=None,
+        rqueue=Queue(),
     )
     return host, request
 
@@ -172,41 +220,32 @@ def test_serial_handler_passes_opt_in_to_generation_and_preserves_default(
     modules, route, monkeypatch
 ):
     host, req = route
-    for toggle, expected in [(None, None), ("0", None), ("1", host.apc_manager)]:
+    live = object()
+    host._serial_prefix_state = live
+    for toggle in (None, "0", "1"):
         if toggle is None:
             monkeypatch.delenv("MLX_VLM_SERIAL_TEXT_APC", raising=False)
         else:
             monkeypatch.setenv("MLX_VLM_SERIAL_TEXT_APC", toggle)
-        active = modules.gen._serial_text_apc(host, req)
-        assert active is expected
-        q = Queue()
-        modules.gen._process_cached_request(
-            host, q, "x", [], req.args, 2, object(), apc_manager=active
-        )
-        sent = modules.calls[-1]
-        assert (
-            (sent["apc_manager"] is expected)
-            if expected is not None
-            else "apc_manager" not in sent
-        )
-        if expected is not None:
-            assert sent.get("_apc_checkpoint_on_miss_only") is True
+        if toggle == "1":
+            host.serial_before_user = host._serial_before_user_configured()
+            modules.gen._process_serial_request(host, req)
+            sent = modules.calls[-1]
+            assert sent["apc_manager"] is host.apc_manager
+            assert sent["prompt_cache_state"] is live
+            assert sent["_serial_apc"] is True
+            assert isinstance(req.rqueue.get_nowait(), modules.gen.KeepAlive)
+            assert req.rqueue.get_nowait() is None
         else:
-            assert "_apc_checkpoint_on_miss_only" not in sent
-        assert q.qsize() == 2
-    tree = ast.parse(GEN.read_text())
-    branch = next(
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.If)
-        and ast.unparse(n.test) == "prompt_cache_state is not None"
-        and any(
-            isinstance(x, ast.Call)
-            and getattr(x.func, "attr", "") == "_process_cached_request"
-            for x in ast.walk(n)
-        )
-    )
-    assert "_serial_text_apc(request)" in ast.unparse(branch)
+            assert host._serial_text_apc(req) is None
+            q = Queue()
+            host._process_cached_request(q, "x", [], req.args, 2, live)
+            sent = modules.calls[-1]
+            assert sent["prompt_cache_state"] is live
+            assert "apc_manager" not in sent
+            assert "_serial_apc" not in sent
+            assert q.get_nowait().prompt_tokens == 2
+            assert q.get_nowait() is None
 
 
 @pytest.mark.parametrize(
@@ -219,7 +258,8 @@ def test_serial_handler_passes_opt_in_to_generation_and_preserves_default(
         "blank",
         "no_default",
         "block_mode",
-        "quantized",
+        "unsupported_quantization",
+        "request_local",
         "images",
         "audio",
         "videos",
@@ -230,9 +270,12 @@ def test_serial_handler_passes_opt_in_to_generation_and_preserves_default(
         "input_features",
         "input_values",
         "inputs_embeds",
+        "position_ids",
+        "rope_deltas",
+        "mm_token_type_ids",
     ],
 )
-def test_untrusted_or_nontext_request_is_excluded(modules, route, monkeypatch, case):
+def test_untrusted_or_nontext_request_is_excluded(route, monkeypatch, case):
     host, req = route
     if case == "no_manager":
         host.apc_manager = None
@@ -248,13 +291,23 @@ def test_untrusted_or_nontext_request_is_excluded(modules, route, monkeypatch, c
         monkeypatch.delenv("APC_DEFAULT_TENANT")
     elif case == "block_mode":
         host.apc_mode = "block"
-    elif case == "quantized":
-        host.kv_bits = 4
+    elif case == "unsupported_quantization":
+        host.kv_bits = 8
+    elif case == "request_local":
+        req.args.serial_request_local = True
     elif case in ("images", "audio", "videos"):
         setattr(req, case, ["synthetic-media"])
     else:
         req.raw_inputs[case] = np.zeros((1,), dtype=np.float16)
-    assert modules.gen._serial_text_apc(host, req) is None
+    assert host._serial_text_apc(req) is None
+
+
+def test_zero_start_tq4_has_the_same_tenant_boundary(route):
+    host, req = route
+    host.kv_bits = 4
+    assert host._serial_text_apc(req) is host.apc_manager
+    host.quantized_kv_start = 1
+    assert host._serial_text_apc(req) is None
 
 
 def test_real_store_lookup_charge_logical_bytes_and_restore_detached_floor(
@@ -283,12 +336,14 @@ def test_real_store_lookup_charge_logical_bytes_and_restore_detached_floor(
         ),
         _make_room=room,
         _exact_cache=OrderedDict(),
+        _exact_leases=set(),
         lock=Lock(),
         block_size=2,
         stats=SimpleNamespace(
             exact_stores=0, exact_hits=0, hits=0, matched_tokens=0, memory_skips=0
         ),
     )
+    manager._put_exact_locked = modules.apc._put_exact_locked.__get__(manager)
     tokens = [4, 5, 6, 7]
     assert modules.apc.store_exact_cache(manager, tokens, [live], extra_hash=42)
     assert (compact, compact) in calls
@@ -352,7 +407,7 @@ def test_server_resolves_headerless_requests_into_configured_single_tenant(
         ("0", "1", "exact", False, None, 2, 2048, False),
         ("1", "0", "exact", False, None, 2, 2048, False),
         ("1", "1", "block", False, None, 2, 2048, False),
-        ("1", "1", "exact", True, None, 2, 2048, False),
+        ("1", "1", "exact", True, None, 2, 2048, True),
         ("1", "1", "exact", False, object(), 2, 2048, False),
         ("1", "1", "exact", False, None, 1, 2048, False),
         ("1", "1", "exact", False, None, 2, 0, False),
@@ -377,12 +432,103 @@ def test_reported_before_user_policy(
     host.apc_manager.disk = disk
     host.apc_manager._exact_cache_max = budget
     host.apc_manager.checkpoint_interval_tokens = interval
-    host._serial_text_apc = lambda: modules.gen._serial_text_apc(host)
     monkeypatch.setenv("MLX_VLM_SERIAL_TEXT_APC_BEFORE_USER", boundary)
     monkeypatch.setenv("MLX_VLM_SERIAL_TEXT_APC", serial)
-    bind(
-        modules.gen,
-        selected(GEN, ["_serial_before_user_configured"], "ResponseGenerator"),
-        GEN,
+    assert host._serial_before_user_configured() is expected
+
+
+def serial_iterator(gen, output, cancellation, worker_alive=lambda: True):
+    return gen._TokenIterator(
+        output,
+        1,
+        lambda uid: cancellation.set(),
+        0.025,
+        serial_cancel=cancellation,
+        worker_alive=worker_alive,
     )
-    assert modules.gen._serial_before_user_configured(host) is expected
+
+
+def test_serial_queue_delay_does_not_consume_the_token_deadline(modules):
+    q, cancellation, entered = Queue(), Event(), Event()
+    iterator = serial_iterator(modules.gen, q, cancellation)
+
+    def receive():
+        entered.set()
+        return next(iterator)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(receive)
+        assert entered.wait(1)
+        time.sleep(0.06)
+        assert not result.done()
+        assert not cancellation.is_set()
+        q.put(modules.gen.KeepAlive())
+        token = SimpleNamespace(finish_reason="stop", text="decoded")
+        q.put(token)
+        assert result.result(timeout=1) is token
+
+
+def test_serial_dequeue_arms_next_token_timeout(modules):
+    q, cancellation = Queue(), Event()
+    iterator = serial_iterator(modules.gen, q, cancellation)
+    q.put(modules.gen.KeepAlive())
+    with pytest.raises(RuntimeError, match="Timed out waiting"):
+        next(iterator)
+    assert cancellation.is_set()
+
+
+@pytest.mark.parametrize("running", (False, True), ids=("queued", "running"))
+def test_serial_close_releases_the_stream_consumer(modules, running):
+    q, cancellation = Queue(), Event()
+    iterator = serial_iterator(modules.gen, q, cancellation)
+    if running:
+        q.put(modules.gen.KeepAlive())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(list, iterator)
+        iterator.close()
+        assert cancellation.is_set()
+        assert result.result(timeout=1) == []
+
+
+def test_serial_queue_observes_worker_failure(modules):
+    cancellation = Event()
+    iterator = serial_iterator(
+        modules.gen, Queue(), cancellation, worker_alive=lambda: False
+    )
+    with pytest.raises(RuntimeError, match="generation worker stopped"):
+        next(iterator)
+
+
+def test_nonstream_disconnect_cancels_the_serial_consumer(modules):
+    class HTTPException(Exception):
+        def __init__(self, status_code, detail):
+            super().__init__(detail)
+            self.status_code = status_code
+
+    gen = modules.gen
+    gen.asyncio, gen.HTTPException = asyncio, HTTPException
+    source = PKG / "server/openai.py"
+    bind(gen, selected(source, ["_wait_for_serial_chat"]), source)
+    q, cancellation, finished = Queue(), Event(), Event()
+    iterator = serial_iterator(gen, q, cancellation)
+
+    class DisconnectedRequest:
+        async def is_disconnected(self):
+            return True
+
+    def consume():
+        try:
+            assert list(iterator) == []
+        finally:
+            finished.set()
+
+    async def disconnect():
+        with pytest.raises(HTTPException) as error:
+            await gen._wait_for_serial_chat(
+                DisconnectedRequest(), consume, cancellation
+            )
+        assert error.value.status_code == 499
+
+    asyncio.run(disconnect())
+    assert cancellation.is_set()
+    assert finished.is_set()

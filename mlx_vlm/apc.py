@@ -360,12 +360,17 @@ def _clone_cache_entry_for_apc(
     *,
     min_capacity_tokens: Optional[int],
     eval_targets: List[mx.array],
+    compact: bool = False,
 ) -> Optional[Any]:
     """Deep-copy one prompt-cache entry via the registered cache adapter."""
+    # Fork: Serial snapshots may capture only the occupied rows.
     from .apc_adapters import clone_cache_entry
 
     return clone_cache_entry(
-        c, min_capacity_tokens=min_capacity_tokens, eval_targets=eval_targets
+        c,
+        min_capacity_tokens=min_capacity_tokens,
+        eval_targets=eval_targets,
+        compact=compact,
     )
 
 
@@ -373,7 +378,9 @@ def _clone_prompt_cache_for_apc(
     prompt_cache: Sequence[Any],
     *,
     min_capacity_tokens: Optional[int] = None,
+    compact: bool = False,
 ) -> Optional[List[Any]]:
+    # Fork: Propagate compact capture across every checkpoint layer.
     eval_targets: List[mx.array] = []
     out: List[Any] = []
     for c in prompt_cache:
@@ -381,6 +388,7 @@ def _clone_prompt_cache_for_apc(
             c,
             min_capacity_tokens=min_capacity_tokens,
             eval_targets=eval_targets,
+            compact=compact,
         )
         if copied is None:
             return None
@@ -388,6 +396,26 @@ def _clone_prompt_cache_for_apc(
     if eval_targets:
         mx.eval(eval_targets)
     return out
+
+
+# Fork: the serial slot and immutable checkpoint require one verified KV boundary.
+def serial_cache_boundary(prompt_cache: Sequence[Any]) -> int:
+    offsets = set()
+    stack = list(prompt_cache)
+    while stack:
+        entry = stack.pop()
+        children = (
+            entry if isinstance(entry, (tuple, list)) else getattr(entry, "caches", ())
+        )
+        stack.extend(children or ())
+        offset = getattr(entry, "offset", None)
+        if offset is not None:
+            # APC serial layouts carry scalar metadata. Never evaluate an array
+            # just to infer a restorable boundary.
+            if type(offset) is not int:
+                return 0
+            offsets.add(offset)
+    return offsets.pop() if len(offsets) == 1 else 0
 
 
 def _dense_checkpoint_trimmable(prompt_cache: Sequence[Any], token_len: int) -> bool:
@@ -646,9 +674,20 @@ class APCBlock(APCNode):
 class APCExactCacheEntry:
     """Exact-prefix prompt-cache snapshot for custom cache layouts."""
 
+    # Fork: Mark the root retained by the bounded serial checkpoint policy.
     token_ids: Tuple[int, ...]
     extra_hash: int
     prompt_cache: List[Any]
+    serial_root: bool = False
+
+
+# Fork: a serial probe describes a candidate without holding its tensors.
+@dataclass(frozen=True)
+class APCExactCandidate:
+    key: int
+    version: int
+    prefix_len: int
+    required_bytes: int
 
 
 @dataclass(frozen=True)
@@ -3120,6 +3159,7 @@ class APCManager:
         self._exact_cache: "OrderedDict[int, APCExactCacheEntry]" = OrderedDict()
         self.stats = APCStats()
         self.lock = threading.RLock()
+        self._exact_leases: set[int] = set()  # Fork: pin serial restore sources.
         self.disk = disk
         if self.disk is not None:
             self.disk.set_write_callbacks(
@@ -3308,6 +3348,27 @@ class APCManager:
         with self.lock:
             return self._resident_bytes_locked()
 
+    # Fork: count-budget eviction also respects selected restore sources.
+    def _put_exact_locked(self, key, entry) -> bool:
+        old = self._exact_cache.get(key)
+        if old is not None and id(old) in self._exact_leases:
+            return False
+        if old is None and len(self._exact_cache) >= self._exact_cache_max:
+            victim = next(
+                (
+                    k
+                    for k, saved in self._exact_cache.items()
+                    if id(saved) not in self._exact_leases
+                ),
+                None,
+            )
+            if victim is None:
+                return False
+            del self._exact_cache[victim]
+        self._exact_cache[key] = entry
+        self._exact_cache.move_to_end(key)
+        return True
+
     def _memory_headroom(self) -> int:
         limits = []
         if self._working_set_bytes is not None:
@@ -3338,11 +3399,18 @@ class APCManager:
             )
             evicted = 0
             while resident > target:
-                if self._exact_cache:
+                victim = next(
+                    (
+                        key
+                        for key, entry in self._exact_cache.items()
+                        if id(entry) not in self._exact_leases
+                    ),
+                    None,
+                )
+                if victim is not None:
                     resident -= _cache_nbytes(
-                        self._exact_cache[next(iter(self._exact_cache))].prompt_cache
+                        self._exact_cache.pop(victim).prompt_cache
                     )
-                    self._exact_cache.popitem(last=False)
                 else:
                     block = self._free_head
                     while block is not None and block.block_hash is None:
@@ -3394,6 +3462,162 @@ class APCManager:
                 if shared < end:
                     boundary = max(boundary, shared)
         return boundary
+
+    # Fork: exact RAM-only admission for the unified serial selector.
+    def has_serial_root(self, token_ids, *, extra_hash):
+        tokens = tuple(token_ids)
+        with self.lock:
+            return any(
+                entry.serial_root
+                and entry.extra_hash == extra_hash
+                and tokens[: len(entry.token_ids)] == entry.token_ids
+                for entry in self._exact_cache.values()
+            )
+
+    def has_serial_exact(self, token_ids, *, extra_hash):
+        tokens = tuple(token_ids)
+        key = _sequence_hash(tokens, extra_hash, self.block_size)
+        with self.lock:
+            entry = self._exact_cache.get(key)
+            return (
+                entry is not None
+                and entry.extra_hash == extra_hash
+                and entry.token_ids == tokens
+            )
+
+    def promote_serial_root(self, candidate):
+        """Keep an observed sibling boundary ahead of its speculative ancestor."""
+        with self.lock:
+            source = self._exact_cache.get(candidate.key)
+            if source is None or id(source) != candidate.version:
+                return
+            for entry in self._exact_cache.values():
+                if (
+                    entry.serial_root
+                    and entry.extra_hash == source.extra_hash
+                    and len(entry.token_ids) < len(source.token_ids)
+                    and source.token_ids[: len(entry.token_ids)] == entry.token_ids
+                ):
+                    entry.serial_root = False
+            source.serial_root = True
+
+    def probe_serial_exact(
+        self, token_ids, *, extra_hash, max_prefix_tokens, capacity, chunk_size
+    ) -> list[APCExactCandidate]:
+        """Describe complete restorable boundaries in descending token order."""
+        tokens = tuple(token_ids)
+        candidates = []
+        with self.lock:
+            for key, entry in self._exact_cache.items():
+                prefix = len(entry.token_ids)
+                if (
+                    entry.extra_hash != extra_hash
+                    or prefix > max_prefix_tokens
+                    or id(entry) in self._exact_leases
+                    or tokens[:prefix] != entry.token_ids
+                ):
+                    continue
+                required = self.memory_plan.serial_bytes(
+                    entry.prompt_cache,
+                    prefix,
+                    capacity,
+                    min(chunk_size, len(tokens) - prefix),
+                    restoring=True,
+                )
+                candidates.append(APCExactCandidate(key, id(entry), prefix, required))
+        return sorted(
+            candidates, key=lambda candidate: candidate.prefix_len, reverse=True
+        )
+
+    def serial_headroom(self, required, *, release_bytes=0) -> bool:
+        """Check admission without changing recency, eviction or allocator state."""
+        return self._memory_headroom() + release_bytes >= (
+            self.memory_reserve_bytes + required
+        )
+
+    def prepare_serial_cold(self, required):
+        """Reclaim idle APC state only once cold execution has been selected."""
+        if self.serial_headroom(required):
+            return True
+        with self.lock:
+            idle_bytes = sum(
+                _cache_nbytes(entry.prompt_cache)
+                for entry in self._exact_cache.values()
+                if id(entry) not in self._exact_leases
+            ) + sum(
+                block.resident_bytes()
+                for block in self.pool
+                if block.block_hash is not None and block.ref_cnt == 0
+            )
+        if not self.serial_headroom(required, release_bytes=idle_bytes):
+            return False
+        return self._make_room(required)
+
+    def restore_serial_exact(
+        self,
+        candidate,
+        token_ids,
+        *,
+        extra_hash,
+        capacity,
+    ):
+        """Lease, clone and verify a selected exact checkpoint."""
+
+        def current_entry():
+            entry = self._exact_cache.get(candidate.key)
+            if (
+                entry is not None
+                and id(entry) == candidate.version
+                and entry.extra_hash == extra_hash
+                and len(entry.token_ids) == candidate.prefix_len
+                and entry.token_ids == tuple(token_ids[: candidate.prefix_len])
+            ):
+                return entry
+            return None
+
+        with self.lock:
+            source = current_entry()
+            if source is None or id(source) in self._exact_leases:
+                return None
+            if not self.serial_headroom(candidate.required_bytes):
+                self.stats.memory_skips += 1
+                return None
+            self._exact_leases.add(id(source))
+        try:
+            if not self._make_room(candidate.required_bytes):
+                with self.lock:
+                    self.stats.memory_skips += 1
+                return None
+            restored = _clone_prompt_cache_for_apc(
+                source.prompt_cache, min_capacity_tokens=capacity
+            )
+            if (
+                restored is None
+                or serial_cache_boundary(restored) != candidate.prefix_len
+            ):
+                return None
+            with self.lock:
+                if current_entry() is not source:
+                    return None
+                self._exact_cache.move_to_end(candidate.key)
+                self.stats.exact_hits += 1
+                self.stats.hits += 1
+                self.stats.matched_tokens += candidate.prefix_len
+                self.stats.restored_tokens += candidate.prefix_len
+            return restored
+        except (
+            AttributeError,
+            MemoryError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ) as error:
+            with self.lock:
+                self.stats.record_reject("serial_restore", error=type(error).__name__)
+            return None
+        finally:
+            with self.lock:
+                self._exact_leases.discard(id(source))
 
     def lookup_exact_cache(
         self,
@@ -3543,19 +3767,14 @@ class APCManager:
                                         self.stats.hits += 1
                                         self.stats.matched_tokens += disk_prefix_len
                                         if promote_key not in self._exact_cache:
-                                            self._exact_cache[promote_key] = (
+                                            self._put_exact_locked(
+                                                promote_key,
                                                 APCExactCacheEntry(
                                                     token_ids=stored_tokens,
                                                     extra_hash=int(extra_hash),
                                                     prompt_cache=storage_copy,
-                                                )
+                                                ),
                                             )
-                                            self._exact_cache.move_to_end(promote_key)
-                                            while (
-                                                len(self._exact_cache)
-                                                > self._exact_cache_max
-                                            ):
-                                                self._exact_cache.popitem(last=False)
                                     return prompt_cache, disk_prefix_len
                             with self.lock:
                                 self.stats.exact_hits += 1
@@ -3599,6 +3818,7 @@ class APCManager:
         prompt_cache: Sequence[Any],
         *,
         extra_hash: int = 0,
+        serial_root: Optional[bool] = None,
     ) -> bool:
         """Store a full prompt-cache snapshot for exact-prefix reuse."""
         if len(token_ids) < self.exact_cache_min_tokens:
@@ -3606,6 +3826,10 @@ class APCManager:
         if (self._exact_cache_max <= 0 and self.disk is None) or not token_ids:
             return False
         token_tuple = tuple(int(t) for t in token_ids)
+        if serial_root is not None:
+            return self._store_serial_exact(
+                token_tuple, prompt_cache, extra_hash=extra_hash, root=serial_root
+            )
         live_size = _cache_nbytes(prompt_cache)
         self._prefill_reserve_bytes = self.memory_plan.observe_cache(
             prompt_cache, len(token_tuple), live_bytes=live_size
@@ -3670,15 +3894,14 @@ class APCManager:
         stored = False
         with self.lock:
             if self._exact_cache_max > 0:
-                self._exact_cache[key] = APCExactCacheEntry(
-                    token_ids=token_tuple,
-                    extra_hash=int(extra_hash),
-                    prompt_cache=copied,
+                stored = self._put_exact_locked(
+                    key,
+                    APCExactCacheEntry(
+                        token_ids=token_tuple,
+                        extra_hash=int(extra_hash),
+                        prompt_cache=copied,
+                    ),
                 )
-                self._exact_cache.move_to_end(key)
-                while len(self._exact_cache) > self._exact_cache_max:
-                    self._exact_cache.popitem(last=False)
-                stored = True
         if stored:
             apc_trace(
                 "store",
@@ -3698,6 +3921,96 @@ class APCManager:
                 self.stats.exact_stores += 1
             return True
         return False
+
+    # Fork: preserve the independently restorable root while branches publish.
+    def _store_serial_exact(self, tokens, prompt_cache, *, extra_hash, root):
+        if (
+            self.disk is not None
+            or self._exact_cache_max <= 0
+            or serial_cache_boundary(prompt_cache) != len(tokens)
+        ):
+            return False
+        key = _sequence_hash(tokens, extra_hash, self.block_size)
+        with self.lock:
+            existing = self._exact_cache.get(key)
+            if existing is not None:
+                if existing.extra_hash == extra_hash and existing.token_ids == tokens:
+                    return False
+                if id(existing) in self._exact_leases:
+                    return False
+
+        size = self.memory_plan.serial_snapshot_bytes(prompt_cache, len(tokens))
+        if size > self.memory_max_bytes or not self.serial_headroom(2 * size):
+            with self.lock:
+                self.stats.memory_skips += 1
+            return False
+        try:
+            copied = _clone_prompt_cache_for_apc(prompt_cache, compact=True)
+        except (
+            AttributeError,
+            MemoryError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ) as error:
+            with self.lock:
+                self.stats.record_reject("serial_store", error=type(error).__name__)
+            return False
+        if copied is None:
+            return False
+        copied_size = _cache_nbytes(copied)
+        with self.lock:
+            existing = self._exact_cache.get(key)
+            if existing is not None and id(existing) in self._exact_leases:
+                return False
+            resident = self._resident_bytes_locked()
+            protect = {
+                k
+                for k, entry in self._exact_cache.items()
+                if self._exact_cache_max > 1
+                and entry.serial_root
+                and entry.extra_hash == extra_hash
+                and tokens[: len(entry.token_ids)] == entry.token_ids
+            }
+            victims = []
+            if existing is not None:
+                victims.append(key)
+                resident -= _cache_nbytes(existing.prompt_cache)
+            for k, entry in self._exact_cache.items():
+                if (
+                    len(self._exact_cache) - len(victims) < self._exact_cache_max
+                    and resident + copied_size <= self.memory_max_bytes
+                ):
+                    break
+                if (
+                    k not in protect
+                    and k != key
+                    and id(entry) not in self._exact_leases
+                ):
+                    victims.append(k)
+                    resident -= _cache_nbytes(entry.prompt_cache)
+            if (
+                len(self._exact_cache) - len(victims) >= self._exact_cache_max
+                or resident + copied_size > self.memory_max_bytes
+            ):
+                self.stats.memory_skips += 1
+                return False
+            for victim in victims:
+                del self._exact_cache[victim]
+            self.stats.evictions += len(victims)
+            self._exact_cache[key] = APCExactCacheEntry(
+                tokens, extra_hash, copied, serial_root=root and not protect
+            )
+            self.stats.exact_stores += 1
+        apc_trace(
+            "store",
+            mode="serial_exact",
+            ok=True,
+            token_len=len(tokens),
+            layers=len(copied),
+            root=root and not protect,
+        )
+        return True
 
     def lookup_prefix_disk_cache(
         self,
@@ -3900,16 +4213,16 @@ class APCManager:
                 )
                 if copied is not None:
                     key = _sequence_hash(token_tuple, extra_hash, self.block_size)
-                    self._exact_cache[key] = APCExactCacheEntry(
-                        token_ids=token_tuple,
-                        extra_hash=int(extra_hash),
-                        prompt_cache=copied,
+                    layer_major_stored = self._put_exact_locked(
+                        key,
+                        APCExactCacheEntry(
+                            token_ids=token_tuple,
+                            extra_hash=int(extra_hash),
+                            prompt_cache=copied,
+                        ),
                     )
-                    self._exact_cache.move_to_end(key)
-                    while len(self._exact_cache) > self._exact_cache_max:
-                        self._exact_cache.popitem(last=False)
-                    self.stats.exact_stores += 1
-                    layer_major_stored = True
+                    if layer_major_stored:
+                        self.stats.exact_stores += 1
             parent = SEED_PARENT_HASH
             # Recompute hash chain over already-cached prefix to get parent for first new block.
             for i in range(skip_full):
