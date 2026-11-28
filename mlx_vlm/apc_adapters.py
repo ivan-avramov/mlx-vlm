@@ -186,7 +186,16 @@ class CheckpointAdapter:
         # ``capture`` already detached every array. Re-copying here builds a
         # second lazy graph, doubles memory traffic, and can leak unevaluated
         # arrays into the asynchronous disk writer.
+        from .turboquant import TurboQuantKVCache
+
         payload = fragment.payload
+        if type(fresh_cache) is TurboQuantKVCache:
+            targets = fresh_cache.prefix_cache_restore(
+                payload, min_capacity_tokens=min_capacity_tokens
+            )
+            if eval_targets is not None:
+                _eval_tree(targets, eval_targets)
+            return
         restore = getattr(fresh_cache, "prefix_cache_restore", None)
         if callable(restore):
             restore(payload)

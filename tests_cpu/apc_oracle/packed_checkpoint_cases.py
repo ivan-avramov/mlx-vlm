@@ -64,7 +64,9 @@ class TurboQuantKVCache(cache.KVCache):
         if self.offset:
             assert self.codec == coordinates
         self.codec = coordinates
-        return super().update_and_fetch(pack(keys), pack(values))
+        super().update_and_fetch(pack(keys), pack(values))
+        self.prefix_cache_reserve(self.offset)
+        return self.state
 
     @classmethod
     def from_cache(cls, source, **kwargs):
@@ -73,12 +75,44 @@ class TurboQuantKVCache(cache.KVCache):
         return result
 
     def prefix_cache_snapshot(self, *, compact=False):
-        return {"rows": self.state, "codec": self.codec, "meta_state": self.meta_state}
+        return {
+            "rows": self.state,
+            "codec": self.codec,
+            "meta_state": self.meta_state,
+            "compact": compact,
+            "capacity": self.offset if compact else self.packed_capacity(),
+        }
 
-    def prefix_cache_restore(self, saved):
+    def prefix_cache_restore(self, saved, *, min_capacity_tokens=None):
         self.state = saved["rows"]
-        self.codec = tuple(saved["codec"])
+        self.codec = tuple(saved["codec"]) if saved["codec"] is not None else None
         assert self.meta_state[:5] == saved["meta_state"][:5]
+        self.prealloc_tokens = max(
+            self.prealloc_tokens or 0, int(saved["meta_state"][5])
+        )
+        self.max_kv_size = (
+            max(self.max_kv_size or 0, int(saved["meta_state"][6])) or None
+        )
+        if saved.get("compact") and min_capacity_tokens is None:
+            return self.keys, self.values
+        return self.prefix_cache_reserve(
+            max(saved.get("capacity", self.offset), min_capacity_tokens or 0)
+        )
+
+    def prefix_cache_reserve(self, min_capacity_tokens):
+        if self.keys is None or self.values is None:
+            return ()
+        needed = max(
+            int(min_capacity_tokens), self.prealloc_tokens or 0, self.max_kv_size or 0
+        )
+        if self.packed_capacity() < needed:
+            super().prefix_cache_reserve(needed)
+        return self.keys, self.values
+
+    def packed_capacity(self):
+        if self.keys is None or self.values is None:
+            return 0
+        return min(self.keys.shape[2], self.values.shape[2])
 
 
 class AssistantText(Detokenizer):

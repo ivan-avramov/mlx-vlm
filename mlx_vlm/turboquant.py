@@ -4379,26 +4379,18 @@ def _concat_state_batch(s1, s2):
     return _map_state_pair(s1, s2, lambda a1, a2, ndim: mx.concatenate([a1, a2]))
 
 
-def _reserve_state_capacity(state, used: int, needed: int, step: int):
+def _reserve_state_capacity(state, used: int, needed: int, step: int, *, exact=False):
     if state is None:
         return None
     capacity = _state_length(state)
     if capacity >= needed:
         return state
 
-    # Fork: a strict superset of upstream (2f5e01dd). Upstream grows to exactly the
-    # next `step` boundary; the fork additionally takes max() with a geometric 1.25x
-    # so a large cache does not re-copy every `step` tokens (O(N^2) at long context),
-    # and fires the allocation hooks. Upstream's step arithmetic is `step_capacity`
-    # below, unchanged — the fork only ever grows the result, never shrinks it.
-    step_capacity = ((needed + step - 1) // step) * step
-
-    # Calculate geometric 1.25x growth (prevents O(N^2) reallocation
-    # thrashing at large contexts)
-    geometric_capacity = int(capacity * 1.25)
-
-    # Use whichever is larger to scale aggressively when the cache gets huge
-    new_capacity = max(step_capacity, geometric_capacity)
+    # Fork: explicit reservations round up to a cache step. Unplanned growth
+    # keeps the geometric term to avoid repeated copies at long contexts.
+    new_capacity = ((needed + step - 1) // step) * step
+    if not exact:
+        new_capacity = max(new_capacity, int(capacity * 1.25))
     logging.debug("Reallocating old:%d, new:%d", capacity, new_capacity)
 
     _trigger_allocation_hooks()
@@ -6837,15 +6829,15 @@ class TurboQuantKVCache(_TurboQuantAttentionMixin, _BaseCache):
 
     def prefix_cache_snapshot(self, *, compact=False):
         """Capture packed state and the codec coordinates needed to decode it."""
-        # Fork: RAM APC restores the live capacity explicitly at admission.
-        meta = self.meta_state
+        # Fork: compact checkpoints keep the configured floor in metadata;
+        # the live allocation (possibly larger for one request) is discarded.
         return {
-            "meta_state": (*meta[:5], "0", "0") if compact else meta,
+            "meta_state": self.meta_state,
             "keys": _slice_state(self.keys, self.offset),
             "values": _slice_state(self.values, self.offset),
             "key_codec": _snapshot_kv_codec(self.key_codec),
             "value_codec": _snapshot_kv_codec(self.value_codec),
-            # Fork: packed snapshots retain the storage floor and attention flags.
+            "compact": compact,
             "capacity": self.offset if compact else _state_length(self.keys),
             "options": {
                 "fused_prefill": self._fused_prefill_enabled,
@@ -6855,7 +6847,7 @@ class TurboQuantKVCache(_TurboQuantAttentionMixin, _BaseCache):
             "prefill_impl": self._prefill_impl,
         }
 
-    def prefix_cache_restore(self, snapshot):
+    def prefix_cache_restore(self, snapshot, *, min_capacity_tokens=None):
         """Restore packed state without dequantizing and re-quantizing it."""
         meta = snapshot["meta_state"]
         prealloc_tokens = getattr(self, "prealloc_tokens", 0) or 0
@@ -6867,8 +6859,6 @@ class TurboQuantKVCache(_TurboQuantAttentionMixin, _BaseCache):
             **snapshot.get("options", {}),
         )
         self.meta_state = meta
-        self.prealloc_tokens = max(self.prealloc_tokens or 0, prealloc_tokens)
-        self.max_kv_size = max(self.max_kv_size or 0, max_kv_size)
         self._prefill_impl = snapshot.get("prefill_impl", self._prefill_impl)
         self.key_codec = _restore_kv_codec(
             snapshot.get("key_codec"), self.key_bits, self.seed
@@ -6882,24 +6872,37 @@ class TurboQuantKVCache(_TurboQuantAttentionMixin, _BaseCache):
             raise ValueError("packed TurboQuant snapshot is missing codec metadata")
         self.keys = _restore_kv_state(snapshot["keys"], self.key_codec)
         self.values = _restore_kv_state(snapshot["values"], self.value_codec)
-        self.prefix_cache_reserve(snapshot.get("capacity", self.offset))
+        if snapshot.get("compact") and min_capacity_tokens is None:
+            self._needs_refloor = self.keys is not None and self.offset < max(
+                self.prealloc_tokens or 0, self.max_kv_size or 0
+            )
+            return self.keys, self.values
+        return self.prefix_cache_reserve(
+            max(snapshot.get("capacity", self.offset), min_capacity_tokens or 0)
+        )
 
     def prefix_cache_reserve(self, min_capacity_tokens):
         """Reserve packed capacity for the first post-restore update."""
         if self.keys is None or self.values is None:
             return ()
         needed = max(
+            self.offset,
             int(min_capacity_tokens),
             getattr(self, "prealloc_tokens", 0) or 0,
             getattr(self, "max_kv_size", 0) or 0,
         )
         self.keys = _reserve_state_capacity(
-            self.keys, self.offset, needed, self.cache_step
+            self.keys, self.offset, needed, self.cache_step, exact=True
         )
         self.values = _reserve_state_capacity(
-            self.values, self.offset, needed, self.cache_step
+            self.values, self.offset, needed, self.cache_step, exact=True
         )
+        self._needs_refloor = False
         return self.keys, self.values
+
+    def packed_capacity(self):
+        """Return the number of rows present in both packed buffers."""
+        return min(_state_length(self.keys), _state_length(self.values))
 
     def prefix_cache_merge(self, rows, prefix_lens):
         """Merge compatible packed rows into ``BatchTurboQuantKVCache``."""

@@ -1155,6 +1155,8 @@ def stream_generate(
     # never reaches generate_step / the model.
     session_retention = kwargs.pop("session_retention", None)
     serial_apc = kwargs.pop("_serial_apc", False)
+    # Fork: carry the served context cap only into optional history retirement.
+    retention_context_limit = kwargs.pop("_session_retention_context_limit", None)
     serial_request_id = kwargs.pop("_serial_request_id", None)
     serial_before_user = kwargs.pop("_serial_before_user", False)
     serial_cancelled = kwargs.pop("_serial_cancelled", None)
@@ -1934,6 +1936,28 @@ def stream_generate(
                             type(e).__name__,
                             e,
                         )
+                # Fork: guard optional canonical replay before mutating the live cache.
+                if canonical_ids:
+                    replay_end = prompt_end_offset[0] + len(canonical_ids)
+                    write_limit = _canonical_replay_write_limit(
+                        tracked_cache,
+                        context_limit=retention_context_limit,
+                        serial_admission=serial_apc and apc_coordinator is not None,
+                    )
+                    if write_limit is not None and replay_end > write_limit:
+                        # A prompt-only live slot could resume the next turn
+                        # from different recurrent state than a fresh worker.
+                        # Independently stored exact checkpoints remain valid.
+                        logger.info(
+                            "Prompt-end retention: dropping session at replay "
+                            "end %d beyond admitted limit %d.",
+                            replay_end,
+                            write_limit,
+                        )
+                        prompt_cache_state.clear()
+                        mx.clear_cache()
+                        return
+
                 retired = _retire_asymmetric_session(
                     prompt_cache_state,
                     tracked_cache,
@@ -2208,6 +2232,33 @@ _CANONICAL_PREFILL_KWARGS = (  # Fork (M48): kwargs threaded into the canonical-
     "prefill_step_size",
     "serialize_kv_quantization",
 )
+
+
+# Fork: optional canonical replay must fit the admitted contiguous KV rows.
+def _canonical_replay_write_limit(entries, *, context_limit, serial_admission):
+    if context_limit is None and not serial_admission:
+        return None
+
+    from ..turboquant import TurboQuantKVCache
+
+    rows = []
+    for layer in entries:
+        if type(layer) in (cache.KVCache, cache.PreallocKVCache):
+            if layer.keys is None or layer.values is None:
+                return None
+            rows.append(min(layer.keys.shape[2], layer.values.shape[2]))
+        elif type(layer) is TurboQuantKVCache:
+            rows.append(layer.packed_capacity())
+        elif type(layer) is not cache.ArraysCache:
+            # Custom/windowed layouts have separate retention contracts.
+            return None
+    if not rows:
+        return None
+    # The serial byte estimate rounds up to allocation steps. Replay can use
+    # the rows already present in every layer up to the served context limit.
+    if context_limit is not None:
+        rows.append(context_limit)
+    return min(rows)
 
 
 def _prefill_canonical_suffix(

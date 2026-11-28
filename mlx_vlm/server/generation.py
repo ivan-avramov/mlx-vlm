@@ -2312,6 +2312,9 @@ class ResponseGenerator:
                 gen_kwargs["video"] = serial_request.videos
         if session_retention is not None:
             gen_kwargs["session_retention"] = session_retention  # Fork (M48)
+            gen_kwargs["_session_retention_context_limit"] = (
+                get_configured_context_limit()
+            )
         if is_asymmetric_rendering is not None:
             gen_kwargs["is_asymmetric_rendering"] = is_asymmetric_rendering
         # L1: thread the server-configured prefill step (--prefill-step-size, e.g.

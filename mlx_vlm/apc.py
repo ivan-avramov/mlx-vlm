@@ -61,7 +61,9 @@ import mlx.core as mx
 import numpy as np
 
 from ._stream_cleanup import clear_mlx_streams
-from .apc_adapters import (
+from .apc_adapters import (  # Fork: restore directly at admitted capacity.
+    CheckpointAdapter,
+    StateFragment,
     build_prefix_cache_plan_from_caches,
     reserve_checkpoint_capacity,
 )
@@ -1184,7 +1186,7 @@ def _free_ram_bytes() -> Optional[int]:
         return None
 
 
-class DiskBlockStore:
+class DiskBlockStore:  # Fork: restore checkpoints through the shared capacity adapter.
     """Persistent SSD-backed cold tier for APC blocks.
 
     Layout: one or more segment shards per ``store_kv_blocks`` call. Each
@@ -2011,8 +2013,6 @@ class DiskBlockStore:
             return tuple(loaded)
 
         if kind == "checkpoint":
-            from .apc_adapters import reserve_checkpoint_capacity
-
             module_name = metadata.get(f"{prefix}_module", "")
             qualname = metadata.get(f"{prefix}_qualname", "")
             cls = _resolve_checkpoint_class(module_name, qualname)
@@ -2041,14 +2041,9 @@ class DiskBlockStore:
                     cache = cls()
                 except TypeError:
                     cache = cls.__new__(cls)
-                restore = getattr(cache, "prefix_cache_restore", None)
-                if callable(restore):
-                    restore(payload)
-                else:
-                    cache.state = payload["state"]
-                    cache.meta_state = payload["meta_state"]
-                reserve_checkpoint_capacity(
+                CheckpointAdapter().restore(
                     cache,
+                    StateFragment(payload),
                     min_capacity_tokens=min_capacity_tokens,
                     eval_targets=loaded_arrays,
                 )
