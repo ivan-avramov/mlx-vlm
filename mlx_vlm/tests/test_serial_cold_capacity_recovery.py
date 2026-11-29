@@ -19,6 +19,12 @@ from mlx_vlm.tests.test_native_retention_capacity import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _cpu_device():
+    with mx.stream(mx.cpu):
+        yield
+
+
 def args(**kw):
     return GenerationArguments(
         max_tokens=1,
