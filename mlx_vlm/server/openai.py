@@ -24,7 +24,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
-from ..apc import APCColdCapacityUnavailable
+from ..apc import APCColdCapacityUnavailable  # Fork: retryable serial capacity error.
 from ..generate import generate, stream_generate
 from ..generate.edit_image import ImageEditRequest as CoreImageEditRequest
 from ..generate.edit_image import edit_image

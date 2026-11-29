@@ -660,6 +660,7 @@ class APCAdmissionError(MemoryError):
         self.uid = uid
 
 
+# Fork: identify full-cost serial refusals eligible for one same-worker replay.
 class APCColdCapacityError(APCAdmissionError):
     """An identified serial cold allocation did not fit."""
 

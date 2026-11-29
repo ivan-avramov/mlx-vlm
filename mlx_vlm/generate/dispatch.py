@@ -917,6 +917,7 @@ def _serial_whole_prefill_bytes(model, shape, cache_layers):
     return workspace, native_stage
 
 
+# Fork: a retry checks the same full charge without reclaiming unrelated APC state.
 def _check_serial_cold_replay(manager, required, request_id, stage):
     admitted = manager.serial_headroom(required)
     print(
@@ -928,6 +929,7 @@ def _check_serial_cold_replay(manager, required, request_id, stage):
     return admitted
 
 
+# Fork: serial APC selects an affordable prefix or admits a cold allocation.
 def _select_serial_prefix(
     coordinator,
     state,
