@@ -2436,27 +2436,41 @@ class ResponseGenerator:
             while True:
                 stream = None
                 yielded = False
+                completed = False
                 try:
-                    stream = open_stream(**retry)
-                    for chunk in stream:
-                        yielded = True
-                        yield chunk
+                    try:
+                        stream = open_stream(**retry)
+                        for chunk in stream:
+                            yielded = True
+                            yield chunk
+                        completed = True
+                    except MemoryError as error:
+                        if yielded or not isinstance(
+                            error, cold_apc.APCColdCapacityError
+                        ):
+                            raise
+                        stage, required = error.stage, error.required_bytes
+                    finally:
+                        getattr(stream, "close", lambda: None)()
+                        stream = None
+                except BaseException:
+                    if retry:
+                        mx.clear_cache()
+                    raise
+
+                if completed:
+                    if retry and serial_request.serial_cancel.is_set():
+                        mx.clear_cache()
                     return
-                except MemoryError as error:
-                    if yielded or not isinstance(error, cold_apc.APCColdCapacityError):
-                        raise
-                    stage, required = error.stage, error.required_bytes
-                finally:
-                    getattr(stream, "close", lambda: None)()
-                    stream = None
 
                 # The exception traceback can keep the failed graph and KV cache
                 # live until the exception handler has exited.
                 gc.collect()
-                mx.clear_cache()
                 if serial_request.serial_cancel.is_set():
+                    mx.clear_cache()
                     return
                 if retry:
+                    mx.clear_cache()
                     print(
                         f"SABLE_APC request={serial_request.request_id} "
                         f"recovery=exhausted stage={stage} required_bytes={required}",
@@ -2465,6 +2479,7 @@ class ResponseGenerator:
                     )
                     raise cold_apc.APCColdCapacityUnavailable()
 
+                # Allocator cache bytes fund both this check and the replay.
                 admitted = apc_manager.serial_headroom(required)
                 print(
                     f"SABLE_APC request={serial_request.request_id} recovery=recheck "
@@ -2473,8 +2488,10 @@ class ResponseGenerator:
                     flush=True,
                 )
                 if not admitted:
+                    mx.clear_cache()
                     raise cold_apc.APCColdCapacityUnavailable()
                 if serial_request.serial_cancel.is_set():
+                    mx.clear_cache()
                     return
                 retry["_serial_cold_retry"] = (stage, required)
 
