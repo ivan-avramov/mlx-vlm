@@ -24,6 +24,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
+from ..apc import APCColdCapacityUnavailable
 from ..generate import generate, stream_generate
 from ..generate.edit_image import ImageEditRequest as CoreImageEditRequest
 from ..generate.edit_image import edit_image
@@ -3544,15 +3545,13 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         )
                         metrics_finalized = True
                     logger.exception("Chat completion stream generation failed: %s", e)
-                    error_data = json.dumps(
-                        {
-                            "error": (
-                                _tool_call_error(e)
-                                if isinstance(e, ToolCallParseError)
-                                else str(e)
-                            )
-                        }
-                    )
+                    if isinstance(e, APCColdCapacityUnavailable):
+                        error = e.as_error()
+                    elif isinstance(e, ToolCallParseError):
+                        error = _tool_call_error(e)
+                    else:
+                        error = str(e)
+                    error_data = json.dumps({"error": error})
                     yield f"data: {error_data}\n\n"
 
                 finally:
@@ -3910,6 +3909,10 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 logger.exception("Chat completion generation failed: %s", e)
                 mx.clear_cache()
                 gc.collect()
+                if isinstance(e, APCColdCapacityUnavailable):
+                    return JSONResponse(
+                        status_code=503, content={"error": e.as_error()}
+                    )
                 if isinstance(e, ToolCallParseError):
                     return JSONResponse(
                         status_code=500, content={"error": _tool_call_error(e)}

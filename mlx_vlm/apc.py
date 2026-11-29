@@ -660,6 +660,30 @@ class APCAdmissionError(MemoryError):
         self.uid = uid
 
 
+class APCColdCapacityError(APCAdmissionError):
+    """An identified serial cold allocation did not fit."""
+
+    def __init__(self, message, *, stage, required_bytes):
+        super().__init__(message)
+        self.stage = stage
+        self.required_bytes = required_bytes
+
+
+class APCColdCapacityUnavailable(APCAdmissionError):
+    """The serial worker exhausted bounded cold admission recovery."""
+
+    def __init__(self):
+        super().__init__("Insufficient memory for serial prefill. Retry the request.")
+
+    def as_error(self):
+        return {
+            "message": str(self),
+            "type": "service_unavailable",
+            "code": "serial_apc_capacity_unavailable",
+            "retryable": True,
+        }
+
+
 @dataclass
 class APCBlock(APCNode):
     """Pooled logical node for one fixed-size KV block; its pageable K/V lives in the "kv" component handle."""

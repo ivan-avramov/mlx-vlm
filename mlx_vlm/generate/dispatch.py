@@ -917,6 +917,17 @@ def _serial_whole_prefill_bytes(model, shape, cache_layers):
     return workspace, native_stage
 
 
+def _check_serial_cold_replay(manager, required, request_id, stage):
+    admitted = manager.serial_headroom(required)
+    print(
+        f"SABLE_APC request={request_id} recovery=replay "
+        f"stage={stage} required_bytes={required} admitted={int(admitted)}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return admitted
+
+
 def _select_serial_prefix(
     coordinator,
     state,
@@ -929,9 +940,44 @@ def _select_serial_prefix(
     suffix_is_text_only,
     prime_rope,
     request_id,
+    cold_retry=None,
 ):
     manager = coordinator.manager
     memory = manager.memory_plan
+
+    def report(route, boundary, layers=0, reason="none", replay=0):
+        print(
+            f"SABLE_APC request={request_id} route={route} restored_tokens={boundary} "
+            f"prefill_tokens={len(tokens) - boundary} layers={layers} "
+            f"replayed_tokens={replay} reason={reason}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    if cold_retry is not None:
+        stage, required = cold_retry
+        if stage == "known_layout":
+            required = max(
+                required,
+                memory.serial_bytes(None, 0, capacity, min(chunk_size, len(tokens))),
+            )
+            if not _check_serial_cold_replay(manager, required, request_id, stage):
+                report("rejected", 0, reason="pressure")
+                raise _apc.APCColdCapacityError(
+                    "Insufficient memory for serial prefill",
+                    stage=stage,
+                    required_bytes=required,
+                )
+        elif not manager.serial_headroom(0):
+            report("rejected", 0, reason="pressure")
+            raise _apc.APCColdCapacityError(
+                "Insufficient memory for serial prefill",
+                stage="reserve",
+                required_bytes=0,
+            )
+        report("cold", 0, reason="capacity_retry")
+        return None, 0
+
     live, snapshot, shared = _probe_live_prefix(
         (
             state
@@ -991,15 +1037,6 @@ def _select_serial_prefix(
         )
     )
 
-    def report(route, boundary, layers=0, reason="none", replay=0):
-        print(
-            f"SABLE_APC request={request_id} route={route} restored_tokens={boundary} "
-            f"prefill_tokens={len(tokens) - boundary} layers={layers} "
-            f"replayed_tokens={replay} reason={reason}",
-            file=sys.stderr,
-            flush=True,
-        )
-
     def release_live():
         nonlocal live, snapshot, release_bytes
         if state is not None:
@@ -1048,6 +1085,12 @@ def _select_serial_prefix(
     )
     if not manager.prepare_serial_cold(required):
         report("rejected", 0, reason="pressure")
+        if required > 0:
+            raise _apc.APCColdCapacityError(
+                "Insufficient memory for serial prefill",
+                stage="known_layout",
+                required_bytes=required,
+            )
         raise _apc.APCAdmissionError("Insufficient memory for serial prefill")
     report("cold", 0, reason=reason)
     return None, 0
@@ -1155,6 +1198,7 @@ def stream_generate(
     # never reaches generate_step / the model.
     session_retention = kwargs.pop("session_retention", None)
     serial_apc = kwargs.pop("_serial_apc", False)
+    cold_retry = kwargs.pop("_serial_cold_retry", None)
     # Fork: carry the served context cap only into optional history retirement.
     retention_context_limit = kwargs.pop("_session_retention_context_limit", None)
     serial_request_id = kwargs.pop("_serial_request_id", None)
@@ -1370,18 +1414,37 @@ def stream_generate(
                     model, input_ids, mask, kwargs
                 ),
                 request_id=serial_request_id,
+                cold_retry=cold_retry,
             )
             if restored is not None:
                 apply_prefix(prefix_len, restored)
-            elif not apc_manager.memory_plan.has_serial_layout():
+            elif (
+                cold_retry is not None and cold_retry[0] == "measured"
+            ) or not apc_manager.memory_plan.has_serial_layout():
+
+                def require_cold_guard(required, message, stage):
+                    if cold_retry is not None:
+                        if not apc_manager.serial_headroom(required):
+                            raise _apc.APCColdCapacityError(
+                                message, stage=stage, required_bytes=required
+                            )
+                    elif not apc_manager.prepare_serial_cold(required):
+                        raise _apc.APCAdmissionError(message)
 
                 def admit_cold_cache(prompt_cache, offset, floor):
                     memory = apc_manager.memory_plan
-                    memory.observe_cache(prompt_cache, offset)
-                    memory.serial_capacity_floor = max(
-                        memory.serial_capacity_floor, floor
-                    )
-                    if not memory.has_serial_layout():
+                    if cold_retry is None:
+                        memory.observe_cache(prompt_cache, offset)
+                        memory.serial_capacity_floor = max(
+                            memory.serial_capacity_floor, floor
+                        )
+                        measured = memory.has_serial_layout()
+                    else:
+                        components = cache_memory_components(prompt_cache, offset)
+                        measured = bool(components) and all(
+                            c.source_bytes for c in components
+                        )
+                    if not measured:
                         raise _apc.APCAdmissionError(
                             "Could not measure the serial prompt cache layout"
                         )
@@ -1396,9 +1459,18 @@ def stream_generate(
                         ),
                         live=True,
                     )
-                    if not apc_manager.prepare_serial_cold(required):
-                        raise _apc.APCAdmissionError(
-                            "Insufficient memory for the measured serial prompt cache"
+                    if cold_retry is not None:
+                        required = max(required, cold_retry[1])
+                        admitted = _check_serial_cold_replay(
+                            apc_manager, required, serial_request_id, "measured"
+                        )
+                    else:
+                        admitted = apc_manager.prepare_serial_cold(required)
+                    if not admitted:
+                        raise _apc.APCColdCapacityError(
+                            "Insufficient memory for the measured serial prompt cache",
+                            stage="measured",
+                            required_bytes=required,
                         )
 
                 def check_whole_prefill(shape, prompt_cache, *, measured=False):
@@ -1416,10 +1488,11 @@ def stream_generate(
                         native_stage = max(
                             native_stage, 2 * sum(c.source_bytes for c in components)
                         )
-                    if not apc_manager.prepare_serial_cold(workspace + native_stage):
-                        raise _apc.APCAdmissionError(
-                            "Insufficient memory for whole-input serial prefill"
-                        )
+                    require_cold_guard(
+                        workspace + native_stage,
+                        "Insufficient memory for whole-input serial prefill",
+                        "whole_input",
+                    )
 
                 kwargs["_serial_prefill_admission"] = admit_cold_cache
                 kwargs["_serial_whole_prefill_check"] = check_whole_prefill
@@ -1579,9 +1652,11 @@ def stream_generate(
             ),
             default=0,
         )
-        if minimum_bytes and not apc_manager.prepare_serial_cold(minimum_bytes):
-            raise _apc.APCAdmissionError(
-                "Insufficient memory for the serial cache capacity floor"
+        if minimum_bytes:
+            require_cold_guard(
+                minimum_bytes,
+                "Insufficient memory for the serial cache capacity floor",
+                "floor",
             )
 
     total_prompt_tokens = reused_prefix_len + input_ids.size

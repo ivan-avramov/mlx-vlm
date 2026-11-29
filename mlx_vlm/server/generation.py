@@ -2385,6 +2385,7 @@ class ResponseGenerator:
         # Local import to avoid a circular dependency at module load and so
         # the cached-path heartbeat tests can monkeypatch
         # ``sys.modules["mlx_vlm.generate"].stream_generate``.
+        from .. import apc as cold_apc
         from ..generate import stream_generate as _stream_generate
 
         # Heartbeat watchdog. stream_generate yields nothing during prefill —
@@ -2418,17 +2419,73 @@ class ResponseGenerator:
         # over-counts length-terminated requests by one.
         counted_tokens = 0
 
-        # Fork (P369 round-2 F5): hold the stream so every exit closes it NOW; a
-        # closed (not exhausted) stream retires the session (see dispatch).
-        stream = None
-        try:
-            stream = _stream_generate(
+        def open_stream(**retry_kwargs):
+            return _stream_generate(
                 model=self.model,
                 processor=self.processor,
                 prompt=prompt,
                 image=images if images else None,
                 vision_cache=self.vision_cache,
                 **gen_kwargs,
+                **retry_kwargs,
+            )
+
+        def stream_with_cold_recovery():
+            """Recheck the failed cold charge after unwinding the generation attempt."""
+            retry = {}
+            while True:
+                stream = None
+                yielded = False
+                try:
+                    stream = open_stream(**retry)
+                    for chunk in stream:
+                        yielded = True
+                        yield chunk
+                    return
+                except MemoryError as error:
+                    if yielded or not isinstance(error, cold_apc.APCColdCapacityError):
+                        raise
+                    stage, required = error.stage, error.required_bytes
+                finally:
+                    getattr(stream, "close", lambda: None)()
+                    stream = None
+
+                # The exception traceback can keep the failed graph and KV cache
+                # live until the exception handler has exited.
+                gc.collect()
+                mx.clear_cache()
+                if serial_request.serial_cancel.is_set():
+                    return
+                if retry:
+                    print(
+                        f"SABLE_APC request={serial_request.request_id} "
+                        f"recovery=exhausted stage={stage} required_bytes={required}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    raise cold_apc.APCColdCapacityUnavailable()
+
+                admitted = apc_manager.serial_headroom(required)
+                print(
+                    f"SABLE_APC request={serial_request.request_id} recovery=recheck "
+                    f"stage={stage} required_bytes={required} admitted={int(admitted)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if not admitted:
+                    raise cold_apc.APCColdCapacityUnavailable()
+                if serial_request.serial_cancel.is_set():
+                    return
+                retry["_serial_cold_retry"] = (stage, required)
+
+        # Fork (P369 round-2 F5): hold the stream so every exit closes it NOW; a
+        # closed (not exhausted) stream retires the session (see dispatch).
+        stream = None
+        try:
+            stream = (
+                stream_with_cold_recovery()
+                if serial_request is not None and apc_manager is not None
+                else open_stream()
             )
             for chunk in stream:
                 # Serial APC has a queue-safe request-owned cancellation event.

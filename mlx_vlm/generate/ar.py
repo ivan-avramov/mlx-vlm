@@ -485,6 +485,7 @@ def generate_step(
         frequency_penalty,
         frequency_context_size,
     )
+    built_in_processor_count = len(processors)
     if logits_processors is not None:
         processors.extend(logits_processors)
 
@@ -634,10 +635,27 @@ def generate_step(
                 # Finish the whole-input graph before allocating cache floors.
                 mx.eval(logits)
 
-            for processor in processors:
+            defer_request_processors = (
+                serial_prefill_admission is not None
+                and len(processors) > built_in_processor_count
+            )
+            early_processors = (
+                processors[:built_in_processor_count]
+                if defer_request_processors
+                else processors
+            )
+            for processor in early_processors:
                 logits = processor(tokens, logits)
 
+            if defer_request_processors:
+                # Finish the forward before reserving cache floors. Request
+                # processors can advance state that a cold retry reuses.
+                mx.eval(logits)
             update_prompt_cache()
+            if defer_request_processors:
+                mx.eval([entry.state for entry in prompt_cache])
+                for processor in processors[built_in_processor_count:]:
+                    logits = processor(tokens, logits)
 
             logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
             y = _sample_with_positions(
