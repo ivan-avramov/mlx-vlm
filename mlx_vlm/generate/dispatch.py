@@ -929,7 +929,6 @@ def _check_serial_cold_replay(manager, required, request_id, stage):
     return admitted
 
 
-# Fork: serial APC selects an affordable prefix or admits a cold allocation.
 def _select_serial_prefix(
     coordinator,
     state,
@@ -944,6 +943,7 @@ def _select_serial_prefix(
     request_id,
     cold_retry=None,
 ):
+    # Fork: serial APC selects an affordable prefix or admits a cold allocation.
     manager = coordinator.manager
     memory = manager.memory_plan
 
