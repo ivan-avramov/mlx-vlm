@@ -1634,12 +1634,19 @@ class ResponseGenerator:
         self.requests: Queue = Queue()
         self._stop = False
         self._ready = Event()
+        # Fork: model loading and request-loop readiness are separate states.
+        self._requests_ready = False
         self._load_error: Optional[Exception] = None
         self._cancelled: set = set()
         self._cancel_lock = Lock()
         self._tokenizer_lock = Lock()
         self._thread = Thread(target=self._run, daemon=True)
         self._thread.start()
+
+    @property
+    def ready_for_requests(self) -> bool:
+        """Fork: report completed request-loop setup until stop or worker exit."""
+        return self._requests_ready and not self._stop
 
     def _effective_prefill_step_size(self) -> int:
         prefill_step_size = getattr(self, "prefill_step_size", None)
@@ -3181,6 +3188,7 @@ class ResponseGenerator:
         try:
             self._run_impl()
         finally:
+            self._requests_ready = False  # Fork: fail readiness before cleanup.
             self._stop = True
             wire_context = getattr(self, "_wire_context", None)
             if wire_context is not None:
@@ -3528,6 +3536,7 @@ class ResponseGenerator:
         # uid -> {rqueue, tokens, gen_kwargs}
         active: dict = {}
         max_num_seqs = get_max_num_seqs()
+        self._requests_ready = True  # Fork: ordinary request-loop setup completed.
         while not (
             self._stop
             and not active
@@ -3713,6 +3722,7 @@ class ResponseGenerator:
                 mx.clear_cache()
                 gc.collect()
 
+        self._requests_ready = False  # Fork: request loop ended; cleanup follows.
         if batch_gen is not None and callable(getattr(batch_gen, "close", None)):
             batch_gen.close()
         for session, (_, checkpoint, _, _) in suspended.items():
@@ -3735,6 +3745,7 @@ class ResponseGenerator:
         max_num_seqs = get_max_num_seqs()
         scheduler = DistributedBatchScheduler(runtime.distributed_worker)
         self.distributed_schedule = scheduler
+        self._requests_ready = True  # Fork: distributed scheduler setup completed.
         while True:
             try:
                 scheduler.continuations(self, groups, suspended, max_num_seqs)
@@ -3742,6 +3753,7 @@ class ResponseGenerator:
                     self, groups, max_num_seqs
                 )
             except Exception as error:
+                self._requests_ready = False  # Fork: scheduler failed.
                 scheduler.abort(error, self, groups)
                 break
             if should_stop:
@@ -3786,6 +3798,7 @@ class ResponseGenerator:
                         engine.remove(uid)
                     active.clear()
 
+        self._requests_ready = False  # Fork: distributed request loop ended.
         for session, (_, checkpoint, _, _) in suspended.items():
             session.dispose("The model was unloaded. Regenerate the response.")
             BatchGenerator.discard(checkpoint)
@@ -3826,6 +3839,7 @@ class ResponseGenerator:
             output.put(None)
 
         try:
+            self._requests_ready = True  # Fork: diffusion request-loop setup completed.
             while not self._stop:
                 cancelled.update(self._drain_cancellations())
                 for uid, (output, _) in list(active.items()):
@@ -3901,6 +3915,7 @@ class ResponseGenerator:
                         mx.clear_cache()
                     break
         finally:
+            self._requests_ready = False  # Fork: diffusion loop ended or failed.
             for uid in list(active):
                 release(
                     uid, ValueError("The model was unloaded. Regenerate the response.")

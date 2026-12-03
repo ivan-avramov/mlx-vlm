@@ -73,6 +73,8 @@ from .session_manager import clear_session_caches  # Fork: per-chat session cach
 DEFAULT_SERVER_HOST = "0.0.0.0"
 DEFAULT_SERVER_PORT = 8080
 SERVER_API_KEY_ENV = "MLX_VLM_SERVER_API_KEY"
+# Fork: manager readiness is bound to one worker launch and its primary model.
+WORKER_LAUNCH_ID_ENV = "MLX_VLM_WORKER_LAUNCH_ID"
 
 logger = logging.getLogger("mlx_vlm.server")
 
@@ -503,6 +505,8 @@ async def lifespan(app):
 @asynccontextmanager
 async def _application_lifespan(app):
     model_path = os.environ.pop("MLX_VLM_PRELOAD_MODEL", None)
+    # Fork: retain the configured primary path after consuming the preload env.
+    app.state.worker_ready_model_path = model_path
     adapter_path = os.environ.pop("MLX_VLM_PRELOAD_ADAPTER", None)
     preload_models = (
         (model_path, adapter_path, "text_generation", "language model"),
@@ -559,13 +563,14 @@ async def _application_lifespan(app):
     stopping = Event()
     preload_task = asyncio.create_task(_preload_models(preload_models, stopping))
     try:
-        # Fork: MLX-Serve treats any HTTP 200 from /health as ready and
+        # Fork: keyless MLX-Serve treats any HTTP 200 from /health as ready and
         # detects a failed primary preload by observing the process exit.
         # Complete preload before publishing ASGI startup, as before.
         await asyncio.shield(preload_task)
         async with checkpoint_cleanup():
             yield
     finally:
+        app.state.worker_ready_model_path = None
         stopping.set()
         try:
             if not preload_task.done():
@@ -1579,6 +1584,31 @@ async def route_distributed_request(request: Request, call_next):
         return JSONResponse(
             {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
         )
+
+
+@app.head("/_mlx_ready", include_in_schema=False)
+async def managed_worker_ready(request: Request):
+    # Fork: status-only launch handshake; detailed health still requires bearer auth.
+    launch_id = os.environ.get(WORKER_LAUNCH_ID_ENV, "")
+    if (
+        _server_api_key() is None
+        or len(launch_id) != 32
+        or any(char not in "0123456789abcdef" for char in launch_id)
+    ):
+        return Response(status_code=404)
+    cache = _model_cache_registry().for_kind("text_generation")
+    model_path = getattr(request.app.state, "worker_ready_model_path", None)
+    response_generator = runtime.response_generator
+    if (
+        runtime.preload_in_progress
+        or "text_generation" in runtime.preload_failures
+        or model_path is None
+        or cache.get("model_path") != model_path
+        or response_generator is None
+        or not response_generator.ready_for_requests
+    ):
+        return Response(status_code=503)
+    return Response(status_code=204, headers={"X-MLX-Worker-Launch": launch_id})
 
 
 @app.get("/health")
