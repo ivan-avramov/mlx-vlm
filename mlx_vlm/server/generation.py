@@ -2311,6 +2311,8 @@ class ResponseGenerator:
             gen_kwargs["_serial_request_id"] = serial_request.request_id
             gen_kwargs["_serial_before_user"] = self.serial_before_user
             gen_kwargs["_serial_cancelled"] = serial_request.serial_cancel.is_set
+            if apc_manager is not None:
+                gen_kwargs["_serial_context_limit"] = get_configured_context_limit()
             if args.cache_prefix is not None:
                 gen_kwargs["_serial_prefix_limit"] = args.cache_checkpoint_len
             if serial_request.audio:

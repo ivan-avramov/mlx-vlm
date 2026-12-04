@@ -1174,6 +1174,54 @@ def _read_safetensors_axis0_slice(
     return _mlx_array_from_safetensors_bytes(memoryview(raw), sliced_entry)
 
 
+def _psutil_available_bytes() -> Optional[int]:
+    try:
+        import psutil  # type: ignore
+
+        return int(psutil.virtual_memory().available)
+    except Exception:
+        return None
+
+
+def _read_vm_stat_available_bytes(
+    executable: str, *, include_speculative: bool = False, timeout: float = 1.0
+) -> Optional[int]:
+    try:
+        import subprocess
+
+        out = subprocess.check_output([executable], timeout=timeout).decode("utf-8")
+        page_size = None
+        pages = {"Pages free": None, "Pages inactive": None}
+        if include_speculative:
+            pages["Pages speculative"] = None
+        for line in out.splitlines():
+            if "page size of" in line:
+                # "Mach Virtual Memory Statistics: (page size of 16384 bytes)"
+                m = re.search(r"page size of (\d+) bytes", line)
+                if m:
+                    page_size = int(m.group(1))
+            else:
+                label, colon, count = line.partition(":")
+                if colon and label in pages:
+                    pages[label] = int(count.strip().rstrip("."))
+        if include_speculative and (
+            not page_size or any(count is None or count < 0 for count in pages.values())
+        ):
+            return None
+        return sum(count or 0 for count in pages.values()) * (
+            16384 if page_size is None else page_size
+        )
+    except Exception:
+        return None
+
+
+def _vm_stat_available_bytes() -> Optional[int]:
+    """Sample Darwin availability with the same page categories as psutil."""
+    return _read_vm_stat_available_bytes(
+        "/usr/bin/vm_stat", include_speculative=True, timeout=0.050
+    )
+
+
 def _free_ram_bytes() -> Optional[int]:
     """Best-effort reading of currently-available system RAM. Returns
     ``None`` when we can't tell, in which case the caller should treat the
@@ -1182,33 +1230,10 @@ def _free_ram_bytes() -> Optional[int]:
     Uses ``psutil`` when available; falls back to ``vm_stat`` on macOS.
     Never raises.
     """
-    try:
-        import psutil  # type: ignore
-
-        return int(psutil.virtual_memory().available)
-    except Exception:
-        pass
-    # macOS fallback: parse vm_stat. Cheap; runs in <2ms typically.
-    try:
-        import subprocess
-
-        out = subprocess.check_output(["vm_stat"], timeout=1.0).decode("utf-8")
-        page_size = 16384  # default on Apple Silicon; refined below
-        free_pages = 0
-        inactive_pages = 0
-        for line in out.splitlines():
-            if "page size of" in line:
-                # "Mach Virtual Memory Statistics: (page size of 16384 bytes)"
-                m = re.search(r"page size of (\d+) bytes", line)
-                if m:
-                    page_size = int(m.group(1))
-            elif line.startswith("Pages free:"):
-                free_pages = int(line.split(":")[1].strip().rstrip("."))
-            elif line.startswith("Pages inactive:"):
-                inactive_pages = int(line.split(":")[1].strip().rstrip("."))
-        return (free_pages + inactive_pages) * page_size
-    except Exception:
-        return None
+    available = _psutil_available_bytes()
+    return (
+        available if available is not None else _read_vm_stat_available_bytes("vm_stat")
+    )
 
 
 class DiskBlockStore:  # Fork: restore checkpoints through the shared capacity adapter.
@@ -3401,7 +3426,42 @@ class APCManager:
             min(limits) if limits else self.memory_max_bytes + self.memory_reserve_bytes
         )
 
-    def _make_room(self, allocation_bytes: int = 0, *, retain_bytes: int = 0) -> bool:
+    def _evict_idle_locked(self) -> Optional[int]:
+        """Evict one idle entry in the shared byte-budget eviction order."""
+        victim = next(
+            (
+                key
+                for key, entry in self._exact_cache.items()
+                if id(entry) not in self._exact_leases
+            ),
+            None,
+        )
+        if victim is not None:
+            released = _cache_nbytes(self._exact_cache.pop(victim).prompt_cache)
+        else:
+            block = self._free_head
+            while block is not None and block.block_hash is None:
+                block = block.next
+            if block is None:
+                return None
+            self._free_remove(block)
+            released = block.resident_bytes()
+            self.hash_table.pop(block.block_hash, None)
+            block.block_hash = None
+            block.token_ids = ()
+            block.release_components()
+            self._free_push(block)
+        self.stats.evictions += 1
+        self.stats.memory_evictions += 1
+        return released
+
+    def _make_room(
+        self,
+        allocation_bytes: int = 0,
+        *,
+        retain_bytes: int = 0,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> bool:
         """Evict idle APC state before allocating; never alter leased blocks."""
         required = self.memory_reserve_bytes + (
             self._prefill_reserve_bytes + allocation_bytes
@@ -3419,35 +3479,16 @@ class APCManager:
             )
             evicted = 0
             while resident > target:
-                victim = next(
-                    (
-                        key
-                        for key, entry in self._exact_cache.items()
-                        if id(entry) not in self._exact_leases
-                    ),
-                    None,
-                )
-                if victim is not None:
-                    resident -= _cache_nbytes(
-                        self._exact_cache.pop(victim).prompt_cache
-                    )
-                else:
-                    block = self._free_head
-                    while block is not None and block.block_hash is None:
-                        block = block.next
-                    if block is None:
-                        break
-                    self._free_remove(block)
-                    resident -= block.resident_bytes()
-                    self.hash_table.pop(block.block_hash, None)
-                    block.block_hash = None
-                    block.token_ids = ()
-                    block.release_components()
-                    self._free_push(block)
-                self.stats.evictions += 1
-                self.stats.memory_evictions += 1
+                if cancelled is not None and cancelled():
+                    return False
+                released = self._evict_idle_locked()
+                if released is None:
+                    break
+                resident -= released
                 evicted += 1
         if evicted or self._memory_headroom() < required:
+            if cancelled is not None and cancelled():
+                return False
             mx.clear_cache()
         return (
             resident + retain_bytes <= self.memory_max_bytes
@@ -3555,8 +3596,58 @@ class APCManager:
             self.memory_reserve_bytes + required
         )
 
-    def prepare_serial_cold(self, required):
+    def _prepare_serial_allocation(self, allocation_bytes, *, advise_host, cancelled):
+        """Enforce hard limits while using availability to guide eviction only."""
+        working_set = self._working_set_bytes
+        if working_set is None or working_set <= 0:
+            return False
+        required = self.memory_reserve_bytes + max(
+            self._prefill_reserve_bytes, allocation_bytes
+        )
+        with self.lock:
+            resident = self._resident_bytes_locked()
+            evicted = False
+            while True:
+                if cancelled is not None and cancelled():
+                    return False
+                host_short = False
+                if advise_host:
+                    available = _psutil_available_bytes()
+                    reclaimable = mx.get_cache_memory()
+                    if available is None or available + reclaimable < required:
+                        fresh = _vm_stat_available_bytes()
+                        if fresh is not None:
+                            available = fresh
+                    host_short = (
+                        available is not None and available + reclaimable < required
+                    )
+                device_fits = working_set - mx.get_active_memory() >= required
+                if device_fits and resident <= self.memory_max_bytes and not host_short:
+                    break
+                if cancelled is not None and cancelled():
+                    return False
+                released = self._evict_idle_locked()
+                if released is None:
+                    break
+                resident -= released
+                evicted = True
+        if cancelled is not None and cancelled():
+            return False
+        if evicted or host_short or not device_fits:
+            mx.clear_cache()
+        return (
+            resident <= self.memory_max_bytes
+            and working_set - mx.get_active_memory() >= required
+        )
+
+    def prepare_serial_cold(self, required, *, allocation_first=False, cancelled=None):
         """Reclaim idle APC state only once cold execution has been selected."""
+        if allocation_first:
+            return self._prepare_serial_allocation(
+                required, advise_host=False, cancelled=cancelled
+            )
+        if cancelled is not None and cancelled():
+            return False
         if self.serial_headroom(required):
             return True
         with self.lock:
@@ -3571,7 +3662,9 @@ class APCManager:
             )
         if not self.serial_headroom(required, release_bytes=idle_bytes):
             return False
-        return self._make_room(required)
+        if cancelled is None:
+            return self._make_room(required)
+        return self._make_room(required, cancelled=cancelled)
 
     def restore_serial_exact(
         self,
@@ -3580,6 +3673,8 @@ class APCManager:
         *,
         extra_hash,
         capacity,
+        allocation_first=False,
+        cancelled=None,
     ):
         """Lease, clone and verify a selected exact checkpoint."""
 
@@ -3599,12 +3694,28 @@ class APCManager:
             source = current_entry()
             if source is None or id(source) in self._exact_leases:
                 return None
-            if not self.serial_headroom(candidate.required_bytes):
+            if cancelled is not None and cancelled():
+                return None
+            if not allocation_first and not self.serial_headroom(
+                candidate.required_bytes
+            ):
                 self.stats.memory_skips += 1
                 return None
             self._exact_leases.add(id(source))
         try:
-            if not self._make_room(candidate.required_bytes):
+            if allocation_first:
+                admitted = self._prepare_serial_allocation(
+                    candidate.required_bytes, advise_host=True, cancelled=cancelled
+                )
+            elif cancelled is None:
+                admitted = self._make_room(candidate.required_bytes)
+            else:
+                admitted = self._make_room(
+                    candidate.required_bytes, cancelled=cancelled
+                )
+            if cancelled is not None and cancelled():
+                return None
+            if not admitted:
                 with self.lock:
                     self.stats.memory_skips += 1
                 return None
@@ -3612,7 +3723,8 @@ class APCManager:
                 source.prompt_cache, min_capacity_tokens=capacity
             )
             if (
-                restored is None
+                (cancelled is not None and cancelled())
+                or restored is None
                 or serial_cache_boundary(restored) != candidate.prefix_len
             ):
                 return None

@@ -929,6 +929,32 @@ def _check_serial_cold_replay(manager, required, request_id, stage):
     return admitted
 
 
+def _has_native_serial_preallocation(prompt_cache, capacity):
+    # Fork: permit only native 16-bit preallocating KV and known recurrent state.
+    native_dtypes = (mx.float16, mx.bfloat16)
+    pending = list(prompt_cache or ())
+    has_native_kv = False
+    while pending:
+        entry = pending.pop()
+        if type(entry) is cache.PreallocKVCache:
+            if entry.prealloc_tokens != capacity:
+                return False
+            for buffer in (entry.keys, entry.values):
+                if buffer is None or getattr(buffer, "size", 0) <= 0:
+                    return False
+                dtype = getattr(buffer, "dtype", None)
+                if dtype is None or dtype not in native_dtypes:
+                    return False
+            has_native_kv = True
+        elif type(entry) is cache.CacheList:
+            pending.extend(entry.caches)
+        elif isinstance(entry, (list, tuple)):
+            pending.extend(entry)
+        elif type(entry) is not cache.ArraysCache:
+            return False
+    return has_native_kv
+
+
 def _select_serial_prefix(
     coordinator,
     state,
@@ -942,8 +968,10 @@ def _select_serial_prefix(
     prime_rope,
     request_id,
     cold_retry=None,
+    allocation_first=False,
+    cancelled=None,
 ):
-    # Fork: serial APC selects an affordable prefix or admits a cold allocation.
+    # Fork: full native serial cache switches can try the longest exact match.
     manager = coordinator.manager
     memory = manager.memory_plan
 
@@ -956,6 +984,8 @@ def _select_serial_prefix(
             flush=True,
         )
 
+    if cancelled is not None and cancelled():
+        return None, 0
     if cold_retry is not None:
         stage, required = cold_retry
         if stage == "known_layout":
@@ -996,7 +1026,13 @@ def _select_serial_prefix(
         maximum=maximum,
         suffix_is_text_only=suffix_is_text_only,
     )
+    # Decide before the affordability check can discard a usable live boundary.
+    allocation_first = allocation_first and not live
+    admission_options = (
+        {"cancelled": cancelled} if allocation_first and cancelled is not None else {}
+    )
     old_cache = state.cache if state is not None else None
+    has_live_cache = bool(old_cache)
     old_count = len(state.token_ids or ()) if state is not None else 0
     # A useful live fallback must survive an unsuccessful APC restore.
     release_bytes = (
@@ -1030,27 +1066,41 @@ def _select_serial_prefix(
             (candidate for candidate in matches if candidate.prefix_len == shared),
             None,
         )
+    text_matches = (
+        candidate for candidate in matches if suffix_is_text_only(candidate.prefix_len)
+    )
+    first_candidate = next(text_matches, None) if allocation_first else None
     candidates = (
         candidate
-        for candidate in matches
-        if suffix_is_text_only(candidate.prefix_len)
-        and manager.serial_headroom(
+        for candidate in text_matches
+        if manager.serial_headroom(
             candidate.required_bytes, release_bytes=0 if live else release_bytes
         )
     )
 
+    live_released = False
+
     def release_live():
-        nonlocal live, snapshot, release_bytes
-        if state is not None:
+        nonlocal live, snapshot, release_bytes, live_released
+        if state is not None and not live_released:
             state.clear()
+            live_released = True
         live, snapshot, release_bytes = 0, None, 0
 
-    candidate = next(candidates, None)
+    candidate = (
+        first_candidate if first_candidate is not None else next(candidates, None)
+    )
     reason = "pressure" if (matches or shared) else "no_match"
     if live or candidate is not None:
         if prime_rope():
             while candidate is not None and candidate.prefix_len > live:
-                if not live and not manager.serial_headroom(candidate.required_bytes):
+                if cancelled is not None and cancelled():
+                    return None, 0
+                options = admission_options
+                if candidate is first_candidate:
+                    release_live()
+                    options = {**admission_options, "allocation_first": True}
+                elif not live and not manager.serial_headroom(candidate.required_bytes):
                     # We have no affordable live fallback. Try the real
                     # headroom after release before allocating any APC state.
                     release_live()
@@ -1059,7 +1109,10 @@ def _select_serial_prefix(
                     tokens,
                     extra_hash=extra_hash,
                     capacity=capacity,
+                    **options,
                 )
+                if cancelled is not None and cancelled():
+                    return None, 0
                 if restored is not None:
                     if branch_point is not None:
                         manager.promote_serial_root(branch_point)
@@ -1068,7 +1121,11 @@ def _select_serial_prefix(
                     return restored, candidate.prefix_len
                 reason = "restore_invalidated"
                 candidate = next(candidates, None)
-            if live and manager.serial_headroom(live_required):
+            if (
+                live
+                and manager.serial_headroom(live_required)
+                and (cancelled is None or not cancelled())
+            ):
                 if branch_point is not None:
                     manager.promote_serial_root(branch_point)
                 restored = _restore_live_prefix(state, live, snapshot)
@@ -1077,6 +1134,8 @@ def _select_serial_prefix(
         else:
             reason = "rope"
 
+    if cancelled is not None and cancelled():
+        return None, 0
     release_live()
     # Until a real prefill measures the layout, this is admission for a
     # bounded initial chunk only. The decoder checks the full allocation later.
@@ -1085,7 +1144,12 @@ def _select_serial_prefix(
         if memory.has_serial_layout()
         else 0
     )
-    if not manager.prepare_serial_cold(required):
+    if allocation_first and first_candidate is None and has_live_cache and required > 0:
+        admission_options = {**admission_options, "allocation_first": True}
+    admitted = manager.prepare_serial_cold(required, **admission_options)
+    if cancelled is not None and cancelled():
+        return None, 0
+    if not admitted:
         report("rejected", 0, reason="pressure")
         if required > 0:
             raise _apc.APCColdCapacityError(
@@ -1201,6 +1265,7 @@ def stream_generate(
     session_retention = kwargs.pop("session_retention", None)
     serial_apc = kwargs.pop("_serial_apc", False)
     cold_retry = kwargs.pop("_serial_cold_retry", None)
+    serial_context_limit = kwargs.pop("_serial_context_limit", None)
     # Fork: carry the served context cap only into optional history retirement.
     retention_context_limit = kwargs.pop("_session_retention_context_limit", None)
     serial_request_id = kwargs.pop("_serial_request_id", None)
@@ -1401,6 +1466,22 @@ def stream_generate(
                 kwargs.get("max_kv_size") or 0,
                 apc_manager.memory_plan.serial_capacity_floor,
             )
+            # Fork: allocation-first admission requires full served-capacity preallocation.
+            allocation_first = (
+                sys.platform == "darwin"
+                and (apc_manager._working_set_bytes or 0) > 0
+                and type(capacity) is int
+                and capacity > 0
+                and serial_context_limit == capacity
+                and kwargs.get("kv_prealloc_tokens") == capacity
+                and all(
+                    kwargs.get(key) is None
+                    for key in ("kv_bits", "kv_key_bits", "kv_value_bits")
+                )
+                and apc_manager.memory_plan.has_serial_layout()
+                and prompt_cache_state is not None
+                and _has_native_serial_preallocation(prompt_cache_state.cache, capacity)
+            )
             chunk_size = kwargs.get("prefill_step_size", DEFAULT_PREFILL_STEP_SIZE)
             chunk_size = chunk_size or original_prompt_length
             restored, prefix_len = _select_serial_prefix(
@@ -1417,7 +1498,11 @@ def stream_generate(
                 ),
                 request_id=serial_request_id,
                 cold_retry=cold_retry,
+                allocation_first=allocation_first,
+                cancelled=serial_cancelled,
             )
+            if serial_cancelled is not None and serial_cancelled():
+                return
             if restored is not None:
                 apply_prefix(prefix_len, restored)
             elif (

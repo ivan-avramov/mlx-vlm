@@ -268,12 +268,16 @@ class APCCoordinator:
         *,
         extra_hash,
         capacity,
+        allocation_first=False,
+        cancelled=None,
     ):
         return self.manager.restore_serial_exact(
             candidate,
             token_ids,
             extra_hash=extra_hash,
             capacity=capacity,
+            allocation_first=allocation_first,
+            cancelled=cancelled,
         )
 
     def checkpoint_len(
