@@ -1175,6 +1175,7 @@ def _read_safetensors_axis0_slice(
 
 
 def _psutil_available_bytes() -> Optional[int]:
+    # Fork: keep the primary reading separate from the restore fallback.
     try:
         import psutil  # type: ignore
 
@@ -1186,6 +1187,7 @@ def _psutil_available_bytes() -> Optional[int]:
 def _read_vm_stat_available_bytes(
     executable: str, *, include_speculative: bool = False, timeout: float = 1.0
 ) -> Optional[int]:
+    # Fork: keep both readers on the same page accounting when comparing them.
     try:
         import subprocess
 
@@ -1217,6 +1219,7 @@ def _read_vm_stat_available_bytes(
 
 def _vm_stat_available_bytes() -> Optional[int]:
     """Sample Darwin availability with the same page categories as psutil."""
+    # Fork: bound the fresh sample on the native restore path.
     return _read_vm_stat_available_bytes(
         "/usr/bin/vm_stat", include_speculative=True, timeout=0.050
     )
