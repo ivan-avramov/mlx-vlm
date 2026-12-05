@@ -4100,6 +4100,9 @@ class PreallocKVCache(KVCache):
         this session is used (see ``mlx_vlm/generate/common.py``'s
         ``_shrink_cache_entries`` / ``_SESSION_SHRINK_ON_RETIRE``).
         """
+        return self._shrink_to_offset(retiring=False)
+
+    def _shrink_to_offset(self, *, retiring):
         if self.keys is None:
             return 0, 0
         capacity = self.keys.shape[2]
@@ -4108,6 +4111,14 @@ class PreallocKVCache(KVCache):
         )
         before = self.keys.nbytes + self.values.nbytes
         if target >= capacity:
+            return before, before
+        # Fork: avoid copying almost-full native buffers at session retirement.
+        # If the floor was raised above capacity, keep the shrink-and-re-floor path.
+        if (
+            retiring
+            and 0 < self.prealloc_tokens <= capacity
+            and (capacity - target) * 32 < capacity
+        ):
             return before, before
         B, n_kv_heads, _, k_head_dim = self.keys.shape
         v_head_dim = self.values.shape[3]

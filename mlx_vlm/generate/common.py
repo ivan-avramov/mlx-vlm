@@ -697,8 +697,7 @@ def session_retain_prompt_end() -> bool:
 
 
 def _shrink_cache_entries(entries) -> None:
-    """Recursively call ``shrink_to_offset()`` on every cache leaf that
-    implements it.
+    """Recursively shrink cache leaves that expose ``shrink_to_offset()``.
 
     Only ``PreallocKVCache``, ``PreallocQuantizedKVCache``
     (``models/cache.py``) and ``TurboQuantKVCache`` (``turboquant.py``)
@@ -723,7 +722,16 @@ def _shrink_cache_entries(entries) -> None:
     shrink = getattr(entries, "shrink_to_offset", None)
     if shrink is None:
         return
-    before, after = shrink()
+    # Fork: apply the native retirement threshold to the base method, including
+    # inherited uses. Custom shrink methods retain their zero-argument call.
+    if (
+        isinstance(entries, PreallocKVCache)
+        and getattr(shrink, "__self__", None) is entries
+        and getattr(shrink, "__func__", None) is PreallocKVCache.shrink_to_offset
+    ):
+        before, after = entries._shrink_to_offset(retiring=True)
+    else:
+        before, after = shrink()
     if after < before:
         logger.info(
             "Session cache shrink-on-retire: %s offset=%s reduced owned "
