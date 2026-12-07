@@ -61,7 +61,6 @@ class EmbeddingGemma2ProcessorKwargs(ProcessingKwargs, total=False):
 
 
 class EmbeddingGemma2Processor(ProcessorMixin):
-    # Fork: support modality validation and kwargs merging on Transformers 5.14 through 5.24.
     valid_processor_kwargs = EmbeddingGemma2ProcessorKwargs
 
     def check_argument_for_proper_class(self, argument_name, argument):
@@ -283,6 +282,10 @@ class EmbeddingGemma2Processor(ProcessorMixin):
         super().validate_inputs(
             images=images, text=text, videos=videos, audio=audio, **kwargs
         )
+        if text is None and images is None and (videos is None) and (audio is None):
+            raise ValueError(
+                "You must provide at least one of `text`, `images`, `videos`, or `audio`."
+            )
         if audio is not None and (
             self.audio_token is None or self.boa_token is None or self.eoa_token is None
         ):
@@ -464,6 +467,7 @@ class EmbeddingGemma2Processor(ProcessorMixin):
         processor.__dict__ = {k: v for k, v in self.__dict__.items() if k in saved}
         return ProcessorMixin.to_dict(processor)
 
+    # Fork: Transformers 5.14 and 5.20 require an explicit kwargs class.
     def _merge_kwargs(
         self,
         ModelProcessorKwargs=EmbeddingGemma2ProcessorKwargs,

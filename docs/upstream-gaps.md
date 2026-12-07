@@ -4,6 +4,13 @@ Supersedes `post-merge-gaps-2026-08-06.md`, which is kept for its incident
 history but should not be treated as current. Corrections to it are marked
 **[correction]** below.
 
+## EmbeddingGemma2 processor compatibility in 0.8.4
+
+Upstream `0fd7f443` now forwards audio and video to input validation, so the
+fork can take that method verbatim. Keep the explicit kwargs class default
+while supporting Transformers 5.14 and 5.20. Their base implementation
+requires the class even though Transformers 5.24 can resolve it itself.
+
 ## TurboQuant attention routing in 0.8.3
 
 Direct `cache.quantized_attention` calls use the upstream fused/packed
