@@ -197,7 +197,9 @@ class Qwen3VLMoEVisionBlock(nn.Module):
 
 class VisionModel(nn.Module):
     # Fork: forward the Qwen3.5 runtime's internal patch projection selector.
-    def __init__(self, config: VisionConfig, *, _use_conv3d_patch: bool = False) -> None:
+    def __init__(
+        self, config: VisionConfig, *, _use_conv3d_patch: bool = False
+    ) -> None:
         super().__init__()
         self.config = config
         self.model_type = config.model_type

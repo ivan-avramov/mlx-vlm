@@ -28,7 +28,8 @@ class Model(Qwen3_5Model):
         # Fork: preserve the released patch projection for this runtime model.
         self.vision_tower = VisionModel(
             config.vision_config,
-            _use_conv3d_patch=type(self) is Model and config.model_type == "qwen3_5_moe",
+            _use_conv3d_patch=type(self) is Model
+            and config.model_type == "qwen3_5_moe",
         )
         self.language_model = LanguageModel(config.text_config, config)
 
