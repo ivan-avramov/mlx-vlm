@@ -1218,13 +1218,18 @@ class DistributedWorker:
         from ..speculative.drafters import load_drafter, validate_drafter_compatibility
         from .distributed_schedule import gather_json
 
+        # Fork: staged drafter loads honor the worker-wide checkpoint consent.
+        from .generation import get_trust_remote_code
+
         draft = None
         error = None
         try:
             path = Path(path).resolve()
             if path.parent != self.model_dir or not (path / MANIFEST).is_file():
                 raise ValueError("Draft must be a coordinator-staged checkpoint")
-            draft, kind = load_drafter(str(path), kind=kind)
+            draft, kind = load_drafter(
+                str(path), kind=kind, trust_remote_code=get_trust_remote_code()
+            )
             if kind not in {"dflash", "mtp"}:
                 raise ValueError("Distributed drafting supports DFlash/DSpark and MTP")
             validate_drafter_compatibility(target, draft, kind)

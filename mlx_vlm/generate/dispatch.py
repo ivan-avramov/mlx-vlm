@@ -19,6 +19,7 @@ from ..apc_adapters import (
     cache_memory_components,  # Fork: measure cold-prefix storage before allocation.
 )
 from ..kv_quant import from_legacy as kv_quant_from_legacy
+from ..kv_quant import kv_bits_for_model
 from ..models import cache
 from ..prompt_utils import (  # Fork: all but apply_chat_template are fork-only (1c3f1e50, 7e3477b0) — the THINKING_FORMATS registry
     USER_TURN_OPEN_MARKERS,
@@ -1298,22 +1299,69 @@ def stream_generate(
         model, processor, prompt, image, audio, video, kwargs
     )
 
-    # Vision feature caching: reuse cached image features across turns
-    if vision_cache is not None and image is not None and pixel_values is not None:
-        image_key = processed_image_key(pixel_values, **kwargs)
-        cached = vision_cache.get(image_key)
-        if cached is not None:
-            kwargs["cached_image_features"] = cached
-        elif hasattr(model, "encode_images"):
-            features = model.encode_images(pixel_values, **kwargs)
-            mx.eval(*features)
-            vision_cache.put(image_key, features)
-            kwargs["cached_image_features"] = features
-        elif hasattr(model, "encode_image"):
-            features = model.encode_image(pixel_values)
-            mx.eval(features)
-            vision_cache.put(image_key, features)
-            kwargs["cached_image_features"] = features
+    if is_diffusion_model(model, kwargs):
+        kwargs["temperature"], kwargs["top_p"], kwargs["top_k"] = (
+            resolve_sampling_defaults(
+                model.config,
+                temperature=kwargs.get("temperature"),
+                top_p=kwargs.get("top_p"),
+                top_k=kwargs.get("top_k"),
+            )
+        )
+        yield from stream_diffusion_generate_from_kwargs(
+            model,
+            processor,
+            tokenizer,
+            input_ids,
+            pixel_values,
+            mask,
+            skip_special_token_ids,
+            kwargs,
+            skip_special_tokens=skip_special_tokens,
+            verbose=verbose,
+        )
+        return
+
+    vision_time = 0.0
+    if pixel_values is not None:
+        vision_start = time.perf_counter()
+        # Vision feature caching: reuse cached image features across turns
+        if vision_cache is not None and image is not None:
+            image_key = processed_image_key(pixel_values, **kwargs)
+            cached = vision_cache.get(image_key)
+            if cached is not None:
+                kwargs["cached_image_features"] = cached
+            elif hasattr(model, "encode_images"):
+                features = model.encode_images(pixel_values, **kwargs)
+                mx.eval(*features)
+                vision_cache.put(image_key, features)
+                kwargs["cached_image_features"] = features
+            elif hasattr(model, "encode_image"):
+                features = model.encode_image(pixel_values)
+                mx.eval(features)
+                vision_cache.put(image_key, features)
+                kwargs["cached_image_features"] = features
+
+        # A model may fit the prompt to its encoded images: the density router of
+        # Granite Docling chooses how many image tokens a page gets.
+        resolve_inputs = getattr(model, "resolve_generation_inputs", None)
+        if callable(resolve_inputs):
+            input_ids, mask = resolve_inputs(input_ids, pixel_values, mask, kwargs)
+        vision_time = time.perf_counter() - vision_start
+
+    # Fork: use the effective cache policy for serial APC identity and admission.
+    if (
+        kwargs.get("kv_bits") is not None
+        and kv_bits_for_model(model, kwargs["kv_bits"]) is None
+    ):
+        for key in (
+            "kv_bits",
+            "kv_key_bits",
+            "kv_value_bits",
+            "kv_key_scheme",
+            "kv_value_scheme",
+        ):
+            kwargs.pop(key, None)
 
     # Prompt cache reuse: skip common prefix from previous turn
     reused_prefix_len = 0
@@ -1343,29 +1391,6 @@ def stream_generate(
             prefix_len,
             multimodal_token_ids,
         )
-
-    if is_diffusion_model(model, kwargs):
-        kwargs["temperature"], kwargs["top_p"], kwargs["top_k"] = (
-            resolve_sampling_defaults(
-                model.config,
-                temperature=kwargs.get("temperature"),
-                top_p=kwargs.get("top_p"),
-                top_k=kwargs.get("top_k"),
-            )
-        )
-        yield from stream_diffusion_generate_from_kwargs(
-            model,
-            processor,
-            tokenizer,
-            input_ids,
-            pixel_values,
-            mask,
-            skip_special_token_ids,
-            kwargs,
-            skip_special_tokens=skip_special_tokens,
-            verbose=verbose,
-        )
-        return
 
     if apc_manager is not None:
         apc_coordinator = _apc.APCCoordinator(apc_manager, model.language_model)
@@ -1876,8 +1901,8 @@ def stream_generate(
             verbose=verbose,
             **kwargs,
         )
-        tic = time.perf_counter()
 
+        tic = time.perf_counter() - vision_time
         generated_tokens = []
         finish_reason: Optional[str] = None
         # Rotating-layer snapshots captured at end-of-prefill, used at
@@ -2665,7 +2690,9 @@ def main():
 
         print(f"Loading drafter ({args.draft_kind or 'auto'}): {args.draft_model}")
         draft_model, resolved_kind = load_drafter(
-            args.draft_model, kind=args.draft_kind
+            args.draft_model,
+            kind=args.draft_kind,
+            trust_remote_code=args.trust_remote_code,
         )
         if args.draft_kind is None:
             print(f"  → auto-detected --draft-kind={resolved_kind!r}.")

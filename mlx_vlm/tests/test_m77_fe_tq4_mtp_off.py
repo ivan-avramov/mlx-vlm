@@ -441,6 +441,7 @@ def loader(monkeypatch, ta):
     ):
         lm = tiny_model(layers=4)
         set_env(monkeypatch, mode, scan=scan, kind=kind)
+        monkeypatch.delenv("MLX_TRUST_REMOTE_CODE", raising=False)
         if not mode:
             monkeypatch.delenv(ENV_MODE, raising=False)
         if draft_path:
@@ -463,7 +464,8 @@ def loader(monkeypatch, ta):
 
         sentinel = object()
 
-        def fake_load(path, kind=None):
+        def fake_load(path, kind=None, *, trust_remote_code):
+            assert trust_remote_code is False
             calls.append((path, kind))
             return sentinel, loaded_kind
 

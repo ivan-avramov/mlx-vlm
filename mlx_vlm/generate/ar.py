@@ -20,6 +20,7 @@ from .. import apc as _apc
 from .. import prefill_profile  # Fork (M57): env-gated prefill profiler
 from .._generation_stream import generation_stream_scope, on_generation_stream
 from ..kv_quant import from_legacy as kv_quant_from_legacy
+from ..kv_quant import kv_bits_for_model
 from ..models import cache
 from ..models.epicache import EpiCacheKVCache  # Fork: EpiCache is fork-only
 from ..prompt_utils import apply_chat_template
@@ -414,6 +415,7 @@ def generate_step(
     serial_cancelled = kwargs.pop("_serial_decode_cancelled", None)
     serial_apc_warm_start = kwargs.pop("_serial_apc_warm_start", False)  # Fork
     serialize_kv_quantization = kwargs.pop("serialize_kv_quantization", False)
+    kv_bits = kv_bits_for_model(model, kv_bits)
     quantize_cache_fn = functools.partial(
         _generate_module_override("maybe_quantize_kv_cache", maybe_quantize_kv_cache),
         quantized_kv_start=quantized_kv_start,
@@ -705,6 +707,11 @@ def generate_step(
             )
 
         inputs_embeds = embedding_output.inputs_embeds
+        padding_mask = None
+        if mask is not None and getattr(
+            model.language_model, "uses_token_padding_mask", False
+        ):
+            padding_mask = mask[:, -inputs_embeds.shape[1] :]
 
         kwargs.update(
             {
@@ -856,6 +863,9 @@ def generate_step(
                         **speculative_prefill.kwargs,
                         "logits_to_keep": 1,
                     }
+                    if padding_mask is not None:
+                        chunk_kwargs["mask"] = padding_mask[:, :n_to_process]
+                        padding_mask = padding_mask[:, n_to_process:]
                     if _pp is not None:  # Fork (M57): hidden capture => live
                         _pp.begin_chunk(
                             n_to_process,
@@ -960,6 +970,8 @@ def generate_step(
             serial_whole_prefill_check(whole_prefill_shape, prompt_cache)
         if hasattr(inputs_embeds, "materialize"):  # Fork (M57): lazy remainder
             inputs_embeds = inputs_embeds.materialize()
+        if padding_mask is not None:
+            kwargs["mask"] = padding_mask
         y, logprobs = _step(input_ids, inputs_embeds=inputs_embeds)
 
         # Fork (M48): prompt-end capture. The cache now holds exactly the prompt
@@ -1385,6 +1397,7 @@ def _make_cache(
     """
     # Fork: add preallocation floors, TurboQuant split bit widths and EpiCache.
     # Custom batch conversions must preserve the configured floor.
+    kv_bits = kv_bits_for_model(model, kv_bits)
     _batch_policy = kv_quant_from_legacy(
         kv_bits,
         kv_quant_scheme,
@@ -3482,7 +3495,7 @@ class BatchGenerator:
         self.model = model
         self.max_tokens = max_tokens
         self.processor = processor
-        self.kv_bits = kv_bits
+        self.kv_bits = kv_bits_for_model(model, kv_bits)
         self.kv_key_bits = kv_key_bits
         self.kv_value_bits = kv_value_bits
         self.kv_key_scheme = kv_key_scheme

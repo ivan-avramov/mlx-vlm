@@ -154,6 +154,7 @@ class SPMStreamingDetokenizer(StreamingDetokenizer):
         self.offset = 0
         self._unflushed = ""
         self._byte_buffer = bytearray()
+        self._started = False
         self.text = ""
         self.tokens = []
 
@@ -167,6 +168,15 @@ class SPMStreamingDetokenizer(StreamingDetokenizer):
                 # If decoding fails, use replacement character
                 self._unflushed += self._byte_buffer.decode("utf-8", errors="replace")
             self._byte_buffer = bytearray()
+
+    def _flush_text(self):
+        text = self._unflushed.replace("\u2581", " ")
+        if text and not self._started:
+            self._started = True
+            if self.trim_space:
+                text = _remove_space(text)
+        self.text += text
+        self._unflushed = ""
 
     def add_token(self, token, skip_special_token_ids: List[int] = []):
         if token in skip_special_token_ids:
@@ -182,23 +192,14 @@ class SPMStreamingDetokenizer(StreamingDetokenizer):
 
         v = self.tokenmap[token]
         if v and v[0] == "\u2581":
-            if self.text or not self.trim_space:
-                self.text += self._unflushed.replace("\u2581", " ")
-            else:
-                self.text = _remove_space(self._unflushed.replace("\u2581", " "))
+            self._flush_text()
             self._unflushed = v
         else:
             self._unflushed += v
 
     def finalize(self):
-        # Flush any remaining bytes
         self._flush_bytes()
-
-        if self.text or not self.trim_space:
-            self.text += self._unflushed.replace("\u2581", " ")
-        else:
-            self.text = _remove_space(self._unflushed.replace("\u2581", " "))
-        self._unflushed = ""
+        self._flush_text()
 
 
 class BPEStreamingDetokenizer(StreamingDetokenizer):
@@ -498,9 +499,10 @@ def load_tokenizer(model_path, return_tokenizer=True, tokenizer_config_extra={})
         # caller receiving one today is the embedding loader's tokenizer-only
         # fallback, whose settings are constant, so no race is observed there. The
         # worker-path reason is the hook in utils.py::load_processor.
+        tokenizer_options = {"trust_remote_code": False, **tokenizer_config_extra}
         return TokenizerWrapper(
             serialize_fast_tokenizer(
-                AutoTokenizer.from_pretrained(model_path, **tokenizer_config_extra)
+                AutoTokenizer.from_pretrained(model_path, **tokenizer_options)
             ),
             detokenizer_class,
         )

@@ -30,7 +30,11 @@ from .request_normalization import (  # Fork: chat compaction switch (v0.7.6 syn
     chat_compaction_enabled,
 )
 from .runtime import runtime
-from .runtime_config import RuntimeConfig
+from .runtime_config import (
+    DEFAULT_EMBEDDING_IMAGE_BATCH_SIZE,
+    RuntimeConfig,
+    positive_int,
+)
 from .session_manager import (  # Fork: session manager is fork
     _env_choice,
     _env_float,
@@ -267,6 +271,14 @@ def main():
         type=str,
         default=None,
         help="Pre-load an embedding model at startup.",
+    )
+    parser.add_argument(
+        "--embedding-image-batch-size",
+        type=positive_int,
+        default=os.environ.get(
+            "MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE", DEFAULT_EMBEDDING_IMAGE_BATCH_SIZE
+        ),
+        help="Maximum images per embedding batch (default: %(default)s); must be positive.",
     )
     parser.add_argument(
         "--decision-model",
@@ -844,6 +856,9 @@ def main():
         os.environ["MLX_VLM_PRELOAD_STT_MODEL"] = args.stt_model
     if args.embedding_model:
         os.environ["MLX_VLM_PRELOAD_EMBEDDING_MODEL"] = args.embedding_model
+    os.environ["MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE"] = str(
+        args.embedding_image_batch_size
+    )
     if args.decision_model:
         os.environ["MLX_VLM_PRELOAD_DECISION_MODEL"] = args.decision_model
     if args.reranker_model:

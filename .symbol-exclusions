@@ -281,7 +281,6 @@ mlx_vlm/tests/test_speculative.py::test_sparse_logits  # C104 unported: upstream
 mlx_vlm/tests/test_speculative.py::test_split_and_requantize_checkpoint  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_wide_quantized_verifier  # C104 unported: upstream test PASSES against fork 664c2ead (run 2026-10-06)
 mlx_vlm/tests/test_speculative.py::test_bundled_qwen_mtp_kind_and_standalone_loading  # C104 unported: upstream test PASSES against fork (stage-A merge of e182243b, run 2026-10-25)
-mlx_vlm/tests/test_speculative.py::test_custom_drafter_with_mtp_backbone  # C104 unported: upstream test PASSES against fork (stage-A merge of e182243b, run 2026-10-25)
 mlx_vlm/tests/test_speculative.py::test_load_bundled_qwen_mtp  # C104 unported: upstream test PASSES against fork (stage-A merge of e182243b, run 2026-10-25)
 mlx_vlm/tests/test_speculative.py::test_load_bundled_qwen_mtp_rejects_missing_weights  # C104 unported: upstream test PASSES against fork (stage-A merge of e182243b, run 2026-10-25)
 mlx_vlm/tests/test_speculative.py::test_load_registered_native_drafter  # C104 unported: upstream test PASSES against fork (stage-A merge of e182243b, run 2026-10-25)

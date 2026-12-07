@@ -1309,7 +1309,11 @@ class TestB6LoadedMtpDrafter:
             "load_model_resources",
             lambda *a, **k: (model, SimpleNamespace(), lm.config),
         )
-        monkeypatch.setattr(drafters, "load_drafter", lambda path, kind=None: resolved)
+        monkeypatch.setattr(
+            drafters,
+            "load_drafter",
+            lambda path, kind=None, *, trust_remote_code: resolved,
+        )
         if compat_fails:
 
             def bad(*a, **k):

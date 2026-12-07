@@ -47,6 +47,7 @@ from ..generate.diffusion import (
     is_diffusion_model,
     stream_diffusion_generate_from_kwargs,
 )
+from ..kv_quant import kv_bits_for_model  # Fork: serving and packed-kernel policy.
 from ..load_progress import ModelLoadCancelled
 from ..models.cache import cache_nbytes
 from ..prompt_utils import (  # Fork: fork-only, the THINKING_FORMATS registry (1c3f1e50)
@@ -160,6 +161,10 @@ def _get_draft_block_size_from_env():
     return int(draft_block_size_str) if draft_block_size_str else None
 
 
+def get_trust_remote_code():
+    return os.environ.get("MLX_TRUST_REMOTE_CODE", "false").lower() == "true"
+
+
 def load_local_drafter(target, path, kind, block_size):
     """Load and validate the configured local drafter."""
     # Fork: the configured drafter fails closed unless its fallback is enabled.
@@ -169,7 +174,9 @@ def load_local_drafter(target, path, kind, block_size):
         validate_drafter_compatibility,
     )
 
-    draft, resolved_kind = load_drafter(path, kind=kind)
+    draft, resolved_kind = load_drafter(
+        path, kind=kind, trust_remote_code=get_trust_remote_code()
+    )
     try:
         validate_drafter_compatibility(target, draft, resolved_kind)
     except ValueError as exc:
@@ -1020,9 +1027,7 @@ def load_model_resources(
         if adapter_path:
             logger.info("Loading adapter: %s", adapter_path)
         # Use the load function from utils.py which handles path resolution and loading
-        trust_remote_code = (
-            os.environ.get("MLX_TRUST_REMOTE_CODE", "false").lower() == "true"
-        )
+        trust_remote_code = get_trust_remote_code()
         progress_kwargs = (
             {"progress_callback": progress_callback}
             if progress_callback is not None
@@ -1721,6 +1726,8 @@ class ResponseGenerator:
             self.adapter_path,
             **({"progress_callback": callback} if callback is not None else {}),
         )
+        # Fork: resolve eligibility before selecting packed kernels or serial APC.
+        self.kv_bits = kv_bits_for_model(model, getattr(self, "kv_bits", None))
         if callback is not None:
             callback({"stage": "initializing_generator"})
 
@@ -1992,6 +1999,10 @@ class ResponseGenerator:
             )
         prompt_tokens = _count_prompt_tokens(raw_inputs)
         _apply_generation_budget(args, prompt_tokens)
+
+        # Evaluate lazy processor outputs (including nested crops and masks)
+        # on the request thread whose MLX streams own them.
+        mx.eval(raw_inputs)
 
         apc_semantic_hash = None
         if (

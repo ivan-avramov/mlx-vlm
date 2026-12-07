@@ -258,7 +258,11 @@ def _init(
     if loaded is not None:
         from mlx_vlm.speculative import drafters
 
-        monkeypatch.setattr(drafters, "load_drafter", lambda path, kind=None: loaded)
+        monkeypatch.setattr(
+            drafters,
+            "load_drafter",
+            lambda path, kind=None, *, trust_remote_code: loaded,
+        )
         monkeypatch.setattr(
             drafters, "validate_drafter_compatibility", lambda *a, **k: None
         )

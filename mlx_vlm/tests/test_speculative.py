@@ -1014,7 +1014,8 @@ def test_qwen_target_verify_mlp_matches_singleton_dense_path():
     assert bool(mx.array_equal(ref, out).item())
 
 
-def test_qwen_exact_verifier_moe_matches_singleton_path():
+@pytest.mark.parametrize("norm_topk_prob", [True, False])
+def test_qwen_exact_verifier_moe_matches_singleton_path(norm_topk_prob):
     mx.random.seed(111)
     config = SimpleNamespace(
         hidden_size=16,
@@ -1022,9 +1023,7 @@ def test_qwen_exact_verifier_moe_matches_singleton_path():
         shared_expert_intermediate_size=32,
         num_experts=4,
         num_experts_per_tok=2,
-        # Fork: upstream #2457 made the block read norm_topk_prob. False is not
-        # covered: the verifier always renormalizes (docs/upstream-bugs.md 9).
-        norm_topk_prob=True,
+        norm_topk_prob=norm_topk_prob,
     )
     moe = qwen_moe_language.Qwen3_5MoeSparseMoeBlock(config)
     moe.set_dtype(mx.bfloat16)
@@ -8360,6 +8359,40 @@ def test_thinking_budget_generation_matches_autoregressive(batch):
     assert drafter.draft_lens
 
 
+def test_custom_drafter_with_mtp_backbone(tmp_path):
+    from mlx_vlm.speculative.drafters.mtp_split import get_mtp_splitter
+
+    config = values(
+        model_type="qwen3_5",
+        model_file="model.py",
+        head_dim=8,
+        mask_token_id=31,
+        target_layer_ids=[0],
+        block_size=3,
+    )
+    arch = module("speculative.drafters.qwen3_dflash")
+    reference = arch.Model(arch.ModelConfig.from_dict(config))
+    expected = dict(tree_flatten(reference.parameters()))
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    model_file = tmp_path / "model.py"
+    model_file.write_text(
+        "from mlx_vlm.speculative.drafters.qwen3_dflash import Model, ModelConfig\n"
+    )
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), expected, metadata={"format": "mlx"}
+    )
+
+    draft, kind = load_drafter(str(tmp_path), trust_remote_code=True)
+    assert isinstance(draft, arch.Model)
+    assert kind == resolve_drafter_kind(tmp_path) == "dflash"
+    assert get_mtp_splitter(source_config=config) is None
+    equal(dict(tree_flatten(draft.parameters())), expected)
+
+    model_file.unlink()
+    with pytest.raises(FileNotFoundError, match="model_file"):
+        load_drafter(str(tmp_path))
+
+
 def split_checkpoint(
     path, config, weights, *, separate=False, indexed=False, **options
 ):
@@ -8384,6 +8417,116 @@ def split_checkpoint(
         for k, v in mx.load(str(shard)).items()
     }
     return config, weights, output
+
+
+@parametrize("prefix", ["mtp.", "language_model.mtp.", "model.mtp."])
+@parametrize("quantize_down", [True, False])
+def test_load_bundled_qwen4_exp_mtp_per_layer_quantization(
+    tmp_path, prefix, quantize_down
+):
+    text = deepcopy(model_case("qwen4_exp")["config"]["text_config"])
+    text.update(
+        hidden_size=128,
+        shared_expert_intermediate_size=64,
+        moe_intermediate_size=64,
+        head_dim=32,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        indexer_head_dim=32,
+    )
+    arch = module("speculative.drafters.qwen4_exp_mtp")
+    reference = arch.Model(arch.ModelConfig.from_dict({"text_config": text}))
+    reference.set_dtype(mx.bfloat16)
+
+    base_quant = dict(group_size=64, bits=8, mode="affine")
+    wide_group = dict(group_size=128, bits=8, mode="affine")
+    four_bit = dict(group_size=64, bits=4, mode="affine")
+    down_quant = four_bit if quantize_down else False
+    switch_mlp = "layers.0.mlp.switch_mlp"
+    experts = "layers.0.mlp.experts"
+    overrides = {
+        "layers.0.self_attn.q_proj": wide_group,
+        "fc_embedding": four_bit,
+        "layers.0.mlp.gate": False,
+        f"{switch_mlp}.gate_proj": wide_group,
+        f"{switch_mlp}.up_proj": wide_group,
+        f"{switch_mlp}.down_proj": down_quant,
+    }
+
+    def predicate(path, layer):
+        if (
+            not hasattr(layer, "to_quantized")
+            or layer.weight.shape[-1] % base_quant["group_size"] != 0
+        ):
+            return False
+        return overrides.get(path, True)
+
+    nn.quantize(reference, **base_quant, class_predicate=predicate)
+
+    config = dict(
+        model_type="qwen4_exp",
+        text_config=text,
+        quantization={
+            **base_quant,
+            # Unrelated target-model override must not interfere with MTP remap.
+            "language_model.model.layers.0.self_attn.q_proj": base_quant,
+            f"{prefix}layers.0.self_attn.q_proj": wide_group,
+            f"{prefix}fc_embedding": four_bit,
+            f"{prefix}layers.0.mlp.gate": False,
+            f"{prefix}{experts}.gate_up_proj": wide_group,
+            f"{prefix}{experts}.down_proj": down_quant,
+        },
+    )
+    weights = dict(tree_flatten(reference.parameters()))
+    for param in ("weight", "scales", "biases"):
+        weights[f"{experts}.gate_up_proj.{param}"] = mx.concatenate(
+            [
+                weights.pop(f"{switch_mlp}.{proj}.{param}")
+                for proj in ("gate_proj", "up_proj")
+            ],
+            axis=-2,
+        )
+        down_key = f"{switch_mlp}.down_proj.{param}"
+        if down_key in weights:
+            weights[f"{experts}.down_proj.{param}"] = weights.pop(down_key)
+    weights = {prefix + key: value for key, value in weights.items()}
+    weights["model.unused.weight"] = mx.ones((2, 2))
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), weights, metadata={"format": "mlx"}
+    )
+
+    draft, kind = load_drafter(str(tmp_path))
+    assert kind == "mtp" and draft.config.model_type == "qwen4_exp_mtp"
+    assert draft.layers[0].self_attn.q_proj.group_size == 128
+    assert draft.layers[0].self_attn.k_proj.group_size == 64
+    assert draft.fc_embedding.bits == 4
+    assert draft.fc_hidden.bits == 8
+    assert not isinstance(draft.layers[0].mlp.gate, nn.QuantizedLinear)
+    equal(
+        dict(tree_flatten(draft.parameters())),
+        dict(tree_flatten(reference.parameters())),
+    )
+
+    output = split_mtp(str(tmp_path), str(tmp_path / "draft"))
+    exported = json.loads((output / "config.json").read_text())["quantization"]
+    assert exported["layers.0.mlp.gate"] is False
+    assert exported[f"{switch_mlp}.gate_proj"] == wide_group
+    assert exported[f"{switch_mlp}.up_proj"] == wide_group
+    assert exported[f"{switch_mlp}.down_proj"] == down_quant
+    standalone, standalone_kind = load_drafter(str(output))
+    assert standalone_kind == kind
+    assert standalone.layers[0].self_attn.q_proj.group_size == 128
+    assert standalone.fc_embedding.bits == 4
+    assert not isinstance(standalone.layers[0].mlp.gate, nn.QuantizedLinear)
+    equal(
+        dict(tree_flatten(draft.parameters())),
+        dict(tree_flatten(standalone.parameters())),
+    )
 
 
 def nemotron_target_and_drafter():
@@ -9498,6 +9641,70 @@ def test_official_dspark_config(layout, anchor):
         validate_dflash_target(cfg, target, "DSpark")
 
 
+@parametrize("depth", [None, 40])
+def test_dflash2_target_depth(depth):
+    arch = module("speculative.drafters.dflash2")
+    raw = dflash_config("dflash2")
+    del raw["num_target_layers"]
+    raw["dflash_config"]["target_layer_ids"] = [0, 37]
+    if depth is not None:
+        raw["dflash_config"]["num_target_layers"] = depth
+    cfg = arch.ModelConfig.from_dict(raw)
+    assert cfg.num_target_layers == depth
+    target = NS(
+        config=NS(hidden_size=16, vocab_size=32),
+        model=NS(layers=[None] * 40),
+        rollback_speculative_cache=Mock(),
+    )
+    validate_dflash_target(cfg, target, "DFlash2")
+    target.model.layers = [None] * 37
+    with pytest.raises(ValueError, match="layer"):
+        validate_dflash_target(cfg, target, "DFlash2")
+
+
+def test_dflash2_null_nested_depth_preserves_target_check():
+    raw = dflash_config("dflash2")
+    raw["num_target_layers"] = 3
+    raw["dflash_config"]["num_target_layers"] = None
+    arch = module("speculative.drafters.dflash2")
+    drafter = arch.Model(arch.ModelConfig.from_dict(raw))
+    with pytest.raises(ValueError, match="layer-count mismatch: draft=3, target=2"):
+        drafter.bind(dflash_target("dflash2"))
+
+
+@parametrize(
+    "use_swa,top_level,expected_windows",
+    [
+        (True, {}, [2048, 2048]),
+        (False, {}, [None, None]),
+        (
+            True,
+            {
+                "layer_types": ["sliding_attention", "full_attention"],
+                "sliding_window": 8,
+            },
+            [8, None],
+        ),
+    ],
+)
+def test_dflash2_converted_attention_caches(use_swa, top_level, expected_windows):
+    raw = dflash_config("dflash2")
+    del raw["layer_types"]
+    raw.update(num_hidden_layers=2, **top_level)
+    raw["dflash_config"].update(use_swa=use_swa, swa_window_size=2048)
+    arch = module("speculative.drafters.dflash2")
+    drafter = arch.Model(arch.ModelConfig.from_dict(raw))
+    for layer, cache, window in zip(
+        drafter.layers, drafter.make_cache(), expected_windows, strict=True
+    ):
+        assert layer.self_attn.sliding_window == window
+        if window is None:
+            assert isinstance(cache, KVCache)
+        else:
+            assert isinstance(cache, RotatingKVCache)
+            assert cache.max_size == window - 1
+
+
 def test_dspark_keeps_checkpoint_output_head():
     arch = module("speculative.drafters.dspark")
     cfg = arch.ModelConfig.from_dict(official_dspark_config())
@@ -9688,8 +9895,9 @@ def test_ernie_echo_projects_only_the_next_proposal(length, batch, dtype):
     assert all(cache.offset == length for cache in draft._cache)
 
 
-def distributed_echo_outputs(target, stage, barrier=None):
+def distributed_echo_outputs(target, stage, barrier=None, *, warmup=False):
     """Real ECHO draft/verify/rollback collectives for the shared TP harness."""
+    assert not warmup or target.sharding_group is None
     from mlx_vlm.generate.ar import _make_cache, generate_step
     from mlx_vlm.models.ernie5_5_moe import Model as TargetModel
     from mlx_vlm.speculative.drafters.ernie5_5_mtp import Model, ModelConfig
@@ -9722,7 +9930,9 @@ def distributed_echo_outputs(target, stage, barrier=None):
     sampler = lambda logits: mx.argmax(logits, axis=-1)
     for batch in (1, 2):
         prompt = mx.broadcast_to(mx.arange(8)[None], (batch, 8))
-        for accepted in (0, 1, 2):
+        # Warm one partial acceptance; the reference and every sharded rank
+        # still check all acceptance lengths and repeated generation below.
+        for accepted in ((1,) if warmup else (0, 1, 2)):
             prefix = f"echo-batch={batch}-accepted={accepted}"
             caches = _make_cache(target, [2, 0]) if batch == 2 else target.make_cache()
             prefill = target(prompt, cache=caches, return_hidden=True)
@@ -9765,7 +9975,8 @@ def distributed_echo_outputs(target, stage, barrier=None):
     wrapper.language_model = target
     wrapper.eval()
     previous = {}
-    for repeat, temperature in enumerate((0.0, 0.7, 0.0, 0.7)):
+    temperatures = (0.0, 0.7) if warmup else (0.0, 0.7, 0.0, 0.7)
+    for repeat, temperature in enumerate(temperatures):
         mx.random.seed(17)
         tokens = []
         for step, (token, _) in enumerate(
@@ -9774,7 +9985,7 @@ def distributed_echo_outputs(target, stage, barrier=None):
                 wrapper,
                 None,
                 None,
-                max_tokens=9,
+                max_tokens=3 if warmup else 9,
                 temperature=temperature,
                 draft_model=draft,
                 draft_kind="mtp",
@@ -9802,7 +10013,7 @@ def distributed_echo_outputs(target, stage, barrier=None):
             {},
             prompt_tokens=prompt,
             first_bonus=sampler(prefill.logits[:, -1]),
-            max_tokens=8,
+            max_tokens=3 if warmup else 8,
             sampler=sampler,
             draft_block_size=3,
             greedy_sampling=True,

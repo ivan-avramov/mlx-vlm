@@ -16,7 +16,7 @@ defect, and to explain the one divergence we carry *because* upstream is wrong
   `memory.md` ever proposed it. Don't re-propose it.
 * **Patched here only when something downstream needs it** (rule changed 2026-10-22 by
   the operator, the desktop app decision P600). A local fix to upstream code is a new permanent conflict
-  site, so items 1-3, 5, 9, 10, 11 and 13, which block nothing, stay byte-identical to upstream. Items
+  site, so items 1-3, 5, 10, 11 and 13, which block nothing, stay byte-identical to upstream. Items
   4, 6, 7, 8 and 12 are deliberate divergences: each carries a `# Fork:` marker, a test, and an
   entry below saying what upstream does wrong. A fix that a the desktop app candidate or the
   stack needs goes in the same way, as ordinary fork work; it is not avoided as a
@@ -388,7 +388,7 @@ The fix upstream could take is the same serialization applied in `load_tokenizer
 `load_processor`, or a lock around `_encode_plus` and `set_truncation_and_padding` in
 whatever creates the tokenizer.
 
-## 9. The Qwen3.5 exact speculative verifier ignores `norm_topk_prob`
+## 9. Qwen3.5 exact verifier ignored `norm_topk_prob` (resolved in upstream 0.8.3)
 
 `mlx_vlm/models/qwen3_5/speculative_verifier.py`,
 `Qwen3_5ExactSpeculativeVerifier._feed_forward` (upstream `4623cf9d`):
@@ -409,11 +409,9 @@ Reproduce: `test_qwen_exact_verifier_moe_matches_singleton_path` with
 `norm_topk_prob=False` added to its `SimpleNamespace` config fails (max abs diff
 well above the bf16 tolerance); with `True` it passes.
 
-**Not patched here** (P600): no Qwen3.5/3.6/3.8 MoE checkpoint the stack serves sets
-`norm_topk_prob: false` (the HF configs omit it, so the default `True` applies), so
-nothing downstream needs the fix. Found during the 2026-10-25 staged sync (stage A
-review). The fix upstream could take is
-`if getattr(feed_forward, "norm_topk_prob", True):` around the division.
+Upstream commit `bb224121` made the division conditional on
+`feed_forward.norm_topk_prob`. The fork test compares the verifier with singleton
+decode for both settings.
 
 ## 10. Nemotron MTP sampled bf16 video generation drifts from plain decode
 
@@ -516,3 +514,26 @@ each `[b, t]` row as the decode call itself and concatenates (marked `# Fork:`),
 by construction; the `gather_qmm` path is kept only when K > 128 and N % 8 == 0. Pinned by
 `tests/test_singleton_quantized_narrow.py`. The fix upstream could take is the same
 per-row path, or a guard at the speculative caller requiring both `K % 512 == 0` and `N % 8 == 0` (the K guard alone does not cover the odd-N geometry).
+
+## 15. Packed sink attention mishandles broadcast masks beyond the short-context kernel
+
+Upstream `e46fb77e` routes some TurboQuant sink requests through tiled packed attention. With 2,049 keys, a single query and a key-only mask, `_apply_attention_mask` reads a nonexistent query dimension. Slicing an explicitly singleton key axis at a later tile can also yield an empty mask.
+
+The fork gives scalar and vector masks their implicit query/key axes and preserves singleton axes at each slice. Compare the packed result with the dense reference in `test_packed_decode_broadcast_mask_with_sink` before retiring this adaptation.
+
+## 16. Packed attention changes sink-free TurboQuant numerics
+
+Upstream `e46fb77e` introduces a fused short-context MSE kernel and folds query
+rows into the repeat axis for tiled attention, including calls without sinks.
+On MLX and MLX-Metal 0.32.4, both changes affect the fork's existing sink-free
+TQ4 results. Disabling the short kernel alone still fails all three A3
+byte-parity goldens, and keeping the original tiled layout alone also fails
+all three when the short kernel remains eligible.
+
+The fork uses the original grouped codec inputs when there are no sinks.
+Calls with sinks retain upstream's short kernel and folded tiled layout,
+including sink initialization in the shared online softmax. Before retiring
+this adaptation, run the unchanged A3 byte-parity tests in
+`tests/test_tq4_impl_model.py` and `tests/test_tq4_m72_generation.py` and the
+packed sink tests in `tests/test_batch_turboquant_attention.py` and
+`tests/test_cache.py`.

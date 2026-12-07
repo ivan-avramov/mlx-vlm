@@ -7,6 +7,7 @@ holds a single unpadded row.
 """
 
 import mlx.core as mx
+import numpy as np
 import pytest
 
 from mlx_vlm.models.base import (
@@ -205,6 +206,64 @@ class TestAttentionSinks:
         )
         mx.eval(with_sinks, without)
         assert not mx.allclose(with_sinks, without, atol=1e-3).item()
+
+
+@pytest.mark.parametrize("mask_kind", ["boolean", "additive"])
+@pytest.mark.parametrize(
+    "layout", ["expanded-key-vector", "key-vector", "singleton-key"]
+)
+def test_packed_decode_broadcast_mask_with_sink(layout, mask_kind):
+    # The original failure used one head, zero queries/keys, unit values, a
+    # zero sink and an alternating 2049-key boolean mask with default tiling.
+    length, dim = 2049, 24
+    cache = TurboQuantKVCache(4, kv_quant_mode="mse", fused_prefill=False)
+    even = np.arange(length) % 2 == 0
+    heads = 1 if layout == "key-vector" else 2
+    if layout == "key-vector" and mask_kind == "boolean":
+        rows = np.ones(length, dtype=np.float32)
+        sinks = mx.zeros((1,), dtype=mx.float32)
+    else:
+        # Make the last key a distinct one-token tile and give the sinks
+        # enough mass that ignoring the mask or the sink changes the answer.
+        cache.decode_key_chunk_size = 2048
+        rows = np.where(even, 1.0, -2.0).astype(np.float32)
+        rows[-1] = 64.0
+        sinks = mx.array(np.log(length / np.arange(1, heads + 1)).astype(np.float32))
+    values = np.broadcast_to(rows[None, None, :, None], (1, 1, length, dim)).copy()
+    packed_k, packed_v = cache.update_and_fetch(
+        mx.zeros(values.shape, dtype=mx.float32), mx.array(values)
+    )
+
+    queries = mx.zeros((1, heads, 1, dim), dtype=mx.float32)
+    mask = even if mask_kind == "boolean" else np.where(even, 0.5, -1.5)
+    if layout == "expanded-key-vector":
+        mask = mask.reshape(1, 1, 1, length)
+    elif layout == "singleton-key":
+        # A different mask per query head, broadcast across both key tiles.
+        mask = np.array([True, False] if mask_kind == "boolean" else [0.5, -1.5])
+        mask = mask.reshape(1, heads, 1, 1)
+    mask = mask.astype(bool if mask_kind == "boolean" else np.float32)
+
+    actual = scaled_dot_product_attention(
+        queries, packed_k, packed_v, cache, scale=0.25, mask=mx.array(mask), sinks=sinks
+    )
+    # Compare against the same decoded weights, with a zero-valued extra token
+    # for the sink. Dense broadcasting is independent of packed mask slicing.
+    dense_k, dense_v = cache.dequantize(packed_k, packed_v)
+    scores = np.asarray(queries, dtype=np.float64) @ np.asarray(dense_k).swapaxes(
+        -1, -2
+    )
+    scores *= 0.25
+    scores = (
+        np.where(mask, scores, -np.inf) if mask_kind == "boolean" else scores + mask
+    )
+    logits = np.concatenate(
+        (scores, np.asarray(sinks).reshape(1, heads, 1, 1)), axis=-1
+    )
+    mass = np.exp(logits - logits.max(axis=-1, keepdims=True))
+    expected = (mass[..., :-1] / mass.sum(axis=-1, keepdims=True)) @ np.asarray(dense_v)
+    assert actual.shape == expected.shape
+    np.testing.assert_allclose(np.asarray(actual), expected, rtol=2e-4, atol=2e-4)
 
 
 class TestDecodeMemoryIsFlat:
