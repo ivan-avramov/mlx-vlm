@@ -84,13 +84,23 @@ def check_projection(patch, dtype, monkeypatch, use_conv):
         expected = pixels @ flat_weights.T + bias
 
     calls = []
+    products = []
     real_conv = nn.Conv3d.__call__
 
     def observe_conv(layer, x):
         calls.append((layer, x))
         return real_conv(layer, x)
 
-    # Both operators may round identically on CPU. Observe the real call too.
+    def observe_product(operation):
+        def measured(left, right, *args, **kwargs):
+            products.append((left, right))
+            return operation(left, right, *args, **kwargs)
+
+        return measured
+
+    # Both can round identically on CPU. Observe the real Python-dispatched operators.
+    monkeypatch.setattr(mx.array, "__matmul__", observe_product(mx.array.__matmul__))
+    monkeypatch.setattr(mx, "matmul", observe_product(mx.matmul))
     monkeypatch.setattr(nn.Conv3d, "__call__", observe_conv)
     actual = patch(pixels)
     assert actual.dtype == expected.dtype
@@ -103,13 +113,22 @@ def check_projection(patch, dtype, monkeypatch, use_conv):
         assert mx.array_equal(x, conv_input).item()
     else:
         assert not calls
+        assert any(
+            left.dtype == dtype
+            and right.dtype == dtype
+            and mx.array_equal(left, pixels).item()
+            and mx.array_equal(right, flat_weights.T).item()
+            for left, right in products
+        )
 
 
 @pytest.mark.parametrize("module", [qwen3_5, qwen3_5_moe], ids=["dense", "moe"])
 @pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16], ids=["fp32", "bf16"])
-def test_product_uses_released_projection(module, dtype, monkeypatch):
+def test_product_patch_dispatch_and_values(module, dtype, monkeypatch):
     with mx.stream(mx.cpu):
-        check_projection(product_patch(module, 2), dtype, monkeypatch, use_conv=True)
+        check_projection(
+            product_patch(module, 2), dtype, monkeypatch, use_conv=module is qwen3_5
+        )
 
 
 @pytest.mark.parametrize(
