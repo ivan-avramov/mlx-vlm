@@ -5239,6 +5239,29 @@ def embedding_gemma2_processor():
     )
 
 
+def test_embedding_gemma2_merge_kwargs_uses_processor_override(
+    embedding_gemma2_processor, monkeypatch
+):
+    # Fork: retain the processor's kwargs override on older Transformers.
+    from mlx_vlm.models.embedding_gemma2.processing_embedding_gemma2 import (
+        EmbeddingGemma2ProcessorKwargs,
+    )
+
+    class AlternateProcessorKwargs(EmbeddingGemma2ProcessorKwargs, total=False):
+        _defaults = {"text_kwargs": {"padding": "max_length"}}
+
+    processor = embedding_gemma2_processor
+    monkeypatch.setattr(processor, "valid_processor_kwargs", AlternateProcessorKwargs)
+    assert processor._merge_kwargs()["text_kwargs"]["padding"] == "max_length"
+    assert processor._merge_kwargs(None)["text_kwargs"]["padding"] == "max_length"
+    assert (
+        processor._merge_kwargs(EmbeddingGemma2ProcessorKwargs)["text_kwargs"][
+            "padding"
+        ]
+        is True
+    )
+
+
 def _embedding_gemma2_media():
     rng = np.random.default_rng(42)
     return (

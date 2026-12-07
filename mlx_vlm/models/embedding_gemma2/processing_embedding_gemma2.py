@@ -467,13 +467,12 @@ class EmbeddingGemma2Processor(ProcessorMixin):
         processor.__dict__ = {k: v for k, v in self.__dict__.items() if k in saved}
         return ProcessorMixin.to_dict(processor)
 
-    # Fork: Transformers 5.14 and 5.20 require an explicit kwargs class.
     def _merge_kwargs(
-        self,
-        ModelProcessorKwargs=EmbeddingGemma2ProcessorKwargs,
-        tokenizer_init_kwargs=None,
-        **kwargs,
+        self, ModelProcessorKwargs=None, tokenizer_init_kwargs=None, **kwargs
     ):
+        # Fork: Transformers 5.14 and 5.20 require an explicit kwargs class.
+        if ModelProcessorKwargs is None:
+            ModelProcessorKwargs = self.valid_processor_kwargs
         # Tokenizer reload adds unset defaults; do not override audio defaults with None.
         tokenizer_init_kwargs = {
             k: v for k, v in (tokenizer_init_kwargs or {}).items() if v is not None

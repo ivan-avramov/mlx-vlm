@@ -7,9 +7,9 @@ history but should not be treated as current. Corrections to it are marked
 ## EmbeddingGemma2 processor compatibility in 0.8.4
 
 Upstream `0fd7f443` now forwards audio and video to input validation, so the
-fork can take that method verbatim. Keep the explicit kwargs class default
-while supporting Transformers 5.14 and 5.20. Their base implementation
-requires the class even though Transformers 5.24 can resolve it itself.
+fork can take that method verbatim. Resolve an omitted kwargs class from the
+processor instance before delegating. Transformers 5.14 and 5.20 require an
+explicit class, while Transformers 5.24 can resolve it itself.
 
 ## TurboQuant attention routing in 0.8.3
 
