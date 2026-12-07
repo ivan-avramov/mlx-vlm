@@ -88,7 +88,7 @@ class PatchEmbed(nn.Module):
         )
 
     def __call__(self, hidden_states: mx.array) -> mx.array:
-        # Fork: preserve released Qwen3.5 vision output with the Conv3d path.
+        # Fork: preserve released dense Qwen3.5 vision output with Conv3d.
         if self._use_conv3d_patch:
             hidden_states = hidden_states.reshape(
                 -1,
@@ -196,7 +196,7 @@ class Qwen3VLMoEVisionBlock(nn.Module):
 
 
 class VisionModel(nn.Module):
-    # Fork: forward the Qwen3.5 runtime's internal patch projection selector.
+    # Fork: forward the dense Qwen3.5 runtime patch projection selector.
     def __init__(
         self, config: VisionConfig, *, _use_conv3d_patch: bool = False
     ) -> None:

@@ -25,12 +25,7 @@ class Model(Qwen3_5Model):
         # only initialize nn.Module, skip the initialization of vision_tower and language_model in the parent class
         nn.Module.__init__(self)
         self.config = config
-        # Fork: preserve the released patch projection for this runtime model.
-        self.vision_tower = VisionModel(
-            config.vision_config,
-            _use_conv3d_patch=type(self) is Model
-            and config.model_type == "qwen3_5_moe",
-        )
+        self.vision_tower = VisionModel(config.vision_config)
         self.language_model = LanguageModel(config.text_config, config)
 
     def sanitize(self, weights):

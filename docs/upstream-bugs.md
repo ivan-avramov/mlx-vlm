@@ -541,8 +541,9 @@ packed sink tests in `tests/test_batch_turboquant_attention.py` and
 ## 17. Qwen3-VL matmul patch projection changes Qwen3.5 vision output
 
 At upstream `e46fb77e`, the matmul path changes BF16 patch projection values.
-Qwen3.5 dense and MoE runtime models keep the released `d6ed7843` Conv3d
-projection. The matmul with FP32 accumulation and one BF16 rounding still
-changed outputs on the blind Uniform holdout. Retire this fallback when the
-upstream path passes the patch projection, unrelated-model routing, blind
-visual holdout, and caller qualification checks.
+The dense Qwen3.5 runtime model keeps the released `d6ed7843` Conv3d projection.
+FP32 matmul accumulation with one BF16 rounding still changed outputs on the
+blind Uniform holdout. Qwen3.5 MoE uses the upstream matmul after the Conv3d
+trial hit memory pressure in the Ornith self-grader. Retire the dense fallback
+when the upstream path passes patch projection and routing checks, the blind
+dense visual holdout, and caller qualification.
