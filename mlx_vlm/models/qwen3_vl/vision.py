@@ -68,8 +68,11 @@ class PatchEmbed(nn.Module):
         temporal_patch_size: int = 2,
         in_channels: int = 3,
         hidden_size: int = 1152,
+        *,
+        _use_conv3d_patch: bool = False,
     ) -> None:
         super().__init__()
+        self._use_conv3d_patch = _use_conv3d_patch
         self.patch_size = patch_size
         self.temporal_patch_size = temporal_patch_size
         self.in_channels = in_channels
@@ -85,6 +88,20 @@ class PatchEmbed(nn.Module):
         )
 
     def __call__(self, hidden_states: mx.array) -> mx.array:
+        # Fork: preserve released Qwen3.5 vision output with the Conv3d path.
+        if self._use_conv3d_patch:
+            hidden_states = hidden_states.reshape(
+                -1,
+                self.in_channels,
+                self.temporal_patch_size,
+                self.patch_size,
+                self.patch_size,
+            ).moveaxis(1, 4)
+
+            hidden_states = self.proj(hidden_states)
+            hidden_states = hidden_states.reshape(-1, self.hidden_size)
+            return hidden_states
+
         # stride == kernel, so the Conv3d is a matmul over the flattened patch.
         weight = self.proj.weight.moveaxis(4, 1).reshape(self.hidden_size, -1)
         return hidden_states.reshape(-1, weight.shape[1]) @ weight.T + self.proj.bias
@@ -179,7 +196,8 @@ class Qwen3VLMoEVisionBlock(nn.Module):
 
 
 class VisionModel(nn.Module):
-    def __init__(self, config: VisionConfig) -> None:
+    # Fork: forward the Qwen3.5 runtime's internal patch projection selector.
+    def __init__(self, config: VisionConfig, *, _use_conv3d_patch: bool = False) -> None:
         super().__init__()
         self.config = config
         self.model_type = config.model_type
@@ -206,6 +224,7 @@ class VisionModel(nn.Module):
             temporal_patch_size=config.temporal_patch_size,
             in_channels=config.in_channels,
             hidden_size=config.hidden_size,
+            _use_conv3d_patch=_use_conv3d_patch,
         )
 
         head_dim = config.hidden_size // config.num_heads

@@ -537,3 +537,12 @@ this adaptation, run the unchanged A3 byte-parity tests in
 `tests/test_tq4_impl_model.py` and `tests/test_tq4_m72_generation.py` and the
 packed sink tests in `tests/test_batch_turboquant_attention.py` and
 `tests/test_cache.py`.
+
+## 17. Qwen3-VL matmul patch projection changes Qwen3.5 vision output
+
+At upstream `e46fb77e`, the matmul path changes BF16 patch projection values.
+Qwen3.5 dense and MoE runtime models keep the released `d6ed7843` Conv3d
+projection. The matmul with FP32 accumulation and one BF16 rounding still
+changed outputs on the blind Uniform holdout. Retire this fallback when the
+upstream path passes the patch projection, unrelated-model routing, blind
+visual holdout, and caller qualification checks.
