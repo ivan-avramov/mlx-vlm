@@ -502,6 +502,7 @@ def scaled_dot_product_attention(
                 values_state=values,
                 scale=scale,
                 mask=mask,
+                preserve_prefill_reductions=True,
             )
         dequantized_keys, dequantized_values = cache.dequantize(keys, values)
         return mx.fast.scaled_dot_product_attention(

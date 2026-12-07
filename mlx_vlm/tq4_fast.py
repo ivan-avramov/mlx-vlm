@@ -945,6 +945,7 @@ def self_test() -> dict:
         values_state=tq._slice_state(cache.values, T),
         scale=scale,
         mask="causal",
+        preserve_prefill_reductions=True,
     )
     mx.eval(got, want)
     if not _finite(got) or _rel(got, want) > 2**-6:

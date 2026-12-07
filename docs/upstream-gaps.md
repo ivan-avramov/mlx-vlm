@@ -4,6 +4,14 @@ Supersedes `post-merge-gaps-2026-08-06.md`, which is kept for its incident
 history but should not be treated as current. Corrections to it are marked
 **[correction]** below.
 
+## TurboQuant attention routing in 0.8.3
+
+Direct `cache.quantized_attention` calls use the upstream fused/packed
+dispatch by default. For sink-free bounded prefill, the model fallback and
+its TQ4 production comparison self-test opt into the earlier grouped
+reductions to preserve exact output. Attention with sinks always uses the
+upstream fused/packed dispatch.
+
 ## The failure mode, precisely
 
 This is the thing worth internalising, because it explains why gaps here do not

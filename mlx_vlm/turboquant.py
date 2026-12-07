@@ -5559,6 +5559,8 @@ class _TurboQuantAttentionMixin:
         scale: float = 1.0,
         mask: Optional[mx.array] = None,
         sinks: Optional[mx.array] = None,
+        *,
+        preserve_prefill_reductions: bool = False,
     ) -> mx.array:
         from .models.base import _attention_sink_logits
 
@@ -5567,10 +5569,11 @@ class _TurboQuantAttentionMixin:
         keys_state = self._unwrap(keys_state)
         values_state = self._unwrap(values_state)
 
-        # Fork: retain the pre-#2920 kernels and grouped query layout without
-        # sinks to preserve byte-identical TQ4 outputs.
+        # Fork: the bounded-prefill fallback and its self-test opt into the
+        # pre-#2920 grouped reductions to preserve exact TQ4 outputs.
         has_sinks = sinks is not None
-        if has_sinks:
+        packed_queries = has_sinks or not preserve_prefill_reductions
+        if packed_queries:
             fused = self._fused_mse_attention(
                 queries, keys_state, values_state, scale, mask, sinks
             )
@@ -5611,7 +5614,7 @@ class _TurboQuantAttentionMixin:
             q_end = min(L, q_start + query_block_size)
             query_block = grouped_queries[..., q_start:q_end, :]
             query_count = q_end - q_start
-            if has_sinks:
+            if packed_queries:
                 # Fold query rows into the repeat axis for packed score/value kernels.
                 packed_repeats = n_repeats * query_count
                 query_block = query_block.reshape(B, n_kv_heads, packed_repeats, 1, D)
@@ -5658,6 +5661,7 @@ class _TurboQuantAttentionMixin:
                 if has_sinks:
                     # A fully masked chunk has zero weight against a finite sink.
                     scores = mx.maximum(scores, mx.finfo(scores.dtype).min)
+                if packed_queries:
                     scores = scores.reshape(
                         B, n_kv_heads, packed_repeats, 1, k_end - k_start
                     )
