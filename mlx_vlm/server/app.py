@@ -715,6 +715,10 @@ def _unload_model_cache_group(cache_group: str) -> bool:
     if "vision_cache" in cache:
         cache["vision_cache"].clear()
 
+    if cache_group == "text_generation":
+        # Fork: per-chat sessions hold the old model's KV; drop them before the
+        # slot is published as vacant, so no later load can see them (M87 (0)).
+        clear_session_caches()
     registry.pop(cache_group)
     if cache_group == "text_generation":
         # Fork: retire legacy pull decoders as well as worker-owned checkpoints.

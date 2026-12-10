@@ -2274,6 +2274,31 @@ def test_unload_model_cache_group_resets_apc_around_generator_shutdown(
     assert server.runtime.apc_manager is None
 
 
+def test_unload_text_model_drops_legacy_session_caches(monkeypatch):
+    # A per-chat session holds the old model's KV; after a model swap it must
+    # never be offered to the new model (M87 (0), S36-P4.5).
+    from mlx_vlm.server import session_manager
+
+    session_manager.clear_session_caches()
+    with session_manager._session_caches_lock:
+        session_manager._session_caches["chat-old-model"] = {"turn_hashes": []}
+
+    registry = server.ModelCacheRegistry()
+    registry.set(
+        "text_generation",
+        {"model_path": "old-model", "adapter_path": None},
+    )
+    monkeypatch.setattr(server.runtime, "model_cache", registry)
+    monkeypatch.setattr(server._app_module.gc, "collect", lambda: None)
+    monkeypatch.setattr(server._app_module.mx, "clear_cache", lambda: None)
+
+    try:
+        assert server._app_module._unload_model_cache_group("text_generation")
+        assert len(session_manager._session_caches) == 0
+    finally:
+        session_manager.clear_session_caches()
+
+
 def test_unload_model_cache_group_keeps_model_when_initial_apc_reset_fails(
     monkeypatch,
 ):
