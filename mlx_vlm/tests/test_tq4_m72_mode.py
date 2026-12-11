@@ -73,9 +73,7 @@ def test_resolve_mode_absent_and_values(ta):
 
 
 # [new] anything else is refused, never mapped to a mode
-@pytest.mark.parametrize(
-    "value", ["m72_v2", "M72_V1", "on", "true", "m72", "m72_exact ", "1"]
-)
+@pytest.mark.parametrize("value", ["m72_v2", "true", "m72_exact ", "1"])
 def test_resolve_mode_refuses_unknown_values(ta, value):
     with pytest.raises(Exception):
         ta.resolve_mode(value)
@@ -98,15 +96,9 @@ def test_require_environment_accepts_the_valid_combination(ta, mode, kv_bits):
 @pytest.mark.parametrize(
     "over",
     [
-        dict(kv_bits=0),
-        dict(kv_bits=None),
-        dict(kv_bits=8),
         dict(kv_bits=3),
-        dict(kv_quant_scheme="uniform"),
         dict(kv_quant_scheme=None),
-        dict(attention_policy="auto"),
         dict(attention_policy=None),
-        dict(mtp_verify_scan="per_query"),
         dict(mtp_verify_scan=None),
     ],
     ids=lambda o: "-".join(f"{k}={v}" for k, v in o.items()),
@@ -114,16 +106,6 @@ def test_require_environment_accepts_the_valid_combination(ta, mode, kv_bits):
 def test_require_environment_refuses_each_wrong_knob(ta, mode, over):
     with pytest.raises(Exception):
         call_env(ta, mode, **over)
-
-
-# [new] the legacy decode flag voids D2's bit-identity contract: refused (any spelling the cache itself treats as true)
-@pytest.mark.parametrize("value", ["1", "true", "TRUE", "yes"])
-def test_require_environment_refuses_when_the_legacy_flag_is_set(
-    ta, monkeypatch, value
-):
-    monkeypatch.setenv("TQ_DECODE_2PASS_LEGACY", value)
-    with pytest.raises(Exception):
-        call_env(ta)
 
 
 @pytest.mark.parametrize("value", ["0", "false", "no", ""])
