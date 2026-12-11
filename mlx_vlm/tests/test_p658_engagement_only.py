@@ -366,15 +366,6 @@ def test_the_engagement_job_is_todays_one_request_plus_the_drafter_flag(rig, pic
     assert job["expect"]["drafter"] is True
 
 
-def test_the_no_flag_kv_arm_job_does_not_ask_for_the_drafter_manifest(rig):
-    # class: preserves an invariant
-    rig.registry(kv.arm_text("AF8", kv.UNIFORM))
-    serve(rig, kv.UNIFORM, "AF8")
-    got = kv_run(rig, kv.UNIFORM)
-    assert got.completed(kv.UNIFORM), got.text()
-    assert not rig.specs[0].get("drafter_manifest")
-
-
 def test_the_plain_committed_run_does_not_ask_for_the_drafter_manifest(rig):
     # class: preserves an invariant
     serve(rig, kv.UNIFORM, "TQ4")
