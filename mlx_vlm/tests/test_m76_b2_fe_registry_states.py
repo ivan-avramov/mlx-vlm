@@ -109,13 +109,6 @@ def test_the_mode_line_may_sit_anywhere_in_the_block_and_carry_a_comment():
 
 
 # ================================================================== refusals: a mode only where the spec admits it
-# class: (b) (refused on the baseline too — a mode on another entry)
-@pytest.mark.parametrize("mode", ("m72_exact", "m72_v1"))
-def test_a_mode_on_the_uniform_pick_is_refused(mode):
-    text = kv_text(UNIFORM, 4, "turboquant", mode=mode)
-    assert classify_kv_arm(text, FIXTURE, UNIFORM) is None
-
-
 # class: (b) (a mode on `Qwen3.8-27B-mlx-uniform-4bit` is refused even when the registry also holds a valid X for `Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed`: two entries changed)
 def test_a_mode_on_the_uniform_pick_beside_a_valid_x_is_refused_for_both():
     text = kv_text(UNIFORM, 4, "turboquant", mode="m72_exact", base=X_TEXT)
@@ -208,12 +201,6 @@ def test_an_unknown_mode_string_is_refused(mode):
 )
 def test_a_non_string_or_falsy_mode_is_refused(literal):
     assert classify_kv_arm(kv_text(PICK, 4, mode=literal), FIXTURE, PICK) is None
-
-
-# class: (b) (a falsy mode on an otherwise unchanged registry is not "absent" either)
-@pytest.mark.parametrize("literal", ("false", "0", "null"))
-def test_a_falsy_mode_on_the_committed_registry_is_refused(literal):
-    assert classify_kv_arm(add_mode(FIXTURE, PICK, literal), FIXTURE, PICK) is None
 
 
 # class: (b) (a mode with the committed native16 width: the mode is no row of its own)

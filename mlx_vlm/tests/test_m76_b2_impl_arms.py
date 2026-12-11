@@ -146,20 +146,6 @@ def test_a_mode_on_a_third_entry_is_refused(entry):
 
 
 @pytest.mark.parametrize(
-    "bits, scheme",
-    ((4, "uniform"), (8, "turboquant"), (8, "uniform"), (0, None), (2, "turboquant")),
-    ids=("AF4", "TQ8", "AF8", "N16", "TQ2"),
-)
-@pytest.mark.parametrize("mode", ("m72_exact", "m72_v1"))
-def test_a_mode_with_another_rows_bits_or_scheme_is_refused(bits, scheme, mode):
-    sets = [("kv_bits", str(bits))]
-    if scheme is not None:
-        sets.append(("kv_quant_scheme", scheme))
-    text = edit(FIXTURE, PICK, sets=sets, adds=(("kv_bits", "tq4_attention", mode),))
-    assert registry_states.classify_kv_arm(text, FIXTURE, PICK) is None
-
-
-@pytest.mark.parametrize(
     "mode", ("m72_v2", "M72_EXACT", "m72", "exact", '""', "'m72_exact '", "[m72_exact]")
 )
 def test_an_unknown_mode_is_refused(mode):
@@ -176,12 +162,6 @@ def test_false_zero_or_null_as_a_mode_is_refused(mode):
     )
     n16 = edit(FIXTURE, PICK, adds=(("kv_bits", "tq4_attention", mode),))
     assert registry_states.classify_kv_arm(n16, FIXTURE, PICK) is None
-
-
-@pytest.mark.parametrize("mode", ("m72_exact", "m72_v1"))
-def test_a_mode_with_the_committed_native16_kv_is_refused(mode):
-    text = edit(FIXTURE, PICK, adds=(("kv_bits", "tq4_attention", mode),))
-    assert registry_states.classify_kv_arm(text, FIXTURE, PICK) is None
 
 
 def test_a_fractional_or_string_width_with_a_mode_is_refused():

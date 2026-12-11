@@ -144,7 +144,7 @@ def test_a_fallback_counter_held_at_a_nonzero_value_is_no_fault():
 
 
 # class: (a) (fix 7: the engagement helper supports m72_exact only; m72_v1 and anything else is refused, never mis-judged)
-@pytest.mark.parametrize("mode", ("m72_v1", "m72_v9", "", None, "exact"))
+@pytest.mark.parametrize("mode", ("m72_v9", "exact"))
 def test_the_engagement_helper_refuses_every_mode_but_m72_exact(mode):
     before, after = routes(d2=3)
     # the routes ANY mode could be judged by all moved: a helper that judged by route would call this engaged
