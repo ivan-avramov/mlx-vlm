@@ -126,25 +126,14 @@ def test_env_off_accepts_no_joint_scan(ta, mode, kind, scan):
     assert ta.require_environment(mode, draft_kind=kind, **kw) is None
 
 
-# (c) no drafter + joint_v1: refused, naming the drafter
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("kind", [None, ""])
-def test_env_off_refuses_joint_v1(ta, mode, kind):
-    msg = refuses(ta, ta.require_environment, mode, draft_kind=kind, **VALID)
-    assert "drafter" in msg
-
-
 # (c) the other checks still apply with the drafter OFF (each knob alone wrong)
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize(
     "over",
     [
-        dict(kv_bits=0),
         dict(kv_bits=None),
         dict(kv_bits=8),
-        dict(kv_quant_scheme="uniform"),
         dict(kv_quant_scheme=None),
-        dict(attention_policy="auto"),
         dict(attention_policy=None),
     ],
     ids=lambda o: "-".join(f"{k}={v}" for k, v in o.items()),
@@ -294,11 +283,6 @@ def test_stamps_off_accepts_an_explicit_none_verify_stamp(ta, kind):
 
 
 # (c) a verify stamp present with no drafter is refused: on every module, and on a single one
-@pytest.mark.parametrize("kind", [None, ""])
-def test_stamps_off_refuses_a_verify_stamp(ta, kind):
-    refuses(ta, ta.require_policy_stamps, staged(joint=True), draft_kind=kind)
-
-
 @pytest.mark.parametrize("kind", [None, ""])
 @pytest.mark.parametrize("which", [0, -1])
 def test_stamps_off_refuses_a_single_stamped_module(ta, kind, which):

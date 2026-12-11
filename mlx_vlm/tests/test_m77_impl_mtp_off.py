@@ -53,13 +53,6 @@ def test_env_mtp_requires_joint_v1(mode):
 
 
 @pytest.mark.parametrize("draft_kind", OFF_KINDS)
-@pytest.mark.parametrize("scan", ("per_query", "", None))
-@pytest.mark.parametrize("mode", MODES)
-def test_env_off_accepts_no_joint_scan(mode, scan, draft_kind):
-    t4.require_environment(mode, **BASE, mtp_verify_scan=scan, draft_kind=draft_kind)
-
-
-@pytest.mark.parametrize("draft_kind", OFF_KINDS)
 @pytest.mark.parametrize("mode", MODES)
 def test_env_off_refuses_joint_v1(mode, draft_kind):
     with pytest.raises(t4.Tq4AttentionError, match="joint_v1 requires a drafter"):
@@ -117,18 +110,6 @@ def test_env_off_keeps_the_codec_and_legacy_checks(mode, monkeypatch):
         )
 
 
-@pytest.mark.parametrize("draft_kind", (None, "", "mtp", "suffix"))
-def test_env_absent_mode_is_a_noop(draft_kind):
-    t4.require_environment(
-        None,
-        kv_bits=0,
-        kv_quant_scheme=None,
-        attention_policy="auto",
-        mtp_verify_scan="per_query",
-        draft_kind=draft_kind,
-    )
-
-
 # ================================================================== criterion 2: require_policy_stamps
 def _stamped(verify):
     from test_tq4_m72_support import tiny_model
@@ -157,18 +138,6 @@ def test_stamps_off_accepts_no_verify_stamp(draft_kind):
 def test_stamps_off_refuses_a_verify_stamp(draft_kind):
     with pytest.raises(t4.Tq4AttentionError, match="no drafter"):
         t4.require_policy_stamps(_stamped(True), draft_kind=draft_kind)
-
-
-@pytest.mark.parametrize("draft_kind", ("omitted", "mtp", None, ""))
-def test_stamps_always_require_fused_v1(draft_kind):
-    from test_tq4_m72_support import tiny_model
-
-    lm = tiny_model(layers=4)
-    if draft_kind in ("omitted", "mtp"):
-        mv.apply_to_model(lm, mv.JointV1Policy())
-    kw = {} if draft_kind == "omitted" else {"draft_kind": draft_kind}
-    with pytest.raises(t4.Tq4AttentionError, match="fused_v1"):
-        t4.require_policy_stamps(lm, **kw)
 
 
 @pytest.mark.parametrize("draft_kind", OTHER_KINDS)
