@@ -781,6 +781,25 @@ def get_cached_model(
         )
 
 
+def _tq4_gate_apc_namespace(namespace: str) -> str:
+    # Fork (M86 W4): KV written by verify blocks under the TQ4 verify gate is specific to the
+    # policy, so with the gate set the on-disk prefix cache is namespaced by mode + T. The store
+    # truncates names at 128 characters (apc._safe_namespace), so the gated name is bounded: a
+    # SHA-256 of the full original namespace (model path + its KV / adapter fingerprint), the mode
+    # and T, placed first so no truncation can drop it. Absent ("off" / "" / unset): unchanged.
+    # The worker validates the value at model load.
+    gate = os.environ.get("MLX_VLM_TQ4_EXACT_VERIFY_BELOW")
+    if gate in (None, "", "off"):
+        return namespace
+    import hashlib
+
+    mode = os.environ.get("MLX_VLM_TQ4_ATTENTION") or "off"
+    digest = hashlib.sha256(
+        json.dumps([namespace, mode, gate], separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:32]
+    return f"tq4gate-{digest}-{mode[:32]}-below{gate[:16]}"
+
+
 def _draft_generator_options(draft):
     """Resolve serving policy before handing draft loading to the GPU thread."""
     worker = runtime.distributed_worker
@@ -1220,15 +1239,17 @@ def _get_cached_model(
     # fingerprints the adapter and the whole KV-quantization config, so two runs
     # with different --kv-bits never share an on-disk prefix cache.
     runtime.apc_manager = _apc.from_env(
-        model_namespace=_apc.apc_disk_namespace(
-            model_path,
-            adapter_path=adapter_path,
-            kv_bits=kv_bits,
-            kv_key_bits=kv_key_bits,
-            kv_value_bits=kv_value_bits,
-            kv_group_size=kv_group_size,
-            kv_quant_scheme=kv_quant_scheme,
-            quantized_kv_start=quantized_kv_start,
+        model_namespace=_tq4_gate_apc_namespace(  # Fork (M86 W4): per verify policy
+            _apc.apc_disk_namespace(
+                model_path,
+                adapter_path=adapter_path,
+                kv_bits=kv_bits,
+                kv_key_bits=kv_key_bits,
+                kv_value_bits=kv_value_bits,
+                kv_group_size=kv_group_size,
+                kv_quant_scheme=kv_quant_scheme,
+                quantized_kv_start=quantized_kv_start,
+            )
         ),
         overrides=cfg.apc_overrides(),
     )
@@ -1646,6 +1667,10 @@ async def health_check(request: Request):
     tq4 = getattr(runtime.response_generator, "tq4_attention", None)
     if tq4 is not None:
         result["tq4_attention"] = {"mode": tq4.name, "route_counts": tq4.counters()}
+        # Fork (M86 W4): the verify gate T beside the mode; absent when the key is absent.
+        gate = getattr(tq4, "exact_verify_below", None)
+        if gate is not None:
+            result["tq4_attention"]["exact_verify_below"] = gate
     # Fork: enforce the same readiness contract on ASGI transports that can
     # issue HTTP requests during lifespan startup.
     if snapshot["preload_in_progress"]:

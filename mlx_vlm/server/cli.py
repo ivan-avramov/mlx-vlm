@@ -719,6 +719,16 @@ def main():
         "the verify scan must be absent (per_query)). off = unchanged. "
         "Env: MLX_VLM_TQ4_ATTENTION.",
     )
+    parser.add_argument(  # Fork (M86 W4)
+        "--tq4-exact-verify-below",
+        type=str,
+        default="off",
+        metavar="T",
+        help="Verify gate for --tq4-attention m72_v1 with --draft-kind mtp: verify blocks whose "
+        "first query length is below T route as m72_exact, the rest as m72_v1. A positive "
+        "integer below --max-kv-size; validated at model load. off = unchanged. "
+        "Env: MLX_VLM_TQ4_EXACT_VERIFY_BELOW (always written).",
+    )
     parser.add_argument(  # Fork (M57)
         "--lazy-prompt-embeddings",
         action="store_true",
@@ -876,6 +886,8 @@ def main():
     os.environ["MLX_VLM_MTP_VERIFY_SCAN"] = args.mtp_verify_scan  # Fork (M58)
     os.environ["MLX_VLM_MTP_VERIFY_AB"] = "1" if args.mtp_verify_ab else "0"
     os.environ["MLX_VLM_TQ4_ATTENTION"] = args.tq4_attention  # Fork (M72)
+    # Fork (M86 W4): always written ("off" when absent) so a stale export cannot gate a worker.
+    os.environ["MLX_VLM_TQ4_EXACT_VERIFY_BELOW"] = args.tq4_exact_verify_below
     os.environ["MLX_VLM_LAZY_PROMPT_EMBEDDINGS"] = (
         "1" if args.lazy_prompt_embeddings else "0"
     )

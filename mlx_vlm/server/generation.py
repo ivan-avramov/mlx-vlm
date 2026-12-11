@@ -262,9 +262,32 @@ def _resolve_tq4_mode_from_env(
     return mode
 
 
-def _apply_tq4_attention_from_env(model, mode, *, draft_kind=_TQ4_DRAFT_UNSET):
+def _resolve_tq4_exact_verify_below_from_env(mode, *, draft_kind=_TQ4_DRAFT_UNSET):
+    # Fork (M86 W4): the verify gate T, resolved ONCE at load right after the mode; never re-read.
+    # Absent (the CLI's neutral "off", or unset / "") returns None and imports nothing.
+    raw = os.environ.get("MLX_VLM_TQ4_EXACT_VERIFY_BELOW")
+    if raw in (None, "", "off"):
+        return None
+    from .. import tq4_attention as _t4
+
+    threshold = _t4.resolve_exact_verify_below(raw)
+    _dk = {} if draft_kind is _TQ4_DRAFT_UNSET else {"draft_kind": draft_kind}
+    _t4.require_exact_verify_below(
+        threshold,
+        mode=mode,
+        mtp_verify_ab=os.environ.get("MLX_VLM_MTP_VERIFY_AB", "0") == "1",
+        max_kv_size=get_configured_context_limit(),
+        **_dk,
+    )
+    return threshold
+
+
+def _apply_tq4_attention_from_env(
+    model, mode, *, draft_kind=_TQ4_DRAFT_UNSET, exact_verify_below=None
+):
     # Fork (M72): after the attention policy and the verify scan are stamped.
     # Fork (M77): draft_kind = the configured drafter kind (None / "" = no verify stamp allowed).
+    # Fork (M86 W4): exact_verify_below = the verify gate T (None: the mode as named, unchanged).
     if mode is None:
         return None
     from .. import tq4_attention as _t4
@@ -274,11 +297,21 @@ def _apply_tq4_attention_from_env(model, mode, *, draft_kind=_TQ4_DRAFT_UNSET):
     else:
         _t4.require_policy_stamps(model, draft_kind=draft_kind)
     rng = _t4.check_fp16_range(model)
-    _t4.apply_to_model(model, mode)
+    if exact_verify_below is None:
+        _t4.apply_to_model(model, mode)
+    else:  # Fork (M86 W4)
+        _t4.apply_to_model(
+            model, _t4.Tq4Mode(mode, exact_verify_below=exact_verify_below)
+        )
     hook = getattr(model, "tq4_attention", None)
     result = _t4.self_test_model(model, hook)
+    gate = (
+        ""
+        if exact_verify_below is None
+        else f" exact_verify_below={exact_verify_below}"
+    )  # Fork (M86 W4)
     line = (
-        f"tq4_attention={mode} self-test: {result['cells']} cells in "
+        f"tq4_attention={mode}{gate} self-test: {result['cells']} cells in "
         f"{result['elapsed_s']:.2f}s; R1 max q bound {rng['max_q_bound']:.4g} "
         f"(limit 2^14), max |codebook| {rng['max_codebook']:.4g}"
     )
@@ -1741,6 +1774,9 @@ class ResponseGenerator:
                 draft_kind=configured_draft_kind,  # Fork (M77)
             )
         )
+        tq4_gate = _resolve_tq4_exact_verify_below_from_env(  # Fork (M86 W4)
+            tq4_mode, draft_kind=configured_draft_kind
+        )
         self.attention_policy = _apply_attention_policy_from_env(model)  # Fork (M57)
         # Fork: TQ4 requires the strict verifier stamp before its own self-test.
         if tq4_mode is not None:
@@ -1760,6 +1796,8 @@ class ResponseGenerator:
             if tq4_mode is None or configured_draft_kind == "mtp"
             else {"draft_kind": configured_draft_kind}
         )
+        if tq4_gate is not None:  # Fork (M86 W4)
+            _tq4_dk["exact_verify_below"] = tq4_gate
         self.tq4_attention = _apply_tq4_attention_from_env(  # Fork (M72)
             model, tq4_mode, **_tq4_dk
         )

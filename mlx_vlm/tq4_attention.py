@@ -8,6 +8,11 @@ Modes (registry ``tq4_attention``, CLI ``--tq4-attention``, env ``MLX_VLM_TQ4_AT
 - ``m72_exact``: as ``m72_v1`` except verify blocks k 2..5 with lengths[0] > 2048 go through D2's exact multi-query kernel
   (each query bit-identical to the singleton at its own T_eff); shorter blocks take today's per-query loop.
 
+M86 W4 gate (registry ``tq4_exact_verify_below``, CLI ``--tq4-exact-verify-below``, env
+``MLX_VLM_TQ4_EXACT_VERIFY_BELOW``; ``m72_v1`` with MTP ON only): a verify block k 2..5 whose ``lengths[0]`` is below T
+routes exactly as ``m72_exact`` routes it, every other block exactly as ``m72_v1``. Each gated block also counts
+``gate:exact`` or ``gate:v1``. Absent (``off`` / empty): ``m72_v1`` byte for byte. No default T.
+
 T_eff is the key length the caller passes (``kv_sequence_length(keys_state)``), never ``cache.offset``. Out-of-scope calls
 (``tq4_fast.supports`` false) run today's path and count ``fallback:<reason>``; the native last layer counts
 ``native:{prefill, verify, decode}`` and runs its shipped paths (``fused_v1`` prefill, ``joint_v1`` verify). The mode
@@ -31,6 +36,11 @@ from .models.base import (
 
 MODES = ("m72_v1", "m72_exact")
 ENV = "MLX_VLM_TQ4_ATTENTION"
+ENV_EXACT_VERIFY_BELOW = "MLX_VLM_TQ4_EXACT_VERIFY_BELOW"  # Fork (M86 W4)
+EXACT_VERIFY_BELOW_NEUTRAL = (
+    "",
+    "off",
+)  # Fork (M86 W4): what the CLI writes when the key is absent
 FP16_QUERY_BOUND = 2.0**14
 CODEBOOK_BOUND = 1.0
 SELF_TEST_BUDGET_S = 60.0
@@ -124,6 +134,62 @@ def require_environment(
         _fail(
             "TQ_DECODE_2PASS_LEGACY enables the legacy decode (D2's bit-identity contract "
             "is the non-legacy decode); refusing"
+        )
+
+
+def resolve_exact_verify_below(value) -> int | None:
+    """Fork (M86 W4): the gate threshold T from its environment / CLI text. None for absent (None, ``""``, ``off``);
+    a positive int otherwise. Refuses bool, float, any other string (``"65536.0"``, ``"true"``, ``" 1"``) and
+    non-positive values; an int (not bool) is accepted for programmatic callers.
+    """
+    if value is None or (
+        isinstance(value, str) and value in EXACT_VERIFY_BELOW_NEUTRAL
+    ):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        _fail(
+            f"tq4_exact_verify_below must be a positive integer (got {value!r}); refusing"
+        )
+    if isinstance(value, str):
+        if not (value.isascii() and value.isdigit()):
+            _fail(
+                f"tq4_exact_verify_below must be a positive integer (got {value!r}); refusing"
+            )
+        value = int(value)
+    if value <= 0:
+        _fail(
+            f"tq4_exact_verify_below must be a positive integer (got {value!r}); refusing"
+        )
+    return int(value)
+
+
+def require_exact_verify_below(
+    threshold, *, mode, draft_kind=_UNSET, mtp_verify_ab=False, max_kv_size=None
+) -> None:
+    """Fork (M86 W4): refuse a threshold that is meaningless here. ``threshold`` None is a no-op. Requires the
+    ``m72_v1`` mode, MTP ON (``draft_kind`` omitted or ``"mtp"``), no ``mtp_verify_ab`` and, when the worker has a KV
+    cap (``max_kv_size`` > 0), T below it."""
+    if threshold is None:
+        return
+    if mode is None:
+        _fail(
+            f"tq4_exact_verify_below {threshold} requires tq4_attention m72_v1 (the mode is absent); refusing"
+        )
+    if mode != "m72_v1":
+        _fail(
+            f"tq4_exact_verify_below {threshold} requires tq4_attention m72_v1 (got {mode!r}); refusing"
+        )
+    if not (draft_kind is _UNSET or draft_kind == "mtp"):
+        _fail(
+            f"tq4_exact_verify_below {threshold} requires MTP ON (draft_kind mtp; got {draft_kind!r}); refusing"
+        )
+    if mtp_verify_ab:
+        _fail(
+            f"tq4_exact_verify_below {threshold} is refused with mtp_verify_ab; refusing"
+        )
+    if max_kv_size and threshold >= int(max_kv_size):
+        _fail(
+            f"tq4_exact_verify_below {threshold} must be below max_kv_size {int(max_kv_size)}; refusing"
         )
 
 
@@ -240,12 +306,46 @@ def _is_native(cache) -> bool:
     return not tq4_fast._is_batch_cache(cache) and not hasattr(cache, "bits")
 
 
+class Tq4Trace:
+    """Fork (M86 W4), test-only: one record per verify block per layer reaching ``Tq4Mode.verify`` /
+    ``verify_lengths`` — ``first`` (``lengths[0]``, None when the block never reached the length derivation), ``layer``,
+    ``policy`` (``"m72_exact"`` / ``"m72_v1"``, or None where the route is mode-independent) and ``route`` (the counter
+    the block took). ``layer``: the cache's index in ``caches`` when given, else the cache's first-seen ordinal.
+    Enable with ``mode.trace = Tq4Trace(...)``; ``mode.trace = None`` (the default) records nothing.
+    """
+
+    def __init__(self, caches=None):
+        self._index = {} if caches is None else {id(c): i for i, c in enumerate(caches)}
+        self._fixed = caches is not None
+        self.records = []
+
+    def layer_of(self, cache):
+        key = id(cache)
+        if key not in self._index:
+            if self._fixed:
+                return None
+            self._index[key] = len(self._index)
+        return self._index[key]
+
+    def record(self, cache, lengths, policy, route):
+        self.records.append(
+            {
+                "first": None if lengths is None else int(lengths[0]),
+                "layer": self.layer_of(cache),
+                "policy": policy,
+                "route": route,
+            }
+        )
+
+
 class Tq4Mode:
     """The stamped per-module hook: ``attend`` (``base.scaled_dot_product_attention``) and ``verify`` (the qwen3_5
     speculative verifier). Each returns the output, or None for today's path. Counters: ``tq4_fast.route_counts``.
     """
 
-    def __init__(self, name: str):
+    trace = None  # Fork (M86 W4): test-only ``Tq4Trace``; None (the default) records nothing
+
+    def __init__(self, name: str, *, exact_verify_below=None):
         if name not in MODES:
             raise ValueError(f"unknown tq4 attention mode {name!r}")
         from . import tq4_fast
@@ -253,6 +353,14 @@ class Tq4Mode:
         self.name = name
         self.exact = name == "m72_exact"
         self._fast = tq4_fast
+        # Fork (M86 W4): the gate; None = the mode as named, unchanged.
+        if exact_verify_below is not None:
+            exact_verify_below = resolve_exact_verify_below(exact_verify_below)
+            require_exact_verify_below(exact_verify_below, mode=name)
+        self.exact_verify_below = exact_verify_below
+
+    def _record(self, cache, lengths, policy, route):  # Fork (M86 W4): trace on only
+        self.trace.record(cache, lengths, policy, route)
 
     # ---------------------------------------------------------------- prefill / decode (base.py)
     def attend(self, queries, keys, values, *, cache, scale, mask, sinks=None):
@@ -293,10 +401,21 @@ class Tq4Mode:
         f = self._fast
         if _is_native(cache):
             f.count("native:verify")
+            if (
+                self.trace is not None
+            ):  # Fork (M86 W4): ``first`` from the key length, when available
+                lengths = None
+                if keys is not None:
+                    k = queries.shape[2]
+                    T = int(kv_sequence_length(keys))
+                    lengths = [T - k + i + 1 for i in range(k)]
+                self._record(cache, lengths, None, "native:verify")
             return None
         ok, reason = f.supports(cache, queries, mask, None)
         if not ok:
             f.count(f"fallback:{reason}")
+            if self.trace is not None:  # Fork (M86 W4)
+                self._record(cache, None, None, f"fallback:{reason}")
             return None
         k = queries.shape[2]
         T = int(kv_sequence_length(keys))
@@ -309,19 +428,33 @@ class Tq4Mode:
         lengths = [int(x) for x in lengths]
         if len(lengths) > f.MAX_VERIFY:
             f.count("per_query:k_gt_5")
+            if self.trace is not None:  # Fork (M86 W4)
+                self._record(cache, lengths, None, "per_query:k_gt_5")
             return None
         if not f.consecutive(lengths):
             f.count("per_query:gapped")
+            if self.trace is not None:  # Fork (M86 W4)
+                self._record(cache, lengths, None, "per_query:gapped")
             return None
-        if self.exact:
+        exact = self.exact
+        if self.exact_verify_below is not None:  # Fork (M86 W4): the gate, per block
+            exact = lengths[0] < self.exact_verify_below
+            f.count("gate:exact" if exact else "gate:v1")
+        if exact:
             if lengths[0] <= f.SINGLE_PASS_MAX:
                 f.count("per_query:short")
+                if self.trace is not None:  # Fork (M86 W4)
+                    self._record(cache, lengths, "m72_exact", "per_query:short")
                 return None
             out = f.verify_attention(cache, queries, scale, lengths, exact=True)
             f.count("d2_verify")
+            if self.trace is not None:  # Fork (M86 W4)
+                self._record(cache, lengths, "m72_exact", "d2_verify")
             return out
         out = f.verify_attention(cache, queries, scale, lengths, exact=False)
         f.count("mma")
+        if self.trace is not None:  # Fork (M86 W4)
+            self._record(cache, lengths, "m72_v1", "mma")
         return out
 
     def verify_block(self, cache, queries, keys, values, scale, lengths):
