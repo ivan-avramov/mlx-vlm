@@ -509,7 +509,23 @@ def cli_run(monkeypatch):
     def run(*argv):
         monkeypatch.setattr(sys, "argv", ["mlx_vlm.server", *argv])
         seen.clear()
-        cli_module.main()
+        before = dict(os.environ)
+        try:
+            cli_module.main()
+        finally:
+            # Fork: the CLI writes the worker's settings into os.environ; hand each write to monkeypatch so
+            # teardown undoes it in order (a direct write would outlive the test and leak into later ones).
+            for key in set(before) | set(os.environ):
+                if before.get(key) != os.environ.get(key):
+                    value = os.environ.get(key)
+                    if key in before:
+                        os.environ[key] = before[key]
+                    else:
+                        os.environ.pop(key, None)
+                    if value is None:
+                        monkeypatch.delenv(key, raising=False)
+                    else:
+                        monkeypatch.setenv(key, value)
         assert seen.get("ran")
 
     return run
