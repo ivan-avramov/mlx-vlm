@@ -11,6 +11,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from transformers import PreTrainedTokenizer
 
+from ..apc_serial import process_peak_memory_gb  # Fork (M87 s1): process high-water
 from ..models.diffusion_visualizer import (
     clip_display_width,
     display_width,
@@ -809,7 +810,8 @@ def stream_diffusion_generate(
             total_tokens=prompt_tokens + generated_tokens,
             prompt_tps=prompt_tokens / max(prompt_time, 1e-9),
             generation_tps=generated_tokens / generation_time,
-            peak_memory=mx.get_peak_memory() / 1e9,
+            # Fork (M87 s1): the process high-water accumulator.
+            peak_memory=process_peak_memory_gb(),
             finish_reason=finish_reason,
             cached_tokens=cached_tokens,
             diffusion_canvas_tokens=diffusion_canvas_tokens,

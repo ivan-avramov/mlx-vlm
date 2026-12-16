@@ -691,10 +691,12 @@ def _unload_model_cache_group(cache_group: str) -> bool:
     )
 
     apc_manager = cache.get("apc_manager")
-    if apc_manager is not None:
+    if apc_manager is not None and getattr(apc_manager, "serial_pool", None) is None:
         # APC entries own model-specific KV state. Invalidate them before the
         # generation worker starts releasing the model so no stale entry can
         # be observed during a concurrent unload/reload transition.
+        # Fork (M87 s1): a serial slot pool is cleared by its worker, on the
+        # GPU thread, when the worker stops below.
         apc_manager.clear()
 
     response_generator = cache.get("response_generator")
@@ -1252,6 +1254,16 @@ def _get_cached_model(
             )
         ),
         overrides=cfg.apc_overrides(),
+        # Fork (M87 s1): the disk tier refuses KV its namespace cannot describe.
+        kv_scheme={
+            "kv_bits": kv_bits,
+            "kv_key_bits": kv_key_bits,
+            "kv_value_bits": kv_value_bits,
+            "kv_key_scheme": kv_key_scheme,
+            "kv_value_scheme": kv_value_scheme,
+            "kv_quant_scheme": kv_quant_scheme,
+            "kv_group_size": kv_group_size,
+        },
     )
 
     def publish_loading(event):
@@ -1709,6 +1721,13 @@ async def apc_cache_reset(request: Request):
     _require_management_api_key(request)
     if runtime.apc_manager is None:
         return {"enabled": False}
+    # Fork (M87 s1): the serial slot pool is cleared on the GPU thread.
+    generator = runtime.response_generator
+    if getattr(runtime.apc_manager, "serial_pool", None) is not None and hasattr(
+        generator, "reset_serial_pool"
+    ):
+        await asyncio.to_thread(generator.reset_serial_pool)
+        return {"enabled": True, "status": "cleared"}
     runtime.apc_manager.clear()
     return {"enabled": True, "status": "cleared"}
 

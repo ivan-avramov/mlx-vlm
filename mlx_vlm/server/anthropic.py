@@ -1006,7 +1006,10 @@ async def anthropic_messages_endpoint(http_request: Request):
                         sdpa_forced=metrics.sdpa_forced,  # Fork (M57)
                         sdpa_auto=metrics.sdpa_auto,  # Fork (M57)
                         verify_counters=metrics.verify_counters,  # Fork (M58)
-                        draft_counters=draft_counters_of(metrics),  # Fork (P426)
+                        apc_memory=getattr(metrics, "apc_memory", None),
+                        draft_counters=draft_counters_of(
+                            metrics
+                        ),  # Fork (P426); (M87 s1) apc_memory
                         prompt_tokens=prompt_tokens,
                         completion_tokens=completion_tokens,
                         generated_tokens=output_tokens,
@@ -1225,7 +1228,10 @@ async def anthropic_messages_endpoint(http_request: Request):
                 sdpa_forced=metrics.sdpa_forced,  # Fork (M57)
                 sdpa_auto=metrics.sdpa_auto,  # Fork (M57)
                 verify_counters=metrics.verify_counters,  # Fork (M58)
-                draft_counters=draft_counters_of(metrics),  # Fork (P426)
+                apc_memory=getattr(metrics, "apc_memory", None),
+                draft_counters=draft_counters_of(
+                    metrics
+                ),  # Fork (P426); (M87 s1) apc_memory
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 generated_tokens=output_tokens,

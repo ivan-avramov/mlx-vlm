@@ -9,6 +9,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..apc_serial import process_peak_memory_gb  # Fork (M87 s1): process high-water
 from ..utils import prepare_inputs, should_add_special_tokens
 from .common import (  # Fork: lazy worker stream
     GenerationResult,
@@ -165,7 +166,8 @@ def generate_audio(
         },
     )
     result.text = spoken_text
-    result.peak_memory = mx.get_peak_memory() / 1e9
+    # Fork (M87 s1): the process high-water accumulator.
+    result.peak_memory = process_peak_memory_gb()
     if output_audio_path is not None:
         save_audio(result, output_audio_path)
     return result
@@ -218,7 +220,8 @@ def _generate_joint_audio(
             **{**kwargs, **inputs},
         )
         mx.eval(result.audio, result.audio_tokens)
-    result.peak_memory = mx.get_peak_memory() / 1e9
+    # Fork (M87 s1): the process high-water accumulator.
+    result.peak_memory = process_peak_memory_gb()
     if output_audio_path is not None:
         save_audio(result, output_audio_path)
     return result

@@ -18,6 +18,9 @@ from .._generation_stream import on_generation_stream
 from ..apc_adapters import (
     cache_memory_components,  # Fork: measure cold-prefix storage before allocation.
 )
+from ..apc_serial import (
+    process_peak_memory_gb as _process_peak_memory_gb,  # Fork (M87 s1): the process high-water accumulator
+)
 from ..kv_quant import from_legacy as kv_quant_from_legacy
 from ..models import cache
 from ..prompt_utils import (  # Fork: all but apply_chat_template are fork-only (1c3f1e50, 7e3477b0) — the THINKING_FORMATS registry
@@ -929,6 +932,20 @@ def _check_serial_cold_replay(manager, required, request_id, stage):
     return admitted
 
 
+def _serial_route_reporter(request_id, total_tokens):
+    # Fork (M87 s1): the same route line ``_select_serial_prefix`` prints.
+    def report(route, boundary, layers=0, reason="none", replay=0):
+        print(
+            f"SABLE_APC request={request_id} route={route} restored_tokens={boundary} "
+            f"prefill_tokens={total_tokens - boundary} layers={layers} "
+            f"replayed_tokens={replay} reason={reason}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    return report
+
+
 def _has_native_serial_preallocation(prompt_cache, capacity):
     # Fork: permit only native 16-bit preallocating KV and known recurrent state.
     native_dtypes = (mx.float16, mx.bfloat16)
@@ -1272,6 +1289,9 @@ def stream_generate(
     serial_before_user = kwargs.pop("_serial_before_user", False)
     serial_cancelled = kwargs.pop("_serial_cancelled", None)
     serial_prefix_limit = kwargs.pop("_serial_prefix_limit", None)
+    # Fork (M87 s1): the hot / warm / cold slot pool, when the server runs it.
+    serial_pool = kwargs.pop("_serial_pool", None)
+    serial_windows = serial_pool.windows if serial_pool is not None else None
     if serial_cancelled is not None and serial_cancelled():
         return
     apc_manager: Optional[_apc.APCManager] = kwargs.pop("apc_manager", None)
@@ -1484,23 +1504,49 @@ def stream_generate(
             )
             chunk_size = kwargs.get("prefill_step_size", DEFAULT_PREFILL_STEP_SIZE)
             chunk_size = chunk_size or original_prompt_length
-            restored, prefix_len = _select_serial_prefix(
-                apc_coordinator,
-                prompt_cache_state,
-                full_input_ids_list,
-                extra_hash=apc_extra_hash,
-                maximum=guard,
-                capacity=capacity,
-                chunk_size=chunk_size,
-                suffix_is_text_only=_apc_suffix_is_text_only,
-                prime_rope=lambda: _prime_cached_prefix_rope_state(
-                    model, input_ids, mask, kwargs
-                ),
-                request_id=serial_request_id,
-                cold_retry=cold_retry,
-                allocation_first=allocation_first,
-                cancelled=serial_cancelled,
-            )
+            if serial_pool is not None:
+                # Fork (M87 s1): one routing order over the hot set and the
+                # warm store; the lease names the slot this request writes.
+                restored, prefix_len = serial_pool.select(
+                    full_input_ids_list,
+                    extra_hash=apc_extra_hash,
+                    maximum=guard,
+                    capacity=capacity,
+                    chunk_size=chunk_size,
+                    suffix_is_text_only=_apc_suffix_is_text_only,
+                    prime_rope=lambda: _prime_cached_prefix_rope_state(
+                        model, input_ids, mask, kwargs
+                    ),
+                    report=_serial_route_reporter(
+                        serial_request_id, len(full_input_ids_list)
+                    ),
+                    probe=_probe_live_prefix,
+                    restore_live=_restore_live_prefix,
+                    cancelled=serial_cancelled,
+                    cold_retry=cold_retry,
+                    request_id=serial_request_id,
+                )
+                lease = serial_pool.lease
+                if lease is not None and lease.slot is not None:
+                    prompt_cache_state = lease.slot.state
+            else:
+                restored, prefix_len = _select_serial_prefix(
+                    apc_coordinator,
+                    prompt_cache_state,
+                    full_input_ids_list,
+                    extra_hash=apc_extra_hash,
+                    maximum=guard,
+                    capacity=capacity,
+                    chunk_size=chunk_size,
+                    suffix_is_text_only=_apc_suffix_is_text_only,
+                    prime_rope=lambda: _prime_cached_prefix_rope_state(
+                        model, input_ids, mask, kwargs
+                    ),
+                    request_id=serial_request_id,
+                    cold_retry=cold_retry,
+                    allocation_first=allocation_first,
+                    cancelled=serial_cancelled,
+                )
             if serial_cancelled is not None and serial_cancelled():
                 return
             if restored is not None:
@@ -1865,6 +1911,26 @@ def stream_generate(
         if serial_apc and reused_prefix_len:
             # Fork: identify the warm serial phase without inferring it from policy.
             kwargs["_serial_apc_warm_start"] = True
+        if serial_pool is not None and serial_pool.lease is not None:
+            # Fork (M87 s1): generate_step marks the lease written just before
+            # its first cache-writing forward; a cancel or a no-token exit up to
+            # then parks the leased slot intact.
+            if serial_cancelled is not None and serial_cancelled():
+                return
+            kwargs["_serial_first_write"] = serial_pool.mark_written
+            # Scope 5: the decode / verify working set (MTP verify included) is
+            # charged against the threshold before generate_step's first step.
+            decode_pool, decode_capacity = serial_pool, capacity
+
+            def admit_decode(prompt_cache, offset, rows):
+                decode_pool.admit_decode(prompt_cache, offset, decode_capacity, rows)
+
+            kwargs["_serial_decode_admission"] = admit_decode
+            if serial_windows is not None:
+                serial_windows.begin("prefill")
+                # Scope 7: decode opens at the first decode / verify operation.
+                decode_windows = serial_windows
+                kwargs["_serial_decode_begin"] = lambda: decode_windows.begin("decode")
         gen = generate_step(
             input_ids,
             model,
@@ -1892,6 +1958,11 @@ def stream_generate(
             if n == 0:
                 prompt_time = time.perf_counter() - tic
                 prompt_tps = total_prompt_tokens / prompt_time
+                if (
+                    serial_windows is not None
+                    and serial_windows.current_kind != "decode"
+                ):
+                    serial_windows.begin("decode")  # Fork (M87 s1)
                 tic = time.perf_counter()
 
                 # End-of-prefill cache state has just been produced (the first
@@ -1943,7 +2014,8 @@ def stream_generate(
                 total_tokens=total_prompt_tokens + n + 1,
                 prompt_tps=prompt_tps,
                 generation_tps=(n + 1) / (time.perf_counter() - tic),
-                peak_memory=mx.get_peak_memory() / 1e9,
+                # Fork (M87 s1): the process high-water, not the window's raw peak.
+                peak_memory=_process_peak_memory_gb(),
                 cached_tokens=reused_prefix_len,
             )
         else:
@@ -1954,7 +2026,12 @@ def stream_generate(
             # Fork (P369 round-4 F10): the warm session's cache was extended by
             # this request's prefill but nothing is published for it; retire it so
             # the next turn re-prefills (identical for every draft kind).
-            if prompt_cache_state is not None:
+            # Fork (M87 s1): a pooled lease that was never written keeps its chat.
+            if prompt_cache_state is not None and not (
+                serial_pool is not None
+                and serial_pool.lease is not None
+                and not serial_pool.lease.written
+            ):
                 prompt_cache_state.clear()
             prompt_time = time.perf_counter() - tic
             prompt_tps = total_prompt_tokens / prompt_time if prompt_time > 0 else 0.0
@@ -1967,7 +2044,7 @@ def stream_generate(
                 total_tokens=total_prompt_tokens,
                 prompt_tps=prompt_tps,
                 generation_tps=0.0,
-                peak_memory=mx.get_peak_memory() / 1e9,
+                peak_memory=_process_peak_memory_gb(),
                 cached_tokens=reused_prefix_len,
                 finish_reason="length",
                 token_ids=[],
@@ -1988,7 +2065,7 @@ def stream_generate(
             total_tokens=total_prompt_tokens + n + 1,
             prompt_tps=prompt_tps,
             generation_tps=(n + 1) / (time.perf_counter() - tic),
-            peak_memory=mx.get_peak_memory() / 1e9,
+            peak_memory=_process_peak_memory_gb(),
             cached_tokens=reused_prefix_len,
             finish_reason=finish_reason,
             token_ids=[
@@ -1997,6 +2074,8 @@ def stream_generate(
             ],
         )
 
+        if serial_windows is not None:
+            serial_windows.begin("retire")  # Fork (M87 s1)
         all_ids: Optional[List[int]] = full_input_ids_list + [
             t.item() if hasattr(t, "item") else t for t in generated_tokens
         ]
@@ -2106,6 +2185,27 @@ def stream_generate(
                         context_limit=retention_context_limit,
                         serial_admission=serial_apc and apc_coordinator is not None,
                     )
+                    if (
+                        # Fork (M87 s1): replay is a working-set allocation on
+                        # the leased slot, charged against the threshold.
+                        serial_pool is not None
+                        and not serial_pool.admit_working_set(
+                            apc_manager.memory_plan.serial_bytes(
+                                tracked_cache,
+                                prompt_end_offset[0],
+                                replay_end,
+                                len(canonical_ids),
+                                live=True,
+                            )
+                        )
+                    ):
+                        logger.info(
+                            "Prompt-end retention: dropping session; canonical "
+                            "replay does not fit the APC memory threshold."
+                        )
+                        prompt_cache_state.clear()
+                        mx.clear_cache()
+                        return
                     if write_limit is not None and replay_end > write_limit:
                         # A prompt-only live slot could resume the next turn
                         # from different recurrent state than a fresh worker.
@@ -2252,7 +2352,9 @@ def stream_generate(
                 full_input_ids_list, multimodal_token_ids
             )
             if (
-                reused_prefix_len > 0
+                # Fork (M87 s1): a pooled slot parks its own retained state.
+                serial_pool is None
+                and reused_prefix_len > 0
                 and len(retained) == consumed
                 and consumed > original_prompt_length
                 and (is_asymmetric_rendering or not exact_checkpoint_lengths)
@@ -2316,6 +2418,7 @@ def _retire_session_on_abnormal_exit(fn):
 
     def wrapper(*args, **kwargs):
         state = kwargs.get("prompt_cache_state")
+        pool = kwargs.get("_serial_pool")
         inner = fn(*args, **kwargs)
         epoch = None
         if state is not None:
@@ -2333,6 +2436,7 @@ def _retire_session_on_abnormal_exit(fn):
             return state is not None and state._epoch != epoch
 
         completed = False
+        pool_ended = False
         try:
             for chunk in inner:
                 # Round 7 F28: only a session-backed stream holds its terminal chunk.
@@ -2356,6 +2460,15 @@ def _retire_session_on_abnormal_exit(fn):
                     state._inflight_epoch = None
                     yield chunk
                     return
+                if pool is not None and getattr(chunk, "finish_reason", None):
+                    # Fork (M87 s1): a pooled stream holds its terminal chunk
+                    # the same way, and parks its slot before delivering it.
+                    for _ in inner:
+                        pass
+                    completed = pool_ended = True
+                    pool.end_request(True)
+                    yield chunk
+                    return
                 yield chunk
                 if stale():
                     return
@@ -2366,6 +2479,9 @@ def _retire_session_on_abnormal_exit(fn):
                     state.clear()
                 state._inflight_epoch = None
             inner.close()
+            if pool is not None and not pool_ended:
+                # Fork (M87 s1): park, keep or retire the leased hot slot.
+                pool.end_request(completed)
 
     wrapper.__name__ = fn.__name__
     wrapper.__qualname__ = fn.__qualname__
@@ -2549,7 +2665,8 @@ def generate(
         text = clean_output(text)
 
     if last_response is None:
-        return GenerationResult(text=text, peak_memory=mx.get_peak_memory() / 1e9)
+        # Fork (M87 s1): the process high-water accumulator.
+        return GenerationResult(text=text, peak_memory=_process_peak_memory_gb())
 
     if verbose:
         diffusion_output.finish(text)

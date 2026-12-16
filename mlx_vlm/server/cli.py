@@ -570,6 +570,27 @@ def main():
             "Maps to the MLX_VLM_SERVER_API_KEY env var."
         ),
     )
+    # Fork (M87 s1): the serial text APC policy's two knobs.
+    parser.add_argument(
+        "--apc-max-hot",
+        type=str,
+        default=None,
+        help=(
+            "Serial text APC: the most writable (hot) chat slots kept at their "
+            "preallocated floor (integer >= 1, default 2). Maps to the "
+            "MLX_VLM_APC_MAX_HOT env var."
+        ),
+    )
+    parser.add_argument(
+        "--apc-memory-limit-gb",
+        type=str,
+        default=None,
+        help=(
+            "Serial text APC: the memory threshold (GB, binary) for weights, hot "
+            "slots, the warm store and the working set. Default: the device's "
+            "recommended working set. Maps to the MLX_VLM_APC_MEMORY_LIMIT_GB env var."
+        ),
+    )
     parser.add_argument(
         "--reload",
         action="store_true",
@@ -833,6 +854,32 @@ def main():
     try:
         GenerationArguments(min_pixels=args.min_pixels, max_pixels=args.max_pixels)
     except ValueError as exc:
+        parser.error(str(exc))
+    # Fork (M87 s1): when the serial APC path is requested, malformed serial APC
+    # knobs refuse at load, naming the flag; other serving modes ignore them.
+    from ..apc_serial import (
+        MAX_HOT_ENV,
+        MEMORY_LIMIT_ENV,
+        APCSerialConfigError,
+        parse_max_hot,
+        parse_memory_limit_gb,
+        serial_policy_requested,
+    )
+
+    # A distributed worker runs with APC off (set below).
+    validate_serial = serial_policy_requested() and not getattr(
+        args, "distributed_worker", False
+    )
+    try:
+        if args.apc_max_hot is not None:
+            if validate_serial:
+                parse_max_hot(args.apc_max_hot, "--apc-max-hot")
+            os.environ[MAX_HOT_ENV] = str(args.apc_max_hot).strip()
+        if args.apc_memory_limit_gb is not None:
+            if validate_serial:
+                parse_memory_limit_gb(args.apc_memory_limit_gb, "--apc-memory-limit-gb")
+            os.environ[MEMORY_LIMIT_ENV] = str(args.apc_memory_limit_gb).strip()
+    except APCSerialConfigError as exc:
         parser.error(str(exc))
     if args.min_pixels is not None:
         os.environ["MLX_VLM_MIN_PIXELS"] = str(args.min_pixels)
