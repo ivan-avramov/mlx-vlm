@@ -4128,13 +4128,18 @@ class APCManager:
 
         size = self.memory_plan.serial_snapshot_bytes(prompt_cache, len(tokens))
         pool = self.serial_pool
-        if pool is not None and not (
-            size <= self.memory_max_bytes and self.serial_headroom(2 * size)
+        if (
+            pool is not None
+            and size <= self.memory_max_bytes
+            and not self.serial_headroom(2 * size)
+            and pool._warm_room_feasible(size)
         ):
             # Fork (M87 s1): charge the capture against the threshold and make
-            # room in the admission order before skipping it.
-            pool.ensure_room(2 * size)
-            pool._warm_room(size)
+            # room in the admission order before skipping it.  A capture that
+            # cannot fit (larger than the whole warm budget, or beyond what
+            # every eligible entry returns) is skipped without evicting.
+            if pool.ensure_room(2 * size):
+                pool._warm_room(size)
         if size > self.memory_max_bytes or not self.serial_headroom(2 * size):
             with self.lock:
                 self.stats.memory_skips += 1

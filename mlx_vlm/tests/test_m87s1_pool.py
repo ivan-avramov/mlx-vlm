@@ -638,11 +638,15 @@ def test_warm_drop_only_after_compaction_cannot_cover_the_need():
     _interior(pool, BASE[:16])
     _park(pool, _state(BASE[:20]))
     _park(pool, _state(BASE[50:70]))
+    # Fix round 4 (R3): a need no reclamation could cover changes nothing.
     assert not pool.ensure_room(10 * floor)
+    assert pool.hot_count() == 2 and _losses(pool) == []
+    # A need both compactions do not cover, one warm drop does: the drop
+    # (LRU: the interior checkpoint) comes only after both compactions.
+    parked = lm.cache_nbytes(apc._clone_prompt_cache_for_apc(_layers(20), compact=True))
+    assert pool.ensure_room(3 * floor - 2 * parked)
     assert pool.hot_count() == 0
-    assert (16, "evicted") in _losses(pool)
-    order = [r for _, r in _losses(pool)]
-    assert order and set(order) == {"evicted"}
+    assert _losses(pool) == [(16, "evicted")]
 
 
 def test_no_compaction_when_the_saving_does_not_cover_the_cost():
@@ -871,7 +875,8 @@ def test_rewound_is_recorded_only_when_the_in_place_use_discards_the_tail(
     slot = _park(pool, _state(BASE[:30]))
     before = _slot_state(slot)
     cancel = _Cancel()
-    _after(monkeypatch, pool, "_warm_room", cancel, when=lambda ok: not ok)
+    # Fix round 4 (R3): the infeasible copy is refused by the feasibility check.
+    _after(monkeypatch, pool, "_warm_room_feasible", cancel, when=lambda ok: not ok)
     assert _select(pool, BASE[:20] + [7, 8], cancelled=cancel)[2] == []
     pool.end_request(False)
     assert _slot_state(slot) == before and _losses(pool) == []

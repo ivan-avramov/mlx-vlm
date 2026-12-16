@@ -351,6 +351,10 @@ class MemoryWindow:
     One MLX detail is outside this bound: a single free while the cache is
     below its limit is recycled whole, so until the next allocation trims it
     the cache can exceed the limit by that one buffer.
+
+    A window with a failed stream fence at either edge is not valid evidence:
+    it carries no ``resident_bound`` (None) and its outcome is ``failed``
+    (reason ``fence_failed``) unless an earlier outcome already stands.
     """
 
     kind: str
@@ -420,11 +424,17 @@ class MemoryWindows:
         window.peak = max(raw, window.start_active, active)
         window.fence_failed = window.fence_failed or not fenced
         window.cache_limit = max(window.cache_limit, int(limit))
-        window.resident_bound = max(
-            window.start_active + window.start_cache,
-            active + cached,
-            window.peak + max(window.start_cache, cached, window.cache_limit),
-        )
+        if window.fence_failed:
+            # Unfenced edge samples bound nothing.
+            window.resident_bound = None
+            if window.outcome == "done":
+                window.outcome, window.reason = "failed", "fence_failed"
+        else:
+            window.resident_bound = max(
+                window.start_active + window.start_cache,
+                active + cached,
+                window.peak + max(window.start_cache, cached, window.cache_limit),
+            )
         self.windows.append(window)
         self._open = None
 
@@ -492,7 +502,7 @@ def convert_layers(
     windows: Optional[MemoryWindows] = None,
     on_layer: Optional[Callable[[int], None]] = None,
     nbytes: Callable[[Any], int] = cache_nbytes,
-    sync: Callable[[], None] = sync_streams,
+    sync: Optional[Callable[[], Optional[bool]]] = None,
 ) -> List[Any]:
     """Convert ``layers`` one at a time into a new list.
 
@@ -505,7 +515,11 @@ def convert_layers(
     cache: the admission's one-layer overlap is a resident overlap, not only an
     active one.  On a raise the partial result is dropped; with ``release`` the
     remaining source layers are dropped too (the caller records the loss).
+    A layer whose stream fence failed (``sync`` returns False) is not a
+    committed handoff: the conversion raises ``ConversionError``.
     """
+    if sync is None:
+        sync = sync_streams
     out: List[Any] = []
     try:
         for i in range(len(layers)):
@@ -520,7 +534,8 @@ def convert_layers(
                 raise ConversionError(f"layer {i} ({type(source).__name__}) unclonable")
             if targets:
                 mx.eval(targets)
-            sync()
+            if sync() is False:
+                raise ConversionError(f"layer {i}: the stream fence failed")
             del targets
             out.append(converted)
             if release:
@@ -933,17 +948,47 @@ class SerialSlotPool:
         mx.clear_cache()
         return True
 
+    def _evictable_warm_bytes(self, protect_keys=()) -> int:
+        manager = self.manager
+        with manager.lock:
+            return sum(
+                cache_nbytes(entry.prompt_cache)
+                for key, entry in manager._exact_cache.items()
+                if key not in protect_keys and id(entry) not in manager._exact_leases
+            )
+
+    def _warm_room_feasible(self, cost: int, protect_keys=(), credit: int = 0) -> bool:
+        """Whether LRU drops (never of ``protect_keys``) can make the warm room."""
+        need = self._warm_bytes() + cost - max(0, int(credit)) - self.warm_budget
+        return need <= 0 or self._evictable_warm_bytes(protect_keys) >= need
+
     def _warm_room(self, cost: int, protect_keys=(), credit: int = 0) -> bool:
         """Make warm room for ``cost`` bytes by LRU drops, never of ``protect_keys``.
 
         ``credit`` is the bytes of a protected parked source that leaves the
         warm store in the same swap (it is moved out right after), so the
-        swap is not refused for room that source itself returns.
+        swap is not refused for room that source itself returns.  Nothing is
+        dropped unless dropping every eligible entry would make the room.
         """
+        if not self._warm_room_feasible(cost, protect_keys, credit):
+            return False
         while self._warm_bytes() + cost - max(0, int(credit)) > self.warm_budget:
             if self._cancelled() or not self._drop_lru_warm(protect_keys):
                 return False
         return True
+
+    def _settle_warm_budget(self) -> None:
+        """Bring the warm store back within its budget (LRU drops, ``evicted``).
+
+        Runs only when a swap's credited compaction stands but its parked
+        source did not move out (a refusal, an invalidated source or a cancel
+        with no room left): the credit is void, and completing the committed
+        swap's accounting is not a further reclamation step, so a cancel does
+        not stop it.
+        """
+        while self._warm_bytes() > self.warm_budget:
+            if not self._drop_lru_warm():
+                return
 
     def _cancelled(self) -> bool:
         check = self._cancel_check
@@ -1011,7 +1056,11 @@ class SerialSlotPool:
         else:
             layers = list(state.cache)
         windows = self.windows
+        resume = None
         if windows is not None:
+            # The interrupted window (admission, prefill, decode, retire)
+            # resumes after the conversion.
+            resume = windows.current_kind or "admission"
             windows.begin("compact")
         try:
             compacted = compact_layers(layers, release=release, windows=windows)
@@ -1028,7 +1077,7 @@ class SerialSlotPool:
             self.record_loss(len(tokens), "conversion_failed")
             mx.clear_cache()
             if windows is not None:
-                windows.begin("admission")
+                windows.begin(resume)
             return False
         del layers
         manager.store_parked(tokens, compacted, extra_hash=extra)
@@ -1036,7 +1085,7 @@ class SerialSlotPool:
         if release:
             mx.clear_cache()
         if windows is not None:
-            windows.begin("admission")
+            windows.begin(resume)
         return True
 
     def _evict_hot(
@@ -1092,17 +1141,39 @@ class SerialSlotPool:
             ):
                 return  # cancelled while making room: nothing more is changed
 
+    def _room_feasible(self, charge: int, protect=(), protect_keys=()) -> bool:
+        """Upper bound of what ``ensure_room`` can reclaim, against the charge.
+
+        A room-driven compaction can release at most its slot's bytes (its
+        parked copy can be dropped later in the same pass); a warm drop its
+        entry's bytes.  A slot whose saving does not cover its cost is never
+        compacted for room, so it counts nothing.
+        """
+        reclaimable = self._evictable_warm_bytes(protect_keys)
+        for slot in self.idle_slots(protect):
+            compact, _, floor = self._compact_plan(slot)
+            if floor - compact > 0:
+                reclaimable += floor
+        return (
+            self.resident() - reclaimable + max(0, int(charge)) + self.reserve_bytes
+            <= self.limit_bytes
+        )
+
     def ensure_room(self, charge: int, *, protect=(), protect_keys=()) -> bool:
         """Make room for ``charge`` in the admission order (scope 5).
 
         Release the allocator cache; compact idle hot slots (LRU first) whose
         net saving covers their cost; drop warm entries in LRU order (never
         ``protect_keys`` or a leased entry).  A cancel between these committed
-        steps stops making room (the steps already taken stand).
+        steps stops making room (the steps already taken stand).  Nothing is
+        converted or dropped when even reclaiming every eligible slot and
+        entry could not make the charge fit.
         """
         mx.clear_cache()
         if self.fits(charge):
             return True
+        if not self._room_feasible(charge, protect, protect_keys):
+            return False
         for slot in list(self.idle_slots(protect)):
             if self.fits(charge) or self._cancelled():
                 return self.fits(charge)
@@ -1188,11 +1259,17 @@ class SerialSlotPool:
         # Parking copies no KV.  A slot over the count leaves by compaction.
         self.evict_for_count(protect=(slot,), keep=self.max_hot)
 
-    def clear(self, reason: str = "reset") -> None:
-        """Clear every slot and warm entry (GPU thread, no lease out)."""
+    def clear(self, reason: str = "reset") -> List[dict]:
+        """Clear every slot and warm entry (GPU thread, no lease out).
+
+        Returns the losses recorded (one per chat, with ``reason``) so the
+        caller can publish them.
+        """
+        losses: List[dict] = []
         for slot in list(self.slots):
             if slot.state.cache is not None:
                 self.record_loss(slot.boundary, reason)
+                losses.append({"chat_boundary": slot.boundary, "reason": reason})
             slot.state.clear()
         self.slots.clear()
         manager = self.manager
@@ -1200,8 +1277,10 @@ class SerialSlotPool:
             lost = [len(e.token_ids) for e in manager._exact_cache.values()]
         for boundary in lost:
             self.record_loss(boundary, reason)
+            losses.append({"chat_boundary": int(boundary), "reason": reason})
         manager.clear()
         mx.clear_cache()
+        return losses
 
     # -- selection (scopes 1, 2, 4, 5) ------------------------------------------
     def _candidates(
@@ -1289,7 +1368,9 @@ class SerialSlotPool:
                 manager._exact_leases.add(id(entry))
                 layers = list(entry.prompt_cache)
         windows = self.windows
+        resume = None
         if windows is not None:
+            resume = windows.current_kind or "admission"
             windows.begin("restore")
         try:
             restored = expand_layers(layers, capacity, move=parked, windows=windows)
@@ -1312,7 +1393,7 @@ class SerialSlotPool:
             self.record_loss(candidate.prefix_len, "conversion_failed")
             mx.clear_cache()
             if windows is not None:
-                windows.begin("admission")
+                windows.begin(resume)
             return None
         with manager.lock:
             manager._exact_leases.discard(id(entry))
@@ -1326,19 +1407,19 @@ class SerialSlotPool:
         if parked:
             mx.clear_cache()
         if windows is not None:
-            windows.begin("admission")
+            windows.begin(resume)
         return restored
 
     def select(self, tokens: Sequence[int], **options):
         """Route one request; returns ``(restored_cache_or_None, prefix_len)``.
 
-        See ``_select``.  The request's cancel check applies to room-making
-        only while routing.
+        See ``_select``.  The request's cancel check stays active for every
+        later reclamation step of the request (captures, decode admission,
+        retire's working set) until ``end_request`` / ``finish_request``: a
+        cancel stops further compactions and drops after the current
+        conversion.
         """
-        try:
-            return self._select(tokens, **options)
-        finally:
-            self._cancel_check = None
+        return self._select(tokens, **options)
 
     def _discard_parked(self, tokens, extra_hash) -> None:
         """Remove the parked copy just made of a slot that stays hot (no loss)."""
@@ -1384,7 +1465,8 @@ class SerialSlotPool:
         manager = self.manager
         memory = manager.memory_plan
         is_cancelled = cancelled if cancelled is not None else (lambda: False)
-        # Room-making loops re-check it between their committed steps.
+        # Room-making loops re-check it between their committed steps, here
+        # and through decode admission and retire (cleared by end_request).
         self._cancel_check = cancelled
         lease = SerialLease(tokens=list(tokens), extra_hash=extra_hash)
         self.lease = lease
@@ -1522,8 +1604,11 @@ class SerialSlotPool:
                         retained_tokens, extra_hash=extra_hash
                     )
                     copied = False
+                    # Feasibility first: an infeasible copy evicts nothing
+                    # (the tail is then recorded ``rewound``).
                     if not kept and (
-                        self.ensure_room(compact + stage + need, protect=(slot,))
+                        self._warm_room_feasible(compact)
+                        and self.ensure_room(compact + stage + need, protect=(slot,))
                         and self._warm_room(compact)
                     ):
                         if is_cancelled():
@@ -1588,19 +1673,30 @@ class SerialSlotPool:
             if is_cancelled():
                 return None, 0
             self.evict_for_count(protect_keys=(warm.key,), credit=stored)
-            if is_cancelled():
+            # A compaction admitted on the parked source's credit holds the
+            # warm store above its budget until that source moves out: the
+            # move is the rest of the same committed swap, so a cancel is
+            # honoured after it (the leased slot is then parked intact).  When
+            # the move cannot happen the credit is void and the store is
+            # settled back within its budget.
+            swapped = stored > 0 and self._warm_bytes() > self.warm_budget
+            if is_cancelled() and not swapped:
                 return None, 0
             if not (
                 self.ensure_room(charge, protect_keys=(warm.key,))
                 and manager.serial_headroom(charge)
             ):
+                if swapped:
+                    self._settle_warm_budget()
                 with manager.lock:
                     manager.stats.memory_skips += 1
                 continue
-            if is_cancelled():
+            if is_cancelled() and not swapped:
                 return None, 0  # committed steps stand; the entry is not moved
             restored = self._expand(warm, tokens, capacity, extra_hash)
             if restored is None:
+                if swapped:
+                    self._settle_warm_budget()
                 reason = "restore_invalidated"
                 continue
             promote_branch_points()
@@ -1649,6 +1745,17 @@ def print_memory_line(request_id: Any, report: dict) -> None:
     print(
         f"SABLE_APC request={request_id} memory "
         f"{json.dumps(report, sort_keys=True, separators=(',', ':'))}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def print_reset_line(scope: str, result: dict) -> None:
+    """One ``SABLE_APC reset=<scope>`` stderr line: a pool teardown's result
+    (``status``, and the ``reset`` losses it recorded)."""
+    print(
+        f"SABLE_APC reset={scope} "
+        f"{json.dumps(result, sort_keys=True, separators=(',', ':'))}",
         file=sys.stderr,
         flush=True,
     )

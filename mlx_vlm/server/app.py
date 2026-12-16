@@ -676,6 +676,37 @@ MAX_IMAGES = 10  # Maximum number of images to process at once
 
 _INHERIT_ADAPTER = object()
 
+# Fork (M87 s1): the generation worker's join on unload, then how much longer
+# unload waits for the worker to tear down a serial APC slot pool.
+_UNLOAD_JOIN_TIMEOUT_S = 10.0
+_SERIAL_TEARDOWN_WAIT_S = 120.0
+
+
+# Fork (M87 s1): fork-only helper.
+def _await_serial_teardown(response_generator) -> bool:
+    """Wait for the worker that owns a serial slot pool to tear it down.
+
+    The worker clears every slot and warm entry on its own thread as it exits
+    (``reset`` losses recorded and published).  Returns False, reporting it,
+    when the worker is still running after the wait: teardown is then pending
+    and nothing is cleared off the GPU thread.
+    """
+    thread = getattr(response_generator, "_thread", None)
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=_SERIAL_TEARDOWN_WAIT_S)
+    if thread is not None and thread.is_alive():
+        logger.error(
+            "Serial APC teardown pending: the generation worker is still "
+            "running after %.1fs; it clears every hot slot and warm entry "
+            "(reason reset) on its own thread when it exits.",
+            _UNLOAD_JOIN_TIMEOUT_S + _SERIAL_TEARDOWN_WAIT_S,
+        )
+        print("SABLE_APC teardown=pending", file=sys.stderr, flush=True)
+        return False
+    teardown = getattr(response_generator, "__dict__", {}).get("serial_teardown")
+    logger.info("Serial APC teardown: %s", teardown)
+    return True
+
 
 def _unload_model_cache_group(cache_group: str) -> bool:
     registry = _model_cache_registry()
@@ -691,26 +722,37 @@ def _unload_model_cache_group(cache_group: str) -> bool:
     )
 
     apc_manager = cache.get("apc_manager")
-    if apc_manager is not None and getattr(apc_manager, "serial_pool", None) is None:
+    # Fork (M87 s1): a serial slot pool is torn down by its worker, on the GPU
+    # thread, when the worker stops below; never cleared from this thread.
+    serial_pool = (
+        getattr(apc_manager, "serial_pool", None) if apc_manager is not None else None
+    )
+    if apc_manager is not None and serial_pool is None:
         # APC entries own model-specific KV state. Invalidate them before the
         # generation worker starts releasing the model so no stale entry can
         # be observed during a concurrent unload/reload transition.
-        # Fork (M87 s1): a serial slot pool is cleared by its worker, on the
-        # GPU thread, when the worker stops below.
         apc_manager.clear()
 
     response_generator = cache.get("response_generator")
     if response_generator is not None:
         logger.info("Stopping response generator.")
-        response_generator.stop_and_join()
+        if serial_pool is not None:
+            response_generator.stop_and_join(timeout=_UNLOAD_JOIN_TIMEOUT_S)
+            _await_serial_teardown(response_generator)
+        else:
+            response_generator.stop_and_join()
         if runtime.response_generator is response_generator:
             runtime.response_generator = None
+    elif serial_pool is not None:
+        # No worker owns the pool (no GPU thread, so no lease can be out).
+        serial_pool.clear("reset")
 
     if apc_manager is not None:
-        # A worker that was already draining may have completed an APC store
-        # after the first reset. Clear once more before publishing the cache
-        # group as unloaded.
-        apc_manager.clear()
+        if serial_pool is None:
+            # A worker that was already draining may have completed an APC
+            # store after the first reset. Clear once more before publishing
+            # the cache group as unloaded.
+            apc_manager.clear()
         if runtime.apc_manager is apc_manager:
             runtime.apc_manager = None
 
@@ -1721,13 +1763,28 @@ async def apc_cache_reset(request: Request):
     _require_management_api_key(request)
     if runtime.apc_manager is None:
         return {"enabled": False}
-    # Fork (M87 s1): the serial slot pool is cleared on the GPU thread.
+    # Fork (M87 s1): the serial slot pool is cleared on the GPU thread; the
+    # response is the worker's result and its losses, never "cleared" when the
+    # worker declined.
     generator = runtime.response_generator
-    if getattr(runtime.apc_manager, "serial_pool", None) is not None and hasattr(
-        generator, "reset_serial_pool"
-    ):
-        await asyncio.to_thread(generator.reset_serial_pool)
-        return {"enabled": True, "status": "cleared"}
+    if getattr(runtime.apc_manager, "serial_pool", None) is not None:
+        reset = getattr(generator, "reset_serial_pool", None)
+        result = (
+            await asyncio.to_thread(reset)
+            if reset is not None
+            else {"status": "declined", "reason": "no_worker"}
+        )
+        if isinstance(result, dict) and result.get("status") == "cleared":
+            return {
+                "enabled": True,
+                "status": "cleared",
+                "losses": list(result.get("losses") or []),
+            }
+        reason = result.get("reason") if isinstance(result, dict) else None
+        return JSONResponse(
+            {"enabled": True, "status": "declined", "reason": reason or "declined"},
+            status_code=409,
+        )
     runtime.apc_manager.clear()
     return {"enabled": True, "status": "cleared"}
 

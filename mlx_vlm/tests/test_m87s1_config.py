@@ -489,7 +489,9 @@ def test_cache_reset_endpoint_routes_to_the_worker(env):
     manager = apc.from_env()
     _attached_pool(manager)
     calls = []
-    fake = SimpleNamespace(reset_serial_pool=lambda: calls.append(1) or True)
+    fake = SimpleNamespace(
+        reset_serial_pool=lambda: calls.append(1) or {"status": "cleared", "losses": []}
+    )
     env.setattr(app_module.runtime, "apc_manager", manager)
     env.setattr(app_module.runtime, "response_generator", fake)
     manager.clear = lambda: pytest.fail("cleared on the HTTP thread")

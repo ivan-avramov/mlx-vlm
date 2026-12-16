@@ -1487,16 +1487,47 @@ class _SerialPoolReset:
     def __init__(self):
         self.done = Event()
         self.error: Optional[BaseException] = None
+        self.result: Optional[dict] = None
 
     def run(self, generator) -> None:
         try:
             pool = generator.__dict__.get("serial_pool")
-            if pool is not None:
-                pool.clear("reset")
+            if pool is None:
+                self.result = {"status": "declined", "reason": "no_serial_pool"}
+            else:
+                losses = pool.clear("reset") or []
+                self.result = {"status": "cleared", "losses": list(losses)}
+                _apc_serial.print_reset_line("request", self.result)
         except BaseException as error:  # reported to the waiting HTTP thread
             self.error = error
         finally:
             self.done.set()
+
+
+class _SerialMemoryReport:
+    # Fork (M87 s1): one serial request's ``apc_memory`` report, published once:
+    # on stderr, and in /metrics (the envelope for a completed request, the
+    # terminal record for any other end).
+    def __init__(self, pool, windows, request_id):
+        self.pool = pool
+        self.windows = windows
+        self.request_id = request_id
+        self.report: Optional[dict] = None
+
+    @property
+    def published(self) -> bool:
+        return self.report is not None
+
+    def finish(self, outcome: str = "done", reason: Optional[str] = None):
+        if self.report is not None:
+            return self.report
+        self.windows.finish(outcome, reason)
+        report = self.pool.request_report(self.windows)
+        self.report = report
+        _apc_serial.print_memory_line(self.request_id, report)
+        if outcome != "done":
+            _publish_terminal_apc_memory(self.request_id, outcome, reason, report)
+        return report
 
 
 class _DiffusionBlockEmitter:
@@ -1749,25 +1780,35 @@ class ResponseGenerator:
             else int(prefill_step_size)
         )
 
-    def reset_serial_pool(self, timeout: float = 120.0) -> bool:
-        """Fork (M87 s1): clear every hot slot and warm entry on the GPU thread."""
+    def reset_serial_pool(self, timeout: float = 120.0) -> dict:
+        """Fork (M87 s1): clear every hot slot and warm entry on the GPU thread.
+
+        Returns the worker's result: ``{"status": "cleared", "losses": [...]}``
+        (each chat with reason ``reset``), or ``{"status": "declined",
+        "reason": ...}`` when the worker did not run the reset (stopping or
+        gone; its own teardown then owns the pool, see ``serial_teardown``).
+        """
         pool = self.__dict__.get("serial_pool")
         if pool is None:
-            return False
+            return {"status": "declined", "reason": "no_serial_pool"}
         thread = getattr(self, "_thread", None)
         if thread is None or not thread.is_alive() or self._stop:
-            return False
+            return {"status": "declined", "reason": "worker_stopping"}
         item = _SerialPoolReset()
         self.requests.put(item)
         deadline = time.monotonic() + timeout
         while not item.done.wait(0.5):
             if not thread.is_alive():
-                return False  # the worker cleared the pool on its way out
+                return {
+                    "status": "declined",
+                    "reason": "worker_exited",
+                    "teardown": self.__dict__.get("serial_teardown"),
+                }
             if time.monotonic() > deadline:
                 raise TimeoutError("serial APC reset did not reach the GPU worker")
         if item.error is not None:
             raise item.error
-        return True
+        return item.result or {"status": "declined", "reason": "not_run"}
 
     def stop_and_join(self, timeout: float = 10.0):
         self._stop = True
@@ -2474,6 +2515,8 @@ class ResponseGenerator:
                 file=sys.stderr,
                 flush=True,
             )
+        self.__dict__["_serial_memory_report"] = None
+        failure = None
         try:
             self._process_cached_request(
                 rqueue=request.rqueue,
@@ -2489,14 +2532,29 @@ class ResponseGenerator:
                 apc_manager=manager,
                 serial_request=request,
             )
+        except BaseException as error:
+            failure = error
+            raise
         finally:
-            # Fork (M87 s1): the pool's begin_request lowers the allocator-cache
-            # limit inside _process_cached_request, before the request setup
-            # that precedes its own restoring finally; restore it on every exit
-            # (finish_request is a no-op when nothing was lowered).
-            pool = getattr(self, "serial_pool", None) if manager is not None else None
-            if pool is not None:
-                pool.finish_request()
+            # Fork (M87 s1): the request-lifetime cleanup.  The pool's
+            # begin_request lowers the allocator-cache limit inside
+            # _process_cached_request, before the request setup that precedes
+            # its own publishing finally: a setup failure there still
+            # publishes the request's report (failed + reason), then the limit
+            # is restored (finish_request is a no-op when nothing was lowered).
+            try:
+                report = self.__dict__.pop("_serial_memory_report", None)
+                if report is not None and not report.published:
+                    report.finish(
+                        "failed",
+                        type(failure).__name__ if failure is not None else "setup",
+                    )
+            finally:
+                pool = (
+                    getattr(self, "serial_pool", None) if manager is not None else None
+                )
+                if pool is not None:
+                    pool.finish_request()
 
     def _process_cached_request(
         self,
@@ -2536,7 +2594,7 @@ class ResponseGenerator:
         # in chat_completions_endpoint, plus prompt_cache_state.
         gen_kwargs = args.to_generate_kwargs()
         gen_kwargs["prompt_cache_state"] = prompt_cache_state
-        serial_pool = serial_windows = None  # Fork (M87 s1)
+        serial_pool = serial_windows = serial_report = None  # Fork (M87 s1)
         apc_memory_reported = False
         if apc_manager is not None:
             gen_kwargs["apc_manager"] = apc_manager
@@ -2559,6 +2617,11 @@ class ResponseGenerator:
                 serial_windows = _apc_serial.MemoryWindows(serial_request.request_id)
                 # The pool sets its allocator-cache limit before the first edge.
                 serial_pool.begin_request(serial_windows)
+                serial_report = _SerialMemoryReport(
+                    serial_pool, serial_windows, serial_request.request_id
+                )
+                # Published by the request-lifetime cleanup if setup fails.
+                self.__dict__["_serial_memory_report"] = serial_report
                 serial_windows.begin("admission")
                 gen_kwargs["prompt_cache_state"] = None
                 gen_kwargs["_serial_pool"] = serial_pool
@@ -2758,19 +2821,10 @@ class ResponseGenerator:
 
         def finish_apc_memory(outcome="done", reason=None):
             # Fork (M87 s1): mark the open window with the actual outcome, close
-            # it and publish the finalized report once: on stderr, and in
-            # /metrics (the envelope for a completed request, the terminal
-            # record for any other end).
-            if serial_windows is None:
+            # it and publish the finalized report once (_SerialMemoryReport).
+            if serial_report is None:
                 return None
-            serial_windows.finish(outcome, reason)
-            report = serial_pool.request_report(serial_windows)
-            _apc_serial.print_memory_line(serial_request.request_id, report)
-            if outcome != "done":
-                _publish_terminal_apc_memory(
-                    serial_request.request_id, outcome, reason, report
-                )
-            return report
+            return serial_report.finish(outcome, reason)
 
         terminal = {"outcome": None, "reason": None}
 
@@ -3507,10 +3561,17 @@ class ResponseGenerator:
                 self.model = self.processor = self.tokenizer = self.draft_model = None
                 pool = self.__dict__.pop("serial_pool", None)  # Fork (M87 s1)
                 if pool is not None:
+                    # The worker owns serial-pool teardown (unload, model swap):
+                    # every slot and entry, on this thread, each loss recorded
+                    # ``reset`` and published.
                     try:
-                        pool.clear("reset")  # every slot and entry, on this thread
-                    except Exception:
+                        losses = pool.clear("reset") or []
+                        teardown = {"status": "cleared", "losses": list(losses)}
+                    except Exception as error:
                         logger.exception("Error clearing the serial APC slot pool")
+                        teardown = {"status": "failed", "reason": type(error).__name__}
+                    self.__dict__["serial_teardown"] = teardown
+                    _apc_serial.print_reset_line("teardown", teardown)
                     pool.manager.serial_pool = None
                 del pool
                 self._serial_prefix_state = None
