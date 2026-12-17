@@ -708,6 +708,11 @@ class APCExactCacheEntry:
     serial_root: bool = False
     # Fork (M87 s1): a parked entry is a compacted hot slot; expansion moves it.
     parked: bool = False
+    # Fork (M87 s1, C464): the serial pool's chat lineage, whether the entry is
+    # an interior captured at its request's prompt end, and its last use.
+    chat: int = 0
+    prompt_end: bool = False
+    used: int = 0
 
 
 # Fork: a serial probe describes a candidate without holding its tensors.
@@ -3330,10 +3335,24 @@ class APCManager:
         if pool is not None and entry is not None:
             pool.record_loss(len(entry.token_ids), reason)
 
-    def store_parked(self, token_ids, prompt_cache, *, extra_hash) -> bool:
-        """Fork (M87 s1): publish a compacted hot slot as a parked warm entry."""
+    def store_parked(self, token_ids, prompt_cache, *, extra_hash, chat=None) -> bool:
+        """Fork (M87 s1): publish a compacted hot slot as a parked warm entry.
+
+        ``chat`` is the compacted slot's lineage (C464); without one the
+        entry starts a chat of its own."""
         tokens = tuple(int(t) for t in token_ids)
         key = _sequence_hash(tokens, extra_hash, self.block_size)
+        pool = self.serial_pool
+        tags = (
+            {}
+            if pool is None
+            else dict(
+                zip(
+                    ("chat", "prompt_end", "used"),
+                    pool.entry_tags(len(tokens), parked=True, chat=chat),
+                )
+            )
+        )
         with self.lock:
             existing = self._exact_cache.get(key)
             if existing is not None and existing.token_ids == tokens:
@@ -3344,7 +3363,7 @@ class APCManager:
                 del self._exact_cache[key]
                 self._serial_loss(existing)
             self._exact_cache[key] = APCExactCacheEntry(
-                tokens, int(extra_hash), list(prompt_cache), parked=True
+                tokens, int(extra_hash), list(prompt_cache), parked=True, **tags
             )
             self._exact_cache.move_to_end(key)
             self.stats.exact_stores += 1
@@ -4143,18 +4162,37 @@ class APCManager:
             if pool is None
             else pool.capture_charge(size, prompt_cache, len(tokens))
         )
+        # Fork (M87 s1, C464): the capture's chat and prompt-end tags and its
+        # place in the drop order: it displaces only entries ranked before it.
+        tags = (
+            {}
+            if pool is None
+            else dict(
+                zip(
+                    ("chat", "prompt_end", "used"),
+                    pool.entry_tags(len(tokens), parked=False),
+                )
+            )
+        )
+        rank = (
+            None
+            if pool is None
+            else pool.interior_rank(
+                tags["chat"], tags["prompt_end"], tags["used"], root=bool(root)
+            )
+        )
         if (
             pool is not None
             and size <= self.memory_max_bytes
             and not self.serial_headroom(charge)
-            and pool._warm_room_feasible(size)
+            and pool._warm_room_feasible(size, adding=rank)
         ):
             # Fork (M87 s1): charge the capture against the threshold and make
             # room in the admission order before skipping it.  A capture that
             # cannot fit (larger than the whole warm budget, or beyond what
             # every eligible entry returns) is skipped without evicting.
-            if pool.ensure_room(charge):
-                pool._warm_room(size)
+            if pool.ensure_room(charge, adding=rank):
+                pool._warm_room(size, adding=rank)
         if size > self.memory_max_bytes or not self.serial_headroom(charge):
             with self.lock:
                 self.stats.memory_skips += 1
@@ -4191,11 +4229,12 @@ class APCManager:
             if existing is not None:
                 victims.append(key)
                 resident -= _cache_nbytes(existing.prompt_cache)
-            # Fork (M87 s1, C462): drops by class, oldest first within a class.
+            # Fork (M87 s1, C464): drops in the pool's drop order, only of
+            # entries ranked before this capture.
             ordered = (
                 list(self._exact_cache.items())
                 if pool is None
-                else pool.eviction_order(self._exact_cache.items())
+                else pool.eviction_order(self._exact_cache.items(), rank)
             )
             for k, entry in ordered:
                 if (
@@ -4204,7 +4243,9 @@ class APCManager:
                 ):
                     break
                 if (
-                    k not in protect
+                    # Fork (M87 s1, follow-up 3): under the pool a branch root
+                    # is ranked (the last of class 1), not absolutely kept.
+                    (pool is not None or k not in protect)
                     and k != key
                     and id(entry) not in self._exact_leases
                 ):
@@ -4221,8 +4262,10 @@ class APCManager:
                 if victim != key:
                     self._serial_loss(gone)  # Fork (M87 s1)
             self.stats.evictions += len(victims)
+            # A capture is a root only when no ancestor root survives.
+            protect -= set(victims)
             self._exact_cache[key] = APCExactCacheEntry(
-                tokens, extra_hash, copied, serial_root=root and not protect
+                tokens, extra_hash, copied, serial_root=root and not protect, **tags
             )
             self.stats.exact_stores += 1
         apc_trace(

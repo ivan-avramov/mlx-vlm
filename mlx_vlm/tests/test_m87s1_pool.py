@@ -530,6 +530,7 @@ def test_losses_reach_the_request_windows():
     assert report["losses"] == [{"chat_boundary": 32, "reason": "evicted"}]
     assert set(report) == {
         "windows",
+        "window_count",  # C465
         "hot_count",
         "hot_bytes",
         "warm_parked_bytes",

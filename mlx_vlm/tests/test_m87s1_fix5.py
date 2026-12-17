@@ -254,12 +254,13 @@ def test_a_cold_long_prefill_with_an_empty_warm_store_drops_nothing():
 
 
 def _cold_beside_a_parked_entry(workspace):
-    """Another chat's parked entry D is warm; a cold 2000-token prefill of C
-    is admitted on its own charge (floor + chunk KV + workspace + allowance)
-    with ``SLACK`` to spare: it fits with D kept, but not with even one
-    capture's room on top, which dropping D would make."""
+    """Another chat's interior D (an interval interior: round 6 ranks an
+    interval capture below another chat's parked entry, C464) is warm; a cold
+    2000-token prefill of C is admitted on its own charge (floor + chunk KV +
+    workspace + allowance) with ``SLACK`` to spare: it fits with D kept, but
+    not with even one capture's room on top, which dropping D would make."""
     pool, reader = _pool(workspace=workspace)
-    pool.manager.store_parked(D[:1500], _compact(1500), extra_hash=H)
+    _interior(pool, D[:1500])
     tokens = C[:2000]
     step = _cold_charge(pool, tokens) + workspace.prefill
     _limit(pool, reader() + step + pool.reserve_bytes + SLACK)
@@ -284,11 +285,11 @@ def test_a_cold_prefill_keeps_a_parked_entry_until_a_capture_needs_its_room():
     pool.begin_request(None)
     _, _, reports = _select(pool, tokens)
     assert reports == [("cold", 0)]
-    assert _losses(pool) == [] and _warm(pool) == {(D[0], 1500): True}
+    assert _losses(pool) == [] and _warm(pool) == {(D[0], 1500): False}
     # The prefill runs to its first capture point; the leased floor is written.
     cache = _layers(1024)
     reader.extra = lm.cache_nbytes(cache)
-    assert _warm(pool) == {(D[0], 1500): True}  # still kept mid-prefill
+    assert _warm(pool) == {(D[0], 1500): False}  # still kept mid-prefill
     size = pool.manager.memory_plan.serial_snapshot_bytes(cache, 1024)
     charge = pool.capture_charge(size, cache, 1024)
     assert not pool.fits(charge)  # this capture is what needs D's room
@@ -383,7 +384,9 @@ def _in_prefill(workspace, *, droppable):
     interior capture (boundary 1024)."""
     pool, reader = _pool(workspace=workspace)
     if droppable:
-        pool.manager.store_parked(D[:1500], _compact(1500), extra_hash=H)
+        # An older interval interior: an interval capture displaces only
+        # entries ranked before it (C464).
+        _interior(pool, D[:1500])
     pool.begin_request(None)
     tokens = C[:2000]
     _select(pool, tokens)
@@ -426,7 +429,8 @@ def test_a_capture_whose_copy_and_following_prefill_cannot_fit_is_skipped():
 def test_load_feasibility_and_warm_budget_count_the_allowance_and_one_chunk():
     """A threshold that cannot hold weights + one floor + the allowance + one
     prefill chunk's workspace refuses at load with the named error; the warm
-    budget is what remains of the threshold after the same terms."""
+    budget is what remains of the threshold after weights, one floor and the
+    allowance (C464: no step workspace is reserved in it)."""
     gib = 1 << 30
     workspace = _Workspace(prefill=gib // 2)
 
@@ -448,9 +452,9 @@ def test_load_feasibility_and_warm_budget_count_the_allowance_and_one_chunk():
         make(exact - 1).check_feasible()
     ok = make(exact)
     ok.check_feasible()
-    assert ok.warm_budget == 0
+    assert ok.warm_budget == gib // 2  # the chunk's workspace is not reserved
     roomy = make(45 * gib)
-    assert roomy.warm_budget == 45 * gib - exact
+    assert roomy.warm_budget == 45 * gib - (20 * gib + 5 * gib + gib)
     assert roomy.manager.memory_max_bytes == roomy.warm_budget
     assert roomy.health()["warm_budget_bytes"] == roomy.warm_budget
 
@@ -549,10 +553,11 @@ def test_no_text_dimensions_means_no_bound():
 
 
 def test_a_third_long_chat_drops_interiors_before_the_returning_chats_parked_entry():
-    """Two long chats hot at ``max_hot 2``, each with interior checkpoints;
-    an older chat P parked.  A third chat N arrives cold: A (LRU) is
-    compacted for the count, then room is made by dropping B's interiors
-    (duplicates of a hot slot) and A's, oldest first; P's parked entry and
+    """Two long chats hot at ``max_hot 2``, each with interior checkpoints
+    (interval interiors: captured with no request's prompt end); an older
+    chat P parked.  A third chat N arrives cold: A (LRU) is compacted for the
+    count, then room is made by dropping interval interiors oldest first (C464
+    amends round 5's "a hot chat's interiors first"); P's parked entry and
     A's survive while an interior checkpoint remains droppable."""
     workspace = _Workspace(prefill=500_000)
     pool, reader = _pool(max_hot=2, workspace=workspace)
@@ -567,7 +572,7 @@ def test_a_third_long_chat_drops_interiors_before_the_returning_chats_parked_ent
     base = _cold_charge(pool, tokens) + workspace.prefill
     # A's compaction at its full floor is byte-neutral and its staging layer
     # fits; the cold step then needs more than two and at most three of the
-    # interiors in the class order (B's two, then A's oldest).
+    # interiors in the drop order (oldest first: A's two, then B's oldest).
     two = (1024 + 2000) * 128
     three = two + 1024 * 128
     slack = base - (two + three) // 2
@@ -582,23 +587,27 @@ def test_a_third_long_chat_drops_interiors_before_the_returning_chats_parked_ent
     assert lost == [(1024, "evicted"), (2000, "evicted"), (1024, "evicted")]
     warm = _warm(pool)
     assert warm[(C[0], 1800)] is True and warm[(A[0], FLOOR)] is True
-    assert (B[0], 1024) not in warm and (B[0], 2000) not in warm
-    assert warm[(A[0], 2000)] is False  # the youngest interior still held
+    assert (A[0], 1024) not in warm and (A[0], 2000) not in warm
+    assert (B[0], 1024) not in warm
+    assert warm[(B[0], 2000)] is False  # the youngest interior still held
 
 
 def test_eviction_order_is_by_class_then_age():
+    """C464: interval interiors first, oldest first, whether or not their
+    chat is hot (round 5 put a hot chat's interiors first); parked entries
+    after them."""
     pool, _ = _pool()
     pool.manager.store_parked(D[:100], _compact(100), extra_hash=H)  # oldest
     _interior(pool, C[:200])  # an interior of no hot chat
     _park(pool, _state(B[:400]))
-    _interior(pool, B[:300])  # duplicates a hot slot
+    _interior(pool, B[:300])  # B is hot: no longer dropped first
     _interior(pool, C[:250])
     with pool.manager.lock:
         order = [
             (e.token_ids[0], len(e.token_ids))
             for _, e in pool.eviction_order(pool.manager._exact_cache.items())
         ]
-    assert order == [(B[0], 300), (C[0], 200), (C[0], 250), (D[0], 100)]
+    assert order == [(C[0], 200), (B[0], 300), (C[0], 250), (D[0], 100)]
 
 
 def test_the_managers_own_eviction_follows_the_class_order():
@@ -1035,7 +1044,9 @@ def _round4_behaviour(monkeypatch):
     monkeypatch.setattr(pool_cls, "prefill_workspace", lambda self, *a, **k: 0)
     monkeypatch.setattr(pool_cls, "load_workspace_bytes", property(lambda self: 0))
     monkeypatch.setattr(pool_cls, "capture_charge", capture_charge)
-    monkeypatch.setattr(pool_cls, "eviction_order", lambda self, items: list(items))
+    monkeypatch.setattr(
+        pool_cls, "eviction_order", lambda self, items, adding=None: list(items)
+    )
 
 
 CONTROLLED = [

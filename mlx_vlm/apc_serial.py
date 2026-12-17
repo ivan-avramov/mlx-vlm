@@ -50,12 +50,21 @@ SERIAL_CAPTURE_BUDGET = 2
 #: workspace, which each admission charges separately (``SerialStepWorkspace``).
 SERIAL_WORKING_SET_RESERVE_BYTES = 1 << 30
 
-#: Warm-store eviction classes (scope 5, C462), dropped in this order, oldest
-#: first within a class: interior checkpoints of a hot chat (their bytes
-#: duplicate its slot), other interior checkpoints, parked entries.
-WARM_CLASS_HOT_INTERIOR = 0
-WARM_CLASS_INTERIOR = 1
-WARM_CLASS_PARKED = 2
+#: Warm-store drop classes (scope 5, C464), dropped in this order: interval
+#: interior checkpoints (not at a request's prompt end), oldest first;
+#: entries of the requesting chat the current request supersedes (other than
+#: its restore source), oldest first; other chats by least-recent use (within
+#: a chat: older prompt-end interiors, the parked entry, the latest prompt-end
+#: interior); the requesting chat's remaining entries in the same within-chat
+#: order.  See ``SerialSlotPool.eviction_order``.
+WARM_CLASS_INTERVAL = 0
+WARM_CLASS_SUPERSEDED = 1
+WARM_CLASS_OTHER_CHAT = 2
+WARM_CLASS_REQUESTING = 3
+#: Within a chat (classes 2 and 3).
+_WITHIN_OLDER_PROMPT_END = 0
+_WITHIN_PARKED = 1
+_WITHIN_LATEST_PROMPT_END = 2
 
 DEFAULT_MAX_HOT = 2
 MAX_HOT_ENV = "MLX_VLM_APC_MAX_HOT"
@@ -393,6 +402,8 @@ class MemoryWindow:
     fence_failed: bool = False
     started_s: Optional[float] = None
     elapsed_s: Optional[float] = None
+    #: The window's 0-based position within its request (C465).
+    ordinal: int = 0
 
     def as_dict(self) -> dict:
         return {
@@ -412,6 +423,7 @@ class MemoryWindow:
             ),
             "fence_failed": bool(self.fence_failed),
             "elapsed_s": None if self.elapsed_s is None else float(self.elapsed_s),
+            "ordinal": int(self.ordinal),
         }
 
 
@@ -477,6 +489,7 @@ class MemoryWindows:
             cache_limit=int(edge[4]),
             fence_failed=not edge[3],
             started_s=edge[5],
+            ordinal=len(self.windows),
         )
 
     def mark(self, outcome: str, reason: Optional[str] = None) -> None:
@@ -1224,6 +1237,7 @@ class HotSlot:
     state: Any
     last_used: int = 0
     sid: int = 0
+    chat: int = 0  # the slot's lineage (C464; 0: not yet assigned)
 
     @property
     def boundary(self) -> int:
@@ -1240,6 +1254,12 @@ class SerialLease:
     tokens: Optional[List[int]] = None
     extra_hash: Optional[int] = None
     origin: int = 0  # the leased chat's boundary when it was taken (0: cold)
+    # C464: the requesting chat (lineage) and what the request routes from,
+    # set per candidate before that candidate makes room.
+    chat: int = 0
+    request_tokens: Optional[tuple] = None
+    source_key: Optional[int] = None  # the warm restore source (None: hot / cold)
+    source_boundary: int = 0
 
 
 @dataclass
@@ -1303,6 +1323,10 @@ class SerialSlotPool:
         self.log: List[dict] = []
         self._tick = 0
         self._sid = 0
+        # C464: chat lineages and each chat's last use (a request routed to
+        # it, its slot parked), for the warm drop order.
+        self._chat_seq = 0
+        self._chat_used: dict = {}
         # The routed request's cancel check while it makes room (scope 4).
         self._cancel_check: Optional[Callable[[], bool]] = None
         self._saved_cache_limit: Optional[int] = None
@@ -1326,13 +1350,17 @@ class SerialSlotPool:
 
     @property
     def warm_budget(self) -> int:
+        """The threshold less weights, one floor and the allocator-cache
+        allowance.  No step workspace is reserved (C464): each step's
+        workspace is charged when that step is admitted, dropping warm
+        entries then; load feasibility still counts one chunk's
+        (``check_feasible``)."""
         return max(
             0,
             self.limit_bytes
             - self.baseline_bytes
             - self.floor_bytes
-            - self.reserve_bytes
-            - self.load_workspace_bytes,
+            - self.reserve_bytes,
         )
 
     def fits(self, charge: int) -> bool:
@@ -1480,6 +1508,7 @@ class SerialSlotPool:
     def request_report(self, windows: MemoryWindows) -> dict:
         return {
             "windows": [w.as_dict() for w in windows.windows],
+            "window_count": len(windows.windows),  # C465
             **self.snapshot(),
             "losses": list(windows.losses),
         }
@@ -1491,36 +1520,251 @@ class SerialSlotPool:
                 cache_nbytes(e.prompt_cache) for e in self.manager._exact_cache.values()
             )
 
-    def warm_class(self, entry) -> int:
-        """The eviction class of a warm entry (scope 5, C462)."""
-        if entry.parked:
-            return WARM_CLASS_PARKED
+    # -- chat lineage and the drop order (scope 5, C464) ----------------------
+    #
+    # "Chat" is the slot lineage the pool records: a cold request starts a new
+    # chat; a request routed to a hot slot continues that slot's chat; one
+    # restored from a warm entry continues the entry's chat.  A slot carries
+    # its chat while hot and into its parked entry; an interior captured
+    # during a request carries the request's chat.  "Prompt end": an interior
+    # captured at the request's guarded prompt end, i.e. at a boundary within
+    # ``exact_cache_guard_tokens`` of the request's prompt length (the
+    # prefill plan's total) -- the boundary ``checkpoint_len`` gives a
+    # text-only prompt; every other capture (interval boundaries, the stable
+    # anchor before the latest user turn, an observed divergence) is an
+    # interval interior for the drop order.
+
+    def _new_chat(self) -> int:
+        self._chat_seq += 1
+        return self._chat_seq
+
+    def _touch_chat(self, chat: int) -> None:
+        """Record a use of ``chat`` (a request routed to it, its slot parked)."""
+        if chat <= 0:
+            return
+        self._chat_used[chat] = self._next_tick()
+        if len(self._chat_used) > 4096:
+            live = {s.chat for s in self.slots}
+            with self.manager.lock:
+                live |= {
+                    getattr(e, "chat", 0) for e in self.manager._exact_cache.values()
+                }
+            self._chat_used = {
+                c: t for c, t in self._chat_used.items() if c in live or c == chat
+            }
+
+    def entry_tags(self, boundary: int, *, parked: bool, chat: Optional[int] = None):
+        """``(chat, prompt_end, used)`` for a warm entry being added.
+
+        A parked entry takes the compacted slot's chat (``chat``); an interior
+        capture the leased request's chat and whether ``boundary`` is the
+        request's guarded prompt end.  Without a request (or a chat) the
+        entry starts a chat of its own.
+        """
+        lease = self.lease
+        prompt_end = False
+        if chat is None or chat <= 0:
+            chat = lease.chat if (lease is not None and not parked) else 0
+        if not parked and lease is not None and self._prefill_plan is not None:
+            total = int(self._prefill_plan[2])
+            guard = max(1, int(getattr(self.manager, "exact_cache_guard_tokens", 1)))
+            prompt_end = total - guard <= int(boundary) < total
+        if chat <= 0:
+            chat = self._new_chat()
+            if lease is not None and not parked and lease.chat <= 0:
+                lease.chat = chat
+        used = self._next_tick()
+        self._chat_used.setdefault(chat, used)
+        return chat, prompt_end, used
+
+    def _supersedes(self, lease, entry) -> bool:
+        """Whether the request ``lease`` routes supersedes ``entry`` of its own
+        chat: the request does not extend the entry (its body left it: an
+        edit, a tool call, a fixed echo of the reply), or the entry lies
+        below the request's restore boundary (an older point of the chat)."""
+        tokens = lease.request_tokens
+        if tokens is None:
+            return False
         n = len(entry.token_ids)
-        for slot in self.slots:
-            state = slot.state
-            ids = state.token_ids or ()
+        return tuple(tokens[:n]) != tuple(entry.token_ids) or n < lease.source_boundary
+
+    def _source_superseded(self, lease, entries) -> bool:
+        """Whether the request has stored a prompt-end interior of its own
+        chat beyond its restore boundary (one its tokens extend): its restore
+        source is then superseded (class 2).  The source is protected only
+        while its restore is in flight (designer, fix round 6 follow-up); once
+        the request retires there is no requesting chat at all."""
+        tokens = lease.request_tokens
+        if tokens is None or lease.source_key is None:
+            return False
+        for entry in entries:
+            n = len(entry.token_ids)
             if (
-                state.cache is not None
-                and state.serial_apc_hash == entry.extra_hash
-                and len(ids) >= n
-                and tuple(ids[:n]) == tuple(entry.token_ids)
+                not entry.parked
+                and getattr(entry, "prompt_end", False)
+                and getattr(entry, "chat", 0) == lease.chat
+                and n > lease.source_boundary
+                and tuple(tokens[:n]) == tuple(entry.token_ids)
             ):
-                return WARM_CLASS_HOT_INTERIOR
-        return WARM_CLASS_INTERIOR
+                return True
+        return False
 
-    def eviction_order(self, items) -> list:
-        """``(key, entry)`` pairs in drop order: by class, then the store's
-        recency order (oldest first) within a class.  Caller holds the lock."""
-        return sorted(list(items), key=lambda item: self.warm_class(item[1]))
+    def _is_latest_prompt_end(self, entry) -> bool:
+        """Whether ``entry`` is its chat's latest prompt-end interior (by last
+        use, as the drop order counts it).  Caller holds the lock."""
+        if entry.parked or not getattr(entry, "prompt_end", False):
+            return False
+        chat = getattr(entry, "chat", 0)
+        used = getattr(entry, "used", 0)
+        return not any(
+            other is not entry
+            and not other.parked
+            and getattr(other, "prompt_end", False)
+            and getattr(other, "chat", 0) == chat
+            and getattr(other, "used", 0) > used
+            for other in self.manager._exact_cache.values()
+        )
 
-    def _drop_lru_warm(self, protect_keys=()) -> bool:
-        """Drop the first eligible warm entry in the class order (``evicted``)."""
+    def _drop_context(self, entries, adding: Optional[tuple] = None):
+        """The requesting chat's lease (or None), each chat's latest
+        prompt-end interior (``id`` of the entry, by last use), and whether
+        the request's restore source is superseded: the request has stored a
+        newer prompt end of its chat, or the entry being added (``adding``)
+        is that prompt end (``interior_rank`` of the requesting chat)."""
+        lease = self.lease
+        if lease is not None and lease.chat <= 0:
+            lease = None
+        entries = list(entries)
+        stale = lease is not None and (
+            (
+                adding is not None
+                and lease.source_key is not None
+                and tuple(adding[:2])
+                == (WARM_CLASS_REQUESTING, _WITHIN_LATEST_PROMPT_END)
+            )
+            or self._source_superseded(lease, entries)
+        )
+        latest: dict = {}
+        for entry in entries:
+            if entry.parked or not getattr(entry, "prompt_end", False):
+                continue
+            chat = getattr(entry, "chat", 0)
+            best = latest.get(chat)
+            if best is None or getattr(entry, "used", 0) >= best[0]:
+                latest[chat] = (getattr(entry, "used", 0), id(entry))
+        return lease, {chat: ident for chat, (_, ident) in latest.items()}, stale
+
+    def _drop_key(self, key, entry, lease, latest, stale=False) -> tuple:
+        used = int(getattr(entry, "used", 0))
+        chat = int(getattr(entry, "chat", 0))
+        if not entry.parked and not getattr(entry, "prompt_end", False):
+            # Follow-up 3: branch roots are the last members of class (1).
+            return (WARM_CLASS_INTERVAL, int(bool(entry.serial_root)), used)
+        if entry.parked:
+            within = _WITHIN_PARKED
+        elif latest.get(chat) == id(entry):
+            within = _WITHIN_LATEST_PROMPT_END
+        else:
+            within = _WITHIN_OLDER_PROMPT_END
+        if lease is not None and chat == lease.chat:
+            if key == lease.source_key:
+                # Protected only while its restore is in flight (follow-up).
+                if stale:
+                    return (WARM_CLASS_SUPERSEDED, used)
+            elif self._supersedes(lease, entry):
+                return (WARM_CLASS_SUPERSEDED, used)
+            return (WARM_CLASS_REQUESTING, within, used)
+        return (WARM_CLASS_OTHER_CHAT, self._chat_used.get(chat, used), within, used)
+
+    def warm_class(self, entry, key=None) -> int:
+        """The drop class of a warm entry for the current request (C464)."""
+        with self.manager.lock:
+            lease, latest, stale = self._drop_context(
+                self.manager._exact_cache.values()
+            )
+        return self._drop_key(key, entry, lease, latest, stale)[0]
+
+    def interior_rank(
+        self, chat: int, prompt_end: bool, used: int, root: bool = False
+    ) -> tuple:
+        """The drop rank of an interior capture being added (``entry_tags``):
+        an interval interior is the newest of class (1) -- of its non-root
+        part, or, for a branch root (``root``), of its root part; a prompt-end
+        capture is the requesting chat's latest prompt end (the last of all)."""
+        if not prompt_end:
+            return (WARM_CLASS_INTERVAL, int(bool(root)), used)
+        lease = self.lease
+        if lease is not None and chat == lease.chat:
+            return (WARM_CLASS_REQUESTING, _WITHIN_LATEST_PROMPT_END, used)
+        return (
+            WARM_CLASS_OTHER_CHAT,
+            self._chat_used.get(chat, used),
+            _WITHIN_LATEST_PROMPT_END,
+            used,
+        )
+
+    def parked_rank(self, slot: HotSlot) -> tuple:
+        """The drop rank the parked entry of ``slot`` would take if added now."""
+        used = self._tick + 1
+        lease = self.lease
+        chat = slot.chat
+        if lease is not None and lease.chat > 0 and chat == lease.chat:
+            tokens = lease.request_tokens
+            ids = tuple(slot.state.token_ids or ())
+            superseded = tokens is not None and (
+                tuple(tokens[: len(ids)]) != ids or len(ids) < lease.source_boundary
+            )
+            if superseded:
+                return (WARM_CLASS_SUPERSEDED, used)
+            return (WARM_CLASS_REQUESTING, _WITHIN_PARKED, used)
+        return (
+            WARM_CLASS_OTHER_CHAT,
+            self._chat_used.get(chat, slot.last_used),
+            _WITHIN_PARKED,
+            used,
+        )
+
+    def eviction_order(self, items, adding: Optional[tuple] = None) -> list:
+        """``(key, entry)`` pairs in drop order (scope 5, C464).
+
+        (1) interval interiors, oldest first -- non-root ones, then branch
+        roots (``serial_root``), each oldest first; (2) the requesting chat's
+        entries the request supersedes, oldest first -- its restore source
+        only once the request has stored a newer prompt-end interior of the
+        chat or is adding one (the source is protected only while its restore
+        is in flight; after retire there is no requesting chat); (3) other chats by least-recent use, within a chat its older
+        prompt-end interiors, its parked entry, then its latest prompt-end
+        interior; then the requesting chat's remaining entries in the same
+        within-chat order.  With ``adding`` (the rank of an entry being
+        added: ``interior_rank`` / ``parked_rank``) only the entries ranked
+        before it are listed: an addition never displaces an entry worth
+        more than itself.  Caller holds the lock.
+        """
+        items = list(items)
+        lease, latest, stale = self._drop_context((entry for _, entry in items), adding)
+        ranked = sorted(
+            (
+                (self._drop_key(key, entry, lease, latest, stale), key, entry)
+                for key, entry in items
+            ),
+            key=lambda item: item[0],
+        )
+        return [
+            (key, entry)
+            for rank, key, entry in ranked
+            if adding is None or rank < adding
+        ]
+
+    def _drop_lru_warm(self, protect_keys=(), adding: Optional[tuple] = None) -> bool:
+        """Drop the first eligible warm entry in the drop order (``evicted``)."""
         manager = self.manager
         with manager.lock:
             victim = next(
                 (
                     (key, entry)
-                    for key, entry in self.eviction_order(manager._exact_cache.items())
+                    for key, entry in self.eviction_order(
+                        manager._exact_cache.items(), adding
+                    )
                     if key not in protect_keys
                     and id(entry) not in manager._exact_leases
                 ),
@@ -1537,32 +1781,51 @@ class SerialSlotPool:
         mx.clear_cache()
         return True
 
-    def _evictable_warm_bytes(self, protect_keys=()) -> int:
+    def _evictable_warm_bytes(
+        self, protect_keys=(), adding: Optional[tuple] = None
+    ) -> int:
         manager = self.manager
         with manager.lock:
             return sum(
                 cache_nbytes(entry.prompt_cache)
-                for key, entry in manager._exact_cache.items()
+                for key, entry in self.eviction_order(
+                    manager._exact_cache.items(), adding
+                )
                 if key not in protect_keys and id(entry) not in manager._exact_leases
             )
 
-    def _warm_room_feasible(self, cost: int, protect_keys=(), credit: int = 0) -> bool:
-        """Whether LRU drops (never of ``protect_keys``) can make the warm room."""
+    def _warm_room_feasible(
+        self,
+        cost: int,
+        protect_keys=(),
+        credit: int = 0,
+        adding: Optional[tuple] = None,
+    ) -> bool:
+        """Whether drops (never of ``protect_keys``; with ``adding``, only of
+        entries ranked before the addition) can make the warm room."""
         need = self._warm_bytes() + cost - max(0, int(credit)) - self.warm_budget
-        return need <= 0 or self._evictable_warm_bytes(protect_keys) >= need
+        return need <= 0 or self._evictable_warm_bytes(protect_keys, adding) >= need
 
-    def _warm_room(self, cost: int, protect_keys=(), credit: int = 0) -> bool:
-        """Make warm room for ``cost`` bytes by LRU drops, never of ``protect_keys``.
+    def _warm_room(
+        self,
+        cost: int,
+        protect_keys=(),
+        credit: int = 0,
+        adding: Optional[tuple] = None,
+    ) -> bool:
+        """Make warm room for ``cost`` bytes by drops in the drop order, never
+        of ``protect_keys`` and, for an addition of rank ``adding``, never of
+        an entry ranked at or after it.
 
         ``credit`` is the bytes of a protected parked source that leaves the
         warm store in the same swap (it is moved out right after), so the
         swap is not refused for room that source itself returns.  Nothing is
         dropped unless dropping every eligible entry would make the room.
         """
-        if not self._warm_room_feasible(cost, protect_keys, credit):
+        if not self._warm_room_feasible(cost, protect_keys, credit, adding):
             return False
         while self._warm_bytes() + cost - max(0, int(credit)) > self.warm_budget:
-            if self._cancelled() or not self._drop_lru_warm(protect_keys):
+            if self._cancelled() or not self._drop_lru_warm(protect_keys, adding):
                 return False
         return True
 
@@ -1669,7 +1932,9 @@ class SerialSlotPool:
                 windows.begin(resume)
             return False
         del layers
-        manager.store_parked(tokens, compacted, extra_hash=extra)
+        if slot.chat <= 0:
+            slot.chat = self._new_chat()
+        manager.store_parked(tokens, compacted, extra_hash=extra, chat=slot.chat)
         del compacted
         if release:
             mx.clear_cache()
@@ -1684,15 +1949,21 @@ class SerialSlotPool:
 
         The caller has released the allocator cache.  The compaction's own
         cost is charged first: its staging layer against the threshold, then
-        the warm bytes it adds (LRU drops, never of ``protect_keys``); its
-        saving (the released floor) counts only after it ran.  A cancel seen
-        while making the warm room leaves the slot as it was.
+        the warm bytes it adds (drops in the drop order, never of
+        ``protect_keys``, and only of entries ranked before the parked entry
+        it would add: C464); its saving (the released floor) counts only
+        after it ran.  A cancel seen while making the warm room leaves the
+        slot as it was.  When the parked entry cannot be held without
+        displacing entries worth more, a count-driven exit drops the slot
+        (``evicted``) instead.
         """
         compact, stage, floor = self._compact_plan(slot)
         if room_driven and floor - compact <= 0:
             return False  # the saving does not cover the compaction's cost
         if self.fits(stage):
-            if self._warm_room(compact, protect_keys, credit):
+            if self._warm_room(
+                compact, protect_keys, credit, adding=self.parked_rank(slot)
+            ):
                 self.compact_slot(slot, release=True)
                 return True
             if self._cancelled():
@@ -1730,7 +2001,9 @@ class SerialSlotPool:
             ):
                 return  # cancelled while making room: nothing more is changed
 
-    def _room_feasible(self, charge: int, protect=(), protect_keys=()) -> bool:
+    def _room_feasible(
+        self, charge: int, protect=(), protect_keys=(), adding: Optional[tuple] = None
+    ) -> bool:
         """Upper bound of what ``ensure_room`` can reclaim, against the charge.
 
         A room-driven compaction can release at most its slot's bytes (its
@@ -1738,7 +2011,7 @@ class SerialSlotPool:
         entry's bytes.  A slot whose saving does not cover its cost is never
         compacted for room, so it counts nothing.
         """
-        reclaimable = self._evictable_warm_bytes(protect_keys)
+        reclaimable = self._evictable_warm_bytes(protect_keys, adding)
         for slot in self.idle_slots(protect):
             compact, _, floor = self._compact_plan(slot)
             if floor - compact > 0:
@@ -1748,13 +2021,21 @@ class SerialSlotPool:
             <= self.limit_bytes
         )
 
-    def ensure_room(self, charge: int, *, protect=(), protect_keys=()) -> bool:
+    def ensure_room(
+        self,
+        charge: int,
+        *,
+        protect=(),
+        protect_keys=(),
+        adding: Optional[tuple] = None,
+    ) -> bool:
         """Make room for ``charge`` in the admission order (scope 5).
 
         Release the allocator cache; compact idle hot slots (LRU first) whose
-        net saving covers their cost; drop warm entries by class, oldest first
-        within a class (``eviction_order``; never ``protect_keys`` or a leased
-        entry).  A cancel between these committed
+        net saving covers their cost; drop warm entries in the drop order
+        (``eviction_order``, C464; never ``protect_keys`` or a leased entry;
+        for a charge that adds a warm entry of rank ``adding`` -- a capture
+        -- only entries ranked before it).  A cancel between these committed
         steps stops making room (the steps already taken stand).  Nothing is
         converted or dropped when even reclaiming every eligible slot and
         entry could not make the charge fit.
@@ -1762,14 +2043,14 @@ class SerialSlotPool:
         mx.clear_cache()
         if self.fits(charge):
             return True
-        if not self._room_feasible(charge, protect, protect_keys):
+        if not self._room_feasible(charge, protect, protect_keys, adding):
             return False
         for slot in list(self.idle_slots(protect)):
             if self.fits(charge) or self._cancelled():
                 return self.fits(charge)
             self._evict_hot(slot, room_driven=True, protect_keys=protect_keys)
         while not self.fits(charge):
-            if self._cancelled() or not self._drop_lru_warm(protect_keys):
+            if self._cancelled() or not self._drop_lru_warm(protect_keys, adding):
                 break
         return self.fits(charge)
 
@@ -1841,6 +2122,9 @@ class SerialSlotPool:
             mx.clear_cache()
 
     def _park(self, slot: HotSlot) -> None:
+        if slot.chat <= 0:
+            slot.chat = self._new_chat()
+        self._touch_chat(slot.chat)
         slot.last_used = self._next_tick()
         if slot not in self.slots:
             self._sid += 1
@@ -1871,6 +2155,7 @@ class SerialSlotPool:
             self.record_loss(boundary, reason)
             losses.append({"chat_boundary": int(boundary), "reason": reason})
         manager.clear()
+        self._chat_used.clear()
         mx.clear_cache()
         return losses
 
@@ -1991,6 +2276,7 @@ class SerialSlotPool:
             manager._exact_leases.discard(id(entry))
             if not parked and manager._exact_cache.get(candidate.key) is entry:
                 manager._exact_cache.move_to_end(candidate.key)
+                entry.used = self._next_tick()  # C464: a restore is a use
             manager.stats.exact_hits += 1
             manager.stats.hits += 1
             manager.stats.matched_tokens += candidate.prefix_len
@@ -2068,8 +2354,21 @@ class SerialSlotPool:
         # Room-making loops re-check it between their committed steps, here
         # and through decode admission and retire (cleared by end_request).
         self._cancel_check = cancelled
-        lease = SerialLease(tokens=list(tokens), extra_hash=extra_hash)
+        lease = SerialLease(
+            tokens=list(tokens),
+            extra_hash=extra_hash,
+            request_tokens=tuple(int(t) for t in tokens),
+        )
         self.lease = lease
+
+        def route_from(chat, source_key=None, source_boundary=0):
+            # C464: the requesting chat and its source, before this route
+            # makes room (the drop order reads them).
+            lease.chat = chat if chat > 0 else self._new_chat()
+            lease.source_key = source_key
+            lease.source_boundary = int(source_boundary)
+            return lease.chat
+
         total = len(tokens)
         self._prefill_plan = (capacity, chunk_size, total)
         if self.windows is not None and self.windows.current_kind != "admission":
@@ -2083,6 +2382,7 @@ class SerialSlotPool:
         def take_cold(reason):
             if is_cancelled():
                 return None, 0
+            route_from(0)  # a cold request starts a new chat
             self.evict_for_count()
             if is_cancelled():
                 return None, 0
@@ -2118,8 +2418,9 @@ class SerialSlotPool:
                         required_bytes=required + workspace,
                     )
                 raise _apc.APCAdmissionError("Insufficient memory for serial prefill")
-            lease.slot = HotSlot(self.state_factory())
+            lease.slot = HotSlot(self.state_factory(), chat=lease.chat)
             lease.route = "cold"
+            self._touch_chat(lease.chat)
             report("cold", 0, reason=reason)
             return None, 0
 
@@ -2148,8 +2449,10 @@ class SerialSlotPool:
                     stage="reserve",
                     required_bytes=0,
                 )
-            lease.slot = HotSlot(self.state_factory())
+            route_from(0)
+            lease.slot = HotSlot(self.state_factory(), chat=lease.chat)
             lease.route = "cold"
+            self._touch_chat(lease.chat)
             report("cold", 0, reason="capacity_retry")
             return None, 0
 
@@ -2186,6 +2489,9 @@ class SerialSlotPool:
                     continue
                 state = slot.state
                 boundary = candidate.boundary
+                if slot.chat <= 0:
+                    slot.chat = self._new_chat()
+                route_from(slot.chat, None, boundary)
                 need = memory.serial_bytes(
                     state.cache,
                     boundary,
@@ -2213,12 +2519,17 @@ class SerialSlotPool:
                         retained_tokens, extra_hash=extra_hash
                     )
                     copied = False
+                    # The copy's place in the drop order (C464): it displaces
+                    # only entries ranked before it.
+                    rank = self.parked_rank(slot)
                     # Feasibility first: an infeasible copy evicts nothing
                     # (the tail is then recorded ``rewound``).
                     if not kept and (
-                        self._warm_room_feasible(compact)
-                        and self.ensure_room(compact + stage + need, protect=(slot,))
-                        and self._warm_room(compact)
+                        self._warm_room_feasible(compact, adding=rank)
+                        and self.ensure_room(
+                            compact + stage + need, protect=(slot,), adding=rank
+                        )
+                        and self._warm_room(compact, adding=rank)
                     ):
                         if is_cancelled():
                             return None, 0  # before the copy: the slot is unchanged
@@ -2235,6 +2546,7 @@ class SerialSlotPool:
                 promote_branch_points()
                 lease.slot, lease.route, lease.boundary = slot, "live", boundary
                 lease.origin = retained
+                self._touch_chat(lease.chat)
                 # Scope 4: the first write is the first mutation of the slot.  A
                 # trim below the retained boundary or a recurrent rewind is one;
                 # a continuation at exactly the retained boundary mutates
@@ -2265,6 +2577,17 @@ class SerialSlotPool:
                 components = cache_memory_components(
                     entry.prompt_cache, warm.prefix_len
                 )
+                chat = int(getattr(entry, "chat", 0))
+                if chat <= 0:
+                    chat = entry.chat = self._new_chat()
+                # Follow-up 2 (checker F1): a restore continues the entry's
+                # lineage only from its parked entry or its chat's latest
+                # prompt-end interior; any other interior (a shared system
+                # prompt, an edit below the prompt end) starts a new lineage
+                # -- a branch, whose source chat ranks as another chat.
+                if not (parked or self._is_latest_prompt_end(entry)):
+                    chat = 0
+            route_from(chat, warm.key, warm.prefix_len)
             floor = sum(c.footprint(capacity) for c in components)
             source = sum(c.source_bytes for c in components)
             stage = max((c.source_bytes for c in components), default=0)
@@ -2311,7 +2634,8 @@ class SerialSlotPool:
                 reason = "restore_invalidated"
                 continue
             promote_branch_points()
-            lease.slot = HotSlot(self.state_factory())
+            lease.slot = HotSlot(self.state_factory(), chat=lease.chat)
+            self._touch_chat(lease.chat)
             lease.route, lease.boundary = "apc", warm.prefix_len
             lease.origin = warm.prefix_len
             lease.restored = restored

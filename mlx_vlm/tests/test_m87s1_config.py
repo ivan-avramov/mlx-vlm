@@ -246,13 +246,8 @@ def test_feasible_threshold_builds_the_pool_and_replaces_capacity(env, fake_floo
     assert manager.memory_max_bytes == pool.warm_budget  # derived, not 8 GiB
     assert pool.floor_bytes == FAKE_FLOOR
     assert pool.load_workspace_bytes > 0  # derived from the text config (C462)
-    assert pool.warm_budget == (
-        (45 << 30)
-        - (20 << 30)
-        - pool.floor_bytes
-        - (1 << 30)
-        - pool.load_workspace_bytes
-    )
+    # C464: the warm budget reserves no step workspace (load feasibility does).
+    assert pool.warm_budget == ((45 << 30) - (20 << 30) - pool.floor_bytes - (1 << 30))
     assert manager._exact_cache_max > 2  # the count cap no longer bounds residency
     health = manager.stats_snapshot()["serial"]
     assert health["max_hot"] == 3 and health["memory_limit_bytes"] == 45 << 30
