@@ -63,14 +63,15 @@ def test_admission_runs_once_before_the_first_decode_or_verify_write(mtp, monkey
 
     monkeypatch.setattr(ar, "run_speculative_rounds", spy_rounds)
 
-    def admission(prompt_cache, offset, rows):
-        events.append(("admit", offset, rows, _kv_offsets(prompt_cache)))
+    def admission(prompt_cache, offset, rows, budget):
+        events.append(("admit", offset, rows, budget, _kv_offsets(prompt_cache)))
 
     chunks = list(_stream(admission, mtp=mtp))
     assert chunks and chunks[-1].finish_reason
     want_rows = ar._serial_decode_rows(mtp_drafter(_LM), "mtp", BLOCK) if mtp else 1
-    # Exactly one charge, at the prompt boundary, before any verify block.
-    assert events[0] == ("admit", len(PROMPT), want_rows, [len(PROMPT)])
+    # Exactly one charge, at the prompt boundary, before any verify block; it
+    # carries the resolved generation budget (C462 follow-up 3).
+    assert events[0] == ("admit", len(PROMPT), want_rows, N, [len(PROMPT)])
     assert events[1:] == (["verify"] if mtp else [])
 
 
@@ -88,7 +89,7 @@ def test_the_decode_window_opens_at_the_first_decode_or_verify_op(mtp, monkeypat
 
     monkeypatch.setattr(ar, "run_speculative_rounds", spy_rounds)
 
-    def admission(prompt_cache, offset, rows):
+    def admission(prompt_cache, offset, rows, budget):
         events.append("admit")
 
     stream = _stream(
@@ -104,7 +105,7 @@ def test_the_decode_window_opens_at_the_first_decode_or_verify_op(mtp, monkeypat
 def test_a_refused_decode_charge_writes_nothing_past_the_prompt(mtp):
     seen = {}
 
-    def refuse(prompt_cache, offset, rows):
+    def refuse(prompt_cache, offset, rows, budget):
         seen["cache"] = prompt_cache
         raise apc.APCAdmissionError("Insufficient memory for the serial decode")
 

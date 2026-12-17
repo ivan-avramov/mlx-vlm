@@ -1179,7 +1179,37 @@ def _select_serial_prefix(
     return None, 0
 
 
+from .ar import _serial_verify_rows  # Fork (M87 s1): a verify block's tokens
 from .ar import generate_step
+
+
+# Fork (M87 s1): fork-only helper.
+def _serial_decode_admitter(pool, capacity, draft_model, draft_kind, block_size):
+    """``generate_step``'s decode admission for a serial request.
+
+    ``rows`` > 1 only when the request speculates; then the verify block's
+    own token count (what each gated-delta layer retains states for) and, for
+    MTP, the drafter's own cache (to the reach of ``budget``, the request's
+    resolved generation budget) are charged with the staged rows (C462).
+    """
+
+    def admit_decode(prompt_cache, offset, rows, budget=None):
+        speculating = rows > 1 and draft_model is not None
+        pool.admit_decode(
+            prompt_cache,
+            offset,
+            capacity,
+            rows,
+            verify_rows=(
+                _serial_verify_rows(draft_model, draft_kind, block_size)
+                if speculating
+                else 1
+            ),
+            drafter=speculating and draft_kind == "mtp",
+            budget=budget,
+        )
+
+    return admit_decode
 
 
 @on_generation_stream
@@ -1592,6 +1622,13 @@ def stream_generate(
                         ),
                         live=True,
                     )
+                    if serial_pool is not None:
+                        # Fork (M87 s1, C462): the prefill chunk's workspace.
+                        required += serial_pool.prefill_workspace(
+                            original_prompt_length,
+                            original_prompt_length,
+                            chunk_size,
+                        )
                     if cold_retry is not None:
                         required = max(required, cold_retry[1])
                         admitted = _check_serial_cold_replay(
@@ -1920,12 +1957,13 @@ def stream_generate(
             kwargs["_serial_first_write"] = serial_pool.mark_written
             # Scope 5: the decode / verify working set (MTP verify included) is
             # charged against the threshold before generate_step's first step.
-            decode_pool, decode_capacity = serial_pool, capacity
-
-            def admit_decode(prompt_cache, offset, rows):
-                decode_pool.admit_decode(prompt_cache, offset, decode_capacity, rows)
-
-            kwargs["_serial_decode_admission"] = admit_decode
+            kwargs["_serial_decode_admission"] = _serial_decode_admitter(
+                serial_pool,
+                capacity,
+                kwargs.get("draft_model"),
+                kwargs.get("draft_kind"),
+                kwargs.get("draft_block_size"),
+            )
             if serial_windows is not None:
                 serial_windows.begin("prefill")
                 # Scope 7: decode opens at the first decode / verify operation.
@@ -2187,7 +2225,8 @@ def stream_generate(
                     )
                     if (
                         # Fork (M87 s1): replay is a working-set allocation on
-                        # the leased slot, charged against the threshold.
+                        # the leased slot, charged against the threshold with
+                        # its prefill chunk's workspace (C462).
                         serial_pool is not None
                         and not serial_pool.admit_working_set(
                             apc_manager.memory_plan.serial_bytes(
@@ -2196,6 +2235,11 @@ def stream_generate(
                                 replay_end,
                                 len(canonical_ids),
                                 live=True,
+                            )
+                            + serial_pool.prefill_workspace(
+                                len(canonical_ids),
+                                replay_end,
+                                kwargs.get("prefill_step_size"),
                             )
                         )
                     ):

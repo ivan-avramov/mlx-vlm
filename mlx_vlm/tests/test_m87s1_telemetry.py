@@ -78,7 +78,9 @@ def test_windows_are_contiguous_and_complete():
             "cache_limit",
             "resident_bound",
             "fence_failed",
+            "elapsed_s",  # C462 follow-up (L25)
         }
+        assert type(record["elapsed_s"]) is float and record["elapsed_s"] >= 0.0
         assert record["peak"] >= max(record["start_active"], record["end_active"])
         assert record["resident_bound"] >= max(
             record["start_active"] + record["start_cache"],

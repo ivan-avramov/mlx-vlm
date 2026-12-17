@@ -198,11 +198,20 @@ def test_from_env_off_the_serial_path_ignores_a_malformed_knob(
 FAKE_FLOOR = 3 << 30
 
 
+#: A text config the step workspace bound can be derived from (C462).
+TEXT_DIMS = dict(hidden_size=64, num_hidden_layers=2, num_attention_heads=4)
+
+
+def _dims_model(**dims):
+    text = SimpleNamespace(**dims)
+    return SimpleNamespace(config=SimpleNamespace(text_config=text))
+
+
 def _host(manager, kv_bits=None, model=None):
     return SimpleNamespace(
         serial_prefix_policy=lambda: True,
         _serial_text_apc=lambda request=None: manager,
-        model=SimpleNamespace() if model is None else model,
+        model=_dims_model(**TEXT_DIMS) if model is None else model,
         kv_bits=kv_bits,
     )
 
@@ -236,11 +245,115 @@ def test_feasible_threshold_builds_the_pool_and_replaces_capacity(env, fake_floo
     assert pool.limit_bytes == 45 << 30 and pool.baseline_bytes == 20 << 30
     assert manager.memory_max_bytes == pool.warm_budget  # derived, not 8 GiB
     assert pool.floor_bytes == FAKE_FLOOR
-    assert pool.warm_budget == (45 << 30) - (20 << 30) - pool.floor_bytes - (1 << 30)
+    assert pool.load_workspace_bytes > 0  # derived from the text config (C462)
+    assert pool.warm_budget == (
+        (45 << 30)
+        - (20 << 30)
+        - pool.floor_bytes
+        - (1 << 30)
+        - pool.load_workspace_bytes
+    )
     assert manager._exact_cache_max > 2  # the count cap no longer bounds residency
     health = manager.stats_snapshot()["serial"]
     assert health["max_hot"] == 3 and health["memory_limit_bytes"] == 45 << 30
     assert health["warm_budget_bytes"] == pool.warm_budget
+
+
+@pytest.mark.parametrize("missing", serial.WORKSPACE_TEXT_DIMENSIONS)
+def test_served_pool_refuses_a_model_whose_text_dimensions_are_not_derivable(
+    env, fake_floor, missing
+):
+    """C462 follow-up: the served path never builds a pool with a zero step
+    workspace; the refusal names the missing text dimension."""
+    manager = apc.from_env()
+    env.setenv(serial.MEMORY_LIMIT_ENV, "45")
+    env.setattr(mx, "get_active_memory", lambda: 20 << 30)
+    env.setattr(mx, "get_cache_memory", lambda: 0)
+    dims = {k: v for k, v in TEXT_DIMS.items() if k != missing}
+    with pytest.raises(serial.APCSerialFeasibilityError, match=missing) as error:
+        generation.ResponseGenerator._build_serial_pool(
+            _host(manager, model=_dims_model(**dims))
+        )
+    assert "serial APC is requested" in str(error.value)
+    assert manager.serial_pool is None
+    # A config-less model refuses too, naming every dimension.
+    with pytest.raises(serial.APCSerialFeasibilityError) as error:
+        generation.ResponseGenerator._build_serial_pool(
+            _host(manager, model=SimpleNamespace())
+        )
+    assert all(name in str(error.value) for name in serial.WORKSPACE_TEXT_DIMENSIONS)
+
+
+#: Gated-delta dimensions without a layer pattern (C462 follow-up 2).
+GATED_DELTA_DIMS = dict(
+    linear_num_key_heads=2,
+    linear_num_value_heads=4,
+    linear_key_head_dim=8,
+    linear_value_head_dim=8,
+    linear_conv_kernel_dim=4,
+)
+
+
+def _serving(env):
+    env.setenv(serial.MEMORY_LIMIT_ENV, "45")
+    env.setattr(mx, "get_active_memory", lambda: 20 << 30)
+    env.setattr(mx, "get_cache_memory", lambda: 0)
+
+
+def test_served_pool_refuses_a_gated_delta_model_without_a_layer_pattern(
+    env, fake_floor
+):
+    """W1: the recurrent layers come from the layer pattern, never from
+    ``num_hidden_layers``; a gated-delta model whose pattern cannot be derived
+    refuses at load, naming it.  With ``full_attention_interval`` it loads."""
+    manager = apc.from_env()
+    _serving(env)
+    dims = dict(TEXT_DIMS, **GATED_DELTA_DIMS)
+    with pytest.raises(serial.APCSerialFeasibilityError) as error:
+        generation.ResponseGenerator._build_serial_pool(
+            _host(manager, model=_dims_model(**dims))
+        )
+    assert serial.LAYER_PATTERN_DIMENSION in str(error.value)
+    assert manager.serial_pool is None
+    model = _dims_model(**dims, full_attention_interval=2)
+    pool = generation.ResponseGenerator._build_serial_pool(_host(manager, model=model))
+    assert pool.workspace.recurrent_layers == 1  # 2 layers, every 2nd attention
+
+
+def _drafter(**dims):
+    text = SimpleNamespace(**dims)
+    return SimpleNamespace(
+        config=SimpleNamespace(text_config=text, block_size=3),
+        layers=[object()],
+        norm=SimpleNamespace(weight=mx.zeros((4,), mx.bfloat16)),
+    )
+
+
+def test_served_pool_charges_the_mtp_drafters_cache(env, fake_floor):
+    manager = apc.from_env()
+    _serving(env)
+    host = _host(manager)
+    host.draft_model = _drafter(**TEXT_DIMS, num_key_value_heads=2, head_dim=16)
+    host.draft_kind = "mtp"
+    pool = generation.ResponseGenerator._build_serial_pool(host)
+    assert pool.drafter is not None
+    assert pool.drafter.token_bytes == 1 * 2 * 2 * 16 * 2  # one layer, bf16
+    # No MTP drafter: no drafter bound.
+    host.draft_kind = "suffix"
+    assert generation.ResponseGenerator._build_serial_pool(host).drafter is None
+
+
+def test_served_pool_refuses_an_mtp_drafter_whose_dimensions_are_not_derivable(
+    env, fake_floor
+):
+    manager = apc.from_env()
+    _serving(env)
+    host = _host(manager)
+    host.draft_model, host.draft_kind = _drafter(num_hidden_layers=1), "mtp"
+    with pytest.raises(serial.APCSerialFeasibilityError, match="hidden_size") as error:
+        generation.ResponseGenerator._build_serial_pool(host)
+    assert "MTP drafter" in str(error.value)
+    assert manager.serial_pool is None
 
 
 def test_default_threshold_is_the_device_working_set(env, fake_floor):
@@ -349,10 +462,21 @@ def test_a_limit_between_the_nominal_and_the_actual_floor_refuses_after_load(env
         generation.ResponseGenerator._build_serial_pool(host)
     assert "apc_memory_limit_gb" in str(error.value)
     assert manager.serial_pool is None
-    # One floor of headroom more and the same layout loads.
-    env.setenv(serial.MEMORY_LIMIT_ENV, repr((limit + actual) / (1 << 30)))
+    # One floor and one prefill chunk's workspace (C462) of headroom more and
+    # the same layout loads.
+    workspace = serial.serial_step_workspace(
+        tiny,
+        CAPACITY_TOKENS,
+        generation.get_prefill_step_size(),
+        kv_bits=4,
+        kv_quant_scheme="turboquant",
+    ).load_bytes()
+    assert workspace > 0
+    raised = limit + actual + workspace
+    env.setenv(serial.MEMORY_LIMIT_ENV, repr(raised / (1 << 30)))
     pool = generation.ResponseGenerator._build_serial_pool(host)
     assert pool.floor_bytes >= actual
+    assert pool.load_workspace_bytes == workspace
 
 
 def test_capture_schedule_keeps_its_budget_under_the_pool(env):

@@ -3478,10 +3478,17 @@ class APCManager:
 
     def _evict_idle_locked(self) -> Optional[int]:
         """Evict one idle entry in the shared byte-budget eviction order."""
+        # Fork (M87 s1, C462): under the serial pool, by class (oldest first
+        # within a class).
+        pool = getattr(self, "serial_pool", None)
         victim = next(
             (
                 key
-                for key, entry in self._exact_cache.items()
+                for key, entry in (
+                    self._exact_cache.items()
+                    if pool is None
+                    else pool.eviction_order(self._exact_cache.items())
+                )
                 if id(entry) not in self._exact_leases
             ),
             None,
@@ -4128,19 +4135,27 @@ class APCManager:
 
         size = self.memory_plan.serial_snapshot_bytes(prompt_cache, len(tokens))
         pool = self.serial_pool
+        # Fork (M87 s1, C462): the copy and its transient, or the copy plus the
+        # rest of the request's prefill (its chunk KV and workspace), whichever
+        # is larger; without the pool, the copy and its transient as before.
+        charge = (
+            2 * size
+            if pool is None
+            else pool.capture_charge(size, prompt_cache, len(tokens))
+        )
         if (
             pool is not None
             and size <= self.memory_max_bytes
-            and not self.serial_headroom(2 * size)
+            and not self.serial_headroom(charge)
             and pool._warm_room_feasible(size)
         ):
             # Fork (M87 s1): charge the capture against the threshold and make
             # room in the admission order before skipping it.  A capture that
             # cannot fit (larger than the whole warm budget, or beyond what
             # every eligible entry returns) is skipped without evicting.
-            if pool.ensure_room(2 * size):
+            if pool.ensure_room(charge):
                 pool._warm_room(size)
-        if size > self.memory_max_bytes or not self.serial_headroom(2 * size):
+        if size > self.memory_max_bytes or not self.serial_headroom(charge):
             with self.lock:
                 self.stats.memory_skips += 1
             return False
@@ -4176,7 +4191,13 @@ class APCManager:
             if existing is not None:
                 victims.append(key)
                 resident -= _cache_nbytes(existing.prompt_cache)
-            for k, entry in self._exact_cache.items():
+            # Fork (M87 s1, C462): drops by class, oldest first within a class.
+            ordered = (
+                list(self._exact_cache.items())
+                if pool is None
+                else pool.eviction_order(self._exact_cache.items())
+            )
+            for k, entry in ordered:
                 if (
                     len(self._exact_cache) - len(victims) < self._exact_cache_max
                     and resident + copied_size <= self.memory_max_bytes

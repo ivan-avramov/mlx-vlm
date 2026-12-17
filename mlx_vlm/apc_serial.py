@@ -21,6 +21,7 @@ import math
 import os
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, List, Optional, Sequence
 
@@ -42,9 +43,19 @@ REASON_CODES = ("evicted", "rewound", "conversion_failed", "abnormal_exit", "res
 #: ``APC_CHECKPOINT_ENTRIES`` of 2).  It no longer bounds residency.
 SERIAL_CAPTURE_BUDGET = 2
 
-#: Fixed margin kept free under the threshold for transients the byte plan
-#: does not model (kernel temporaries, allocator rounding).
+#: The allocator-cache allowance in force during a serial request: MLX's
+#: cache limit is lowered to it for the request (``begin_request``), so the
+#: allocator cache may hold up to this many bytes at any point of any window.
+#: Every admission charges it as resident (C462); it is not slack for a step's
+#: workspace, which each admission charges separately (``SerialStepWorkspace``).
 SERIAL_WORKING_SET_RESERVE_BYTES = 1 << 30
+
+#: Warm-store eviction classes (scope 5, C462), dropped in this order, oldest
+#: first within a class: interior checkpoints of a hot chat (their bytes
+#: duplicate its slot), other interior checkpoints, parked entries.
+WARM_CLASS_HOT_INTERIOR = 0
+WARM_CLASS_INTERIOR = 1
+WARM_CLASS_PARKED = 2
 
 DEFAULT_MAX_HOT = 2
 MAX_HOT_ENV = "MLX_VLM_APC_MAX_HOT"
@@ -329,6 +340,10 @@ def cache_limit_in_force() -> int:
 WINDOW_KINDS = ("admission", "compact", "restore", "prefill", "decode", "retire")
 WINDOW_OUTCOMES = ("done", "cancelled", "failed", "refused")
 
+#: The windows' wall clock (seconds, monotonic).  Read at each edge after its
+#: stream fence; a test may replace it with a scripted clock.
+window_clock: Callable[[], float] = time.monotonic
+
 
 @dataclass
 class MemoryWindow:
@@ -355,6 +370,12 @@ class MemoryWindow:
     A window with a failed stream fence at either edge is not valid evidence:
     it carries no ``resident_bound`` (None) and its outcome is ``failed``
     (reason ``fence_failed``) unless an earlier outcome already stands.
+
+    ``elapsed_s`` is the window's wall time in seconds (``window_clock``, a
+    monotonic clock) from its opening edge to its closing edge, each read
+    after that edge's stream fence: the work the window holds, a conversion's
+    closing fence included.  Contiguous windows share an edge, so their
+    times add up to the request's span without overlap.
     """
 
     kind: str
@@ -370,6 +391,8 @@ class MemoryWindow:
     cache_limit: int = 0
     resident_bound: Optional[int] = None
     fence_failed: bool = False
+    started_s: Optional[float] = None
+    elapsed_s: Optional[float] = None
 
     def as_dict(self) -> dict:
         return {
@@ -388,6 +411,7 @@ class MemoryWindow:
                 None if self.resident_bound is None else int(self.resident_bound)
             ),
             "fence_failed": bool(self.fence_failed),
+            "elapsed_s": None if self.elapsed_s is None else float(self.elapsed_s),
         }
 
 
@@ -403,10 +427,11 @@ class MemoryWindows:
     @staticmethod
     def _edge():
         fenced = sync_streams()
+        now = float(window_clock())  # after the fence: the edge's work is done
         active = int(mx.get_active_memory())
         cached = int(mx.get_cache_memory())
         raw = reset_window_peak()
-        return active, cached, raw, fenced, cache_limit_in_force()
+        return active, cached, raw, fenced, cache_limit_in_force(), now
 
     @property
     def current_kind(self) -> Optional[str]:
@@ -416,8 +441,10 @@ class MemoryWindows:
         window = self._open
         if window is None:
             return
-        active, cached, raw, fenced, limit = edge
+        active, cached, raw, fenced, limit, now = edge
         window.end_active, window.end_cache = active, cached
+        if window.started_s is not None:
+            window.elapsed_s = max(0.0, now - window.started_s)
         # A reset sets the raw peak to zero; the allocator raises it to the
         # absolute active bytes on allocation, so the window peak is bounded
         # below by both edges.
@@ -444,7 +471,12 @@ class MemoryWindows:
         edge = self._edge()
         self._close_open(edge)
         self._open = MemoryWindow(
-            kind, edge[0], edge[1], cache_limit=int(edge[4]), fence_failed=not edge[3]
+            kind,
+            edge[0],
+            edge[1],
+            cache_limit=int(edge[4]),
+            fence_failed=not edge[3],
+            started_s=edge[5],
         )
 
     def mark(self, outcome: str, reason: Optional[str] = None) -> None:
@@ -719,6 +751,470 @@ def serial_probe_offset(prompt_cache: Any) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Step workspace (scope 5, C462)
+# ---------------------------------------------------------------------------
+
+#: TQ4 p2s scratch rows round up to this (``tq4_fast.SCRATCH_PAD``).
+_TQ4_SCRATCH_PAD = 128
+#: TQ4 single-pass decode slices the packed state up to this many tokens
+#: (``tq4_fast.SINGLE_PASS_MAX``); longer contexts read it in place (D2).
+_SINGLE_PASS_MAX = 2048
+#: Upper bound of a two-pass decode / verify kernel's blocks per query head
+#: (``tq4_fast.production_num_blocks``: 512, doubled for even GQA repeats).
+_MAX_PASS1_BLOCKS = 1024
+#: Verify blocks of 2..5 rows take the TQ4 fast kernels (``tq4_fast.MAX_VERIFY``);
+#: the matrix-unit kernel's partials are per 512 keys (``VERIFY_BLOCK_TOKENS``).
+_MAX_VERIFY_ROWS = 5
+_VERIFY_BLOCK_TOKENS = 512
+#: ``attention_policy.FusedV1Policy.score_bytes_threshold``: under ``fused_v1``
+#: a native attention call materialising a larger score matrix is forced fused.
+_FUSED_V1_SCORE_BYTES = 1 << 28
+
+
+def _config_int(config: Any, *names: str) -> int:
+    for name in names:
+        value = getattr(config, name, None)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return 0
+
+
+@dataclass(frozen=True)
+class SerialStepWorkspace:
+    """An upper bound of one serial step's transient workspace (scope 5, C462).
+
+    Derived from the model config and the step only (rows, context length,
+    the resolved KV layout and attention kernels), never from a measurement
+    of the request it admits.  The KV the step appends and any floor growth
+    are charged by the memory plan (``PrefillMemoryPlan.serial_bytes``); this
+    bound covers everything else one step holds while it runs, with every
+    activation counted as fp32 (the served activations are fp16 / bf16):
+
+    * ``token``: per row, the chunk's logits (``vocab``; twice for a decode /
+      verify step: target and drafter heads), every layer's residual output
+      held until its consumer ran (``(8 + layers) * hidden``), the MLP's
+      gate / up / product (``3 * intermediate``) and the widest attention or
+      gated-delta input projection (``projection``).
+    * ``attention``: one attention layer in flight (layer i+1's attention
+      consumes layer i's output, so their workspaces never overlap), the
+      largest of the layer kinds the layout holds.  Packed TQ4 under the m72
+      mode (``tq4_attention``): a prefill chunk — p2s's two capacity-sized
+      fp16 scratch arrays (``2 * kv_heads * round_up(capacity, 128) *
+      head_dim * 2``) plus the fp32 output, or for a 2..5-row chunk past 2048
+      keys the matrix-unit kernel's partials (``query_heads * rows *
+      ceil(context / 512) * (head_dim + 2) * 4``); one row — the single-pass
+      slice (``min(context, 2048)`` rows of fp16 K and V) plus the two-pass
+      partials (``query_heads * 1024 * (head_dim + 2) * 4``); a verify block
+      — the largest of the matrix-unit, D2 multi-query (``query_heads * rows
+      * 1024 * (head_dim + 2) * 4``) and per-query single-pass routes (never
+      p2s).  Packed TQ4 without the m72 mode: one layer's K and V
+      dequantised to fp32 at the context plus their fp16 casts.  Native
+      layers: the output and two-pass partials, plus scores and
+      probabilities (``rows * query_heads * context * 4`` each) capped at the
+      ``fused_v1`` threshold when that policy forces larger ones fused.
+    * ``recurrent``: one gated-delta layer's state twice (old and new).
+    * ``retained`` (a verify block of ``verify_rows > 1`` only): the
+      speculative cache transaction (``start_speculative_cache`` ->
+      ``ArraysCache.start_speculation``) holds, in EVERY gated-delta layer at
+      once until the block commits, the replaced initial state (the fp32
+      delta state and the conv window) plus ``verify_rows - 1`` fp32
+      intermediate delta states (``update_recurrent``'s ``state_steps``) and
+      the conv input window the records view (``verify_rows + conv - 1``
+      rows).  The gated-delta layers are counted from the config's layer
+      pattern (``layer_types`` / ``full_attention_interval``), never from
+      ``num_hidden_layers``.
+
+    Interior-checkpoint captures made inside a prefill are charged by the
+    pool on top of this (``SerialSlotPool.capture_charge``).
+    """
+
+    vocab: int
+    hidden: int
+    layers: int
+    intermediate: int
+    projection: int
+    query_heads: int
+    kv_heads: int
+    head_dim: int
+    capacity: int
+    prefill_step: int
+    packed: bool = False
+    packed_kernel: bool = False
+    native_score_cap: Optional[int] = None
+    recurrent_state_bytes: int = 0
+    recurrent_layers: int = 0
+    delta_state_bytes: int = 0
+    conv_state_bytes: int = 0
+    conv_row_bytes: int = 0
+    conv_kernel: int = 0
+
+    def retained_bytes(self, verify_rows: int) -> int:
+        """What a verify block of ``verify_rows`` tokens keeps in every
+        gated-delta layer until it commits (0 for a single row)."""
+        rows = int(verify_rows)
+        if rows <= 1 or not self.recurrent_layers:
+            return 0
+        window = (rows + max(0, self.conv_kernel - 1)) * self.conv_row_bytes
+        per_layer = rows * self.delta_state_bytes + self.conv_state_bytes + window
+        return int(self.recurrent_layers * per_layer)
+
+    def token_bytes(self, rows: int, *, verify: bool = False) -> int:
+        logits = self.vocab * (2 if verify else 1)
+        width = (
+            logits
+            + (8 + self.layers) * self.hidden
+            + 3 * self.intermediate
+            + self.projection
+        )
+        return 4 * rows * width
+
+    def attention_bytes(self, rows: int, context: int, *, verify: bool = False) -> int:
+        heads, kv, dim = self.query_heads, self.kv_heads, self.head_dim
+        partials = heads * _MAX_PASS1_BLOCKS * (dim + 2) * 4
+        output = 2 * rows * heads * dim * 4
+        scores = rows * heads * max(context, rows) * 4
+        if self.native_score_cap is not None:
+            scores = min(scores, int(self.native_score_cap))
+        native = output + partials + 2 * scores
+        if not self.packed:
+            return native
+        single = 2 * kv * min(context, _SINGLE_PASS_MAX) * dim * 2 + partials
+        block = min(rows, _MAX_VERIFY_ROWS)
+        matrix = heads * block * (-(-context // _VERIFY_BLOCK_TOKENS)) * (dim + 2) * 4
+        if not self.packed_kernel:
+            # Dequantised fallback: fp32 K and V at the context, fp16 casts.
+            packed = 2 * kv * max(context, rows) * dim * (4 + 2) + output + 2 * scores
+        elif rows == 1:
+            packed = single  # single-pass slice or D2 in place
+        elif verify:
+            # A verify block: the matrix-unit kernel, D2 multi-query (exact)
+            # or the per-query loop of singletons; never the p2s scratch.
+            exact = heads * block * _MAX_PASS1_BLOCKS * (dim + 2) * 4
+            packed = max(single, matrix, exact) + output
+        elif rows <= _MAX_VERIFY_ROWS and context > _SINGLE_PASS_MAX:
+            packed = matrix + output  # a short prefill chunk (matrix unit)
+        else:
+            scratch = -(-max(self.capacity, context) // _TQ4_SCRATCH_PAD)
+            packed = 2 * kv * scratch * _TQ4_SCRATCH_PAD * dim * 2 + output
+        return max(native, packed)
+
+    def step_bytes(
+        self,
+        rows: int,
+        context: int,
+        *,
+        verify: bool = False,
+        verify_rows: Optional[int] = None,
+    ) -> int:
+        """One step of ``rows`` query tokens attending to ``context`` keys
+        (``verify``: a decode / verify step, else a prefill chunk).
+
+        ``verify_rows`` is the verify block's token count when it differs from
+        the rows staged (an MTP block stages a wider KV buffer than it
+        verifies); unset, a verify step's block is ``rows``.
+        """
+        rows = max(1, int(rows))
+        context = max(rows, int(context))
+        retained = 0
+        if verify:
+            retained = self.retained_bytes(rows if verify_rows is None else verify_rows)
+        return int(
+            self.token_bytes(rows, verify=verify)
+            + self.attention_bytes(rows, context, verify=verify)
+            + 2 * self.recurrent_state_bytes
+            + retained
+        )
+
+    def prefill_bytes(
+        self, suffix: int, context: int, chunk: Optional[int] = None
+    ) -> int:
+        """The largest chunk of a ``suffix``-token prefill ending at ``context``.
+
+        Every chunk's workspace is bounded by the full chunk at the request's
+        end context (each term grows with rows and context).
+        """
+        step = int(chunk or self.prefill_step or suffix)
+        return self.step_bytes(min(max(1, int(suffix)), max(1, step)), context)
+
+    def load_bytes(self) -> int:
+        """One prefill chunk at the full capacity (the after-load check)."""
+        return self.prefill_bytes(self.capacity, self.capacity)
+
+
+#: The text dimensions the step workspace bound cannot be derived without.
+WORKSPACE_TEXT_DIMENSIONS = ("hidden_size", "num_hidden_layers", "num_attention_heads")
+
+
+def _text_config(model: Any) -> tuple:
+    config = getattr(model, "config", None)
+    return config, getattr(config, "text_config", None) or config
+
+
+#: Named when a gated-delta model's layer pattern cannot be derived.
+LAYER_PATTERN_DIMENSION = "layer_types / full_attention_interval"
+#: Layer-type names of recurrent (gated-delta / state-space) layers.
+_RECURRENT_LAYER_MARKERS = ("linear", "delta", "mamba", "recurrent", "ssm")
+
+
+def _has_gated_delta(text: Any) -> bool:
+    return bool(
+        _config_int(text, "linear_num_value_heads")
+        and _config_int(text, "linear_key_head_dim")
+        and _config_int(text, "linear_value_head_dim")
+    )
+
+
+def recurrent_layer_count(text: Any) -> Optional[int]:
+    """The gated-delta layers of ``text``'s layer pattern (0 when it holds no
+    gated-delta dimensions; None when it does and the pattern is unknown).
+
+    ``layer_types`` names each layer; otherwise every
+    ``full_attention_interval``-th layer is full attention and the rest are
+    recurrent (``qwen3_5``'s ``is_linear``).  ``num_hidden_layers`` alone
+    never decides it.
+    """
+    if not _has_gated_delta(text):
+        return 0
+    layers = _config_int(text, "num_hidden_layers")
+    types = getattr(text, "layer_types", None)
+    if isinstance(types, (list, tuple)) and types:
+        return sum(
+            1
+            for kind in types
+            if any(mark in str(kind).lower() for mark in _RECURRENT_LAYER_MARKERS)
+        )
+    interval = _config_int(text, "full_attention_interval")
+    if interval and layers:
+        return layers - layers // interval
+    return None
+
+
+def missing_text_dimensions(model: Any) -> List[str]:
+    """The ``WORKSPACE_TEXT_DIMENSIONS`` the model's text config lacks, and its
+    layer pattern when it has gated-delta layers it cannot place."""
+    _, text = _text_config(model)
+    missing = [
+        name for name in WORKSPACE_TEXT_DIMENSIONS if not _config_int(text, name)
+    ]
+    if not missing and recurrent_layer_count(text) is None:
+        missing.append(LAYER_PATTERN_DIMENSION)
+    return missing
+
+
+def serial_step_workspace(
+    model: Any,
+    capacity: int,
+    prefill_step: int,
+    *,
+    kv_bits: Any = None,
+    kv_key_bits: Any = None,
+    kv_value_bits: Any = None,
+    kv_quant_scheme: Any = None,
+    tq4_mode: Any = None,
+    attention_policy: Any = None,
+) -> Optional[SerialStepWorkspace]:
+    """The step workspace bound of the served model, or None when its config
+    lacks a ``WORKSPACE_TEXT_DIMENSIONS`` entry (the served path refuses that
+    at load; a pool built directly with ``workspace=None`` charges none)."""
+    config, text = _text_config(model)
+    if missing_text_dimensions(model):
+        return None
+    hidden = _config_int(text, "hidden_size")
+    layers = _config_int(text, "num_hidden_layers")
+    heads = _config_int(text, "num_attention_heads")
+    vocab = _config_int(text, "vocab_size") or _config_int(config, "vocab_size")
+    intermediate = _config_int(text, "intermediate_size")
+    routed = _config_int(text, "moe_intermediate_size")
+    routed *= _config_int(text, "num_experts_per_tok")
+    shared = _config_int(text, "shared_expert_intermediate_size")
+    intermediate = max(intermediate, routed + shared) or 8 * hidden
+    kv_heads = max(
+        _config_int(text, "num_key_value_heads") or heads,
+        _config_int(text, "num_global_key_value_heads"),
+    )
+    head_dim = max(
+        _config_int(text, "head_dim") or -(-hidden // heads),
+        _config_int(text, "global_head_dim"),
+    )
+    lk_heads = _config_int(text, "linear_num_key_heads")
+    lv_heads = _config_int(text, "linear_num_value_heads")
+    lk_dim = _config_int(text, "linear_key_head_dim")
+    lv_dim = _config_int(text, "linear_value_head_dim")
+    conv = _config_int(text, "linear_conv_kernel_dim")
+    projection = max(
+        (2 * heads + 2 * kv_heads) * head_dim,
+        2 * lk_heads * lk_dim + 2 * lv_heads * lv_dim + 2 * lv_heads,
+    )
+    recurrent = delta = conv_state = conv_row = 0
+    if lv_heads and lk_dim and lv_dim:
+        # The fp32 delta state plus the conv window over the q / k / v inputs.
+        conv_width = 2 * lk_heads * lk_dim + lv_heads * lv_dim
+        delta = lv_heads * lk_dim * lv_dim * 4
+        conv_row = conv_width * 4
+        conv_state = max(0, conv - 1) * conv_row
+        recurrent = delta + conv_state
+    recurrent_layers = recurrent_layer_count(text) or 0
+    bits = kv_bits or kv_key_bits or kv_value_bits
+    packed = bool(bits) and str(kv_quant_scheme or "").lower() == "turboquant"
+    policy = getattr(attention_policy, "name", attention_policy)
+    return SerialStepWorkspace(
+        vocab=vocab or (1 << 18),
+        hidden=hidden,
+        layers=layers,
+        intermediate=intermediate,
+        projection=projection,
+        query_heads=heads,
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        capacity=int(capacity),
+        prefill_step=int(prefill_step or 0),
+        packed=packed,
+        packed_kernel=packed and tq4_mode is not None,
+        native_score_cap=_FUSED_V1_SCORE_BYTES if policy == "fused_v1" else None,
+        recurrent_state_bytes=recurrent,
+        recurrent_layers=recurrent_layers,
+        delta_state_bytes=delta,
+        conv_state_bytes=conv_state,
+        conv_row_bytes=conv_row,
+        conv_kernel=conv,
+    )
+
+
+#: ``models.cache.KVCache.step``: a plain KV cache grows in 256-row steps.
+_KV_CACHE_STEP = 256
+
+
+@dataclass(frozen=True)
+class SerialDrafterCache:
+    """An upper bound of an MTP drafter's own cache on one serial request.
+
+    The drafter is not part of the slot: ``_mtp_rounds`` calls
+    ``draft_model.reset`` per request, which builds a fresh plain ``KVCache``
+    per drafter layer (``Qwen3_5MTPDraftModel.make_cache``), outside the
+    target's ``prompt_cache``, the measured floor and the memory plan.  It
+    holds the last prompt step (``prefill_from_target_hidden`` over the
+    hidden states the target's final prompt step returned, at most one
+    prefill chunk) and then verified tokens only, so on a request it never
+    holds more than its reach: ``min(capacity, min(offset, prefill_step) +
+    budget + block)`` tokens, ``budget`` being the request's resolved
+    generation budget and ``block`` one verify block's drafts (without a
+    known budget: the capacity).  Charged at decode admission:
+
+    * ``growth``: the reach plus one 256-row step (a ``KVCache`` grows by
+      appending whole 256-row steps), K and V at the drafter's activation
+      dtype in every drafter layer (resident once allocated).
+    * ``staging``: a plain ``KVCache`` grows by ``concatenate``, so at its
+      largest growth the old buffer and the new step coexist with the grown
+      one: one more copy of the grown size.
+    * ``prefill``: the drafter's forward over the last prompt step (its
+      activations, the attention over its own short cache, and one row of
+      logits).  The drafter's per-round forwards (one token, or the accepted
+      tokens) are smaller than the target verify step charged with them.
+    """
+
+    layers: int
+    kv_heads: int
+    head_dim: int
+    hidden: int
+    intermediate: int
+    query_heads: int
+    vocab: int
+    prefill_step: int
+    dtype_bytes: int = 4
+
+    @property
+    def token_bytes(self) -> int:
+        return self.layers * 2 * self.kv_heads * self.head_dim * self.dtype_bytes
+
+    def prompt_tokens(self, offset: int) -> int:
+        """The last prompt step the drafter's cache starts from."""
+        offset = max(1, int(offset))
+        return min(offset, self.prefill_step or offset)
+
+    def tokens(
+        self, offset: int, capacity: int, block: int, budget: Optional[int] = None
+    ) -> int:
+        """The drafter cache's reach on the request (see the class docstring)."""
+        offset, capacity = max(0, int(offset)), max(0, int(capacity))
+        if budget is None:
+            return capacity  # no resolved budget: the whole capacity, never a guess
+        reach = self.prompt_tokens(offset) + max(0, int(budget)) + max(1, int(block))
+        return min(capacity, reach)
+
+    def growth_bytes(self, tokens: int) -> int:
+        return self.token_bytes * (max(0, int(tokens)) + _KV_CACHE_STEP)
+
+    def staging_bytes(self, tokens: int) -> int:
+        return self.growth_bytes(tokens)
+
+    def prefill_bytes(self, rows: int) -> int:
+        rows = max(1, int(rows))
+        width = (
+            (11 + self.layers) * self.hidden
+            + 3 * self.intermediate
+            + (2 * self.query_heads + 2 * self.kv_heads) * self.head_dim
+        )
+        scores = 2 * rows * self.query_heads * rows * 4
+        return 4 * rows * width + scores + 2 * 4 * self.vocab
+
+    def request_bytes(
+        self, offset: int, capacity: int, block: int, budget: Optional[int] = None
+    ) -> int:
+        """Everything the drafter adds to a serial request's decode charge."""
+        tokens = self.tokens(offset, capacity, block, budget)
+        return int(
+            self.growth_bytes(tokens)
+            + self.staging_bytes(tokens)
+            + self.prefill_bytes(self.prompt_tokens(offset))
+        )
+
+
+def _drafter_dtype_bytes(draft_model: Any) -> int:
+    """The drafter's activation width: its final norm's weight dtype (never
+    quantised); 4 (fp32) when it cannot be read."""
+    weight = getattr(getattr(draft_model, "norm", None), "weight", None)
+    size = getattr(getattr(weight, "dtype", None), "size", None)
+    return int(size) if isinstance(size, int) and size > 0 else 4
+
+
+def serial_drafter_cache(
+    draft_model: Any, draft_kind: Any, prefill_step: int
+) -> Optional[SerialDrafterCache]:
+    """The MTP drafter's cache bound, or None (no MTP drafter, or one whose
+    dimensions cannot be derived: see ``missing_drafter_dimensions``)."""
+    if draft_model is None or draft_kind != "mtp":
+        return None
+    if missing_drafter_dimensions(draft_model, draft_kind):
+        return None
+    _, text = _text_config(draft_model)
+    heads = _config_int(text, "num_attention_heads")
+    hidden = _config_int(text, "hidden_size")
+    layers = getattr(draft_model, "layers", None)
+    count = len(layers) if isinstance(layers, (list, tuple)) else 0
+    count = count or _config_int(text, "mtp_num_hidden_layers") or 1
+    return SerialDrafterCache(
+        layers=count,
+        kv_heads=_config_int(text, "num_key_value_heads") or heads,
+        head_dim=_config_int(text, "head_dim") or -(-hidden // heads),
+        hidden=hidden,
+        intermediate=_config_int(text, "intermediate_size") or 8 * hidden,
+        query_heads=heads,
+        vocab=_config_int(text, "vocab_size") or (1 << 18),
+        prefill_step=int(prefill_step or 0),
+        dtype_bytes=_drafter_dtype_bytes(draft_model),
+    )
+
+
+def missing_drafter_dimensions(draft_model: Any, draft_kind: Any) -> List[str]:
+    """The text dimensions an MTP drafter's config lacks (none otherwise)."""
+    if draft_model is None or draft_kind != "mtp":
+        return []
+    _, text = _text_config(draft_model)
+    names = ("hidden_size", "num_attention_heads")
+    return [name for name in names if not _config_int(text, name)]
+
+
+# ---------------------------------------------------------------------------
 # The hot set
 # ---------------------------------------------------------------------------
 
@@ -782,14 +1278,25 @@ class SerialSlotPool:
         baseline_bytes: Optional[int] = None,
         floor_bytes: int = 0,
         reader: Optional[Callable[[], int]] = None,
+        workspace: Optional[SerialStepWorkspace] = None,
+        drafter: Optional[SerialDrafterCache] = None,
     ):
         self.manager = manager
+        # The MTP drafter's own cache bound (None: no MTP drafter served).
+        self.drafter = drafter
         self.max_hot = parse_max_hot(max_hot)
         self.limit_bytes = int(limit_bytes)
+        # The allocator-cache allowance (the cache limit during a request).
         self.reserve_bytes = int(reserve_bytes)
         self.state_factory = state_factory
         self.reader = reader
         self.floor_bytes = int(floor_bytes or 0)
+        # Scope 5 (C462): each step's transient workspace bound; None charges
+        # none (a model whose config names no text dimensions).
+        self.workspace = workspace
+        # The routed request's prefill (capacity, chunk, total tokens): an
+        # interior capture inside it charges the rest of the prefill.
+        self._prefill_plan: Optional[tuple] = None
         self.slots: List[HotSlot] = []
         self.lease: Optional[SerialLease] = None
         self.windows: Optional[MemoryWindows] = None
@@ -813,29 +1320,88 @@ class SerialSlotPool:
         return int(mx.get_active_memory()) + int(mx.get_cache_memory())
 
     @property
+    def load_workspace_bytes(self) -> int:
+        """One prefill chunk's workspace at the full capacity (0: no bound)."""
+        return 0 if self.workspace is None else int(self.workspace.load_bytes())
+
+    @property
     def warm_budget(self) -> int:
         return max(
             0,
             self.limit_bytes
             - self.baseline_bytes
             - self.floor_bytes
-            - self.reserve_bytes,
+            - self.reserve_bytes
+            - self.load_workspace_bytes,
         )
 
     def fits(self, charge: int) -> bool:
+        """Resident + ``charge`` + the allocator-cache allowance <= threshold.
+
+        ``charge`` is the step's allocation and its transient workspace, so
+        the window's active peak plus the cache allowance stays within the
+        threshold (the windows' total-resident bound, C462).
+        """
         return self.resident() + max(0, int(charge)) + self.reserve_bytes <= (
             self.limit_bytes
         )
 
+    def step_workspace(
+        self,
+        rows: int,
+        context: int,
+        *,
+        verify: bool = False,
+        verify_rows: Optional[int] = None,
+    ) -> int:
+        """Upper bound of one step's transient workspace (0 without a bound)."""
+        if self.workspace is None:
+            return 0
+        options = {} if verify_rows is None else {"verify_rows": int(verify_rows)}
+        return int(self.workspace.step_bytes(rows, context, verify=verify, **options))
+
+    def prefill_workspace(
+        self, suffix: int, context: int, chunk: Optional[int] = None
+    ) -> int:
+        """Upper bound of a prefill chunk's workspace (0 without a bound)."""
+        if self.workspace is None or suffix <= 0:
+            return 0
+        return int(self.workspace.prefill_bytes(suffix, context, chunk))
+
+    def capture_charge(self, size: int, prompt_cache: Any, boundary: int) -> int:
+        """The charge of an interior capture of ``size`` bytes at ``boundary``.
+
+        The copy and its transient (``2 * size``, as before) while the copy
+        runs; afterwards the copy stays resident while the rest of the
+        request's prefill runs (its next chunk's KV and floor growth plus its
+        workspace), so the larger of the two is charged on top of the copy.
+        """
+        size = max(0, int(size))
+        rest = 0
+        plan = self._prefill_plan
+        if plan is not None:
+            capacity, chunk, total = plan
+            suffix = int(total) - int(boundary)
+            if suffix > 0:
+                step = min(int(chunk or suffix), suffix)
+                memory = self.manager.memory_plan
+                rest = memory.serial_bytes(
+                    prompt_cache, boundary, capacity, step, live=True
+                )
+                rest += self.prefill_workspace(suffix, total, chunk)
+        return size + max(size, rest)
+
     def check_feasible(self, floor_bytes: Optional[int] = None) -> None:
         floor = self.floor_bytes if floor_bytes is None else int(floor_bytes)
-        need = self.baseline_bytes + floor + self.reserve_bytes
+        workspace = self.load_workspace_bytes
+        need = self.baseline_bytes + floor + self.reserve_bytes + workspace
         if self.limit_bytes < need:
             raise APCSerialFeasibilityError(
                 f"apc_memory_limit_gb={self.limit_bytes / (1 << 30):.2f} is below "
                 f"weights {self.baseline_bytes / (1 << 30):.2f} GiB + one floor "
                 f"{floor / (1 << 30):.2f} GiB + working-set reserve "
-                f"{self.reserve_bytes / (1 << 30):.2f} GiB"
+                f"{self.reserve_bytes / (1 << 30):.2f} GiB + one prefill chunk's "
+                f"workspace {workspace / (1 << 30):.2f} GiB"
             )
 
     def _next_tick(self) -> int:
@@ -925,13 +1491,36 @@ class SerialSlotPool:
                 cache_nbytes(e.prompt_cache) for e in self.manager._exact_cache.values()
             )
 
+    def warm_class(self, entry) -> int:
+        """The eviction class of a warm entry (scope 5, C462)."""
+        if entry.parked:
+            return WARM_CLASS_PARKED
+        n = len(entry.token_ids)
+        for slot in self.slots:
+            state = slot.state
+            ids = state.token_ids or ()
+            if (
+                state.cache is not None
+                and state.serial_apc_hash == entry.extra_hash
+                and len(ids) >= n
+                and tuple(ids[:n]) == tuple(entry.token_ids)
+            ):
+                return WARM_CLASS_HOT_INTERIOR
+        return WARM_CLASS_INTERIOR
+
+    def eviction_order(self, items) -> list:
+        """``(key, entry)`` pairs in drop order: by class, then the store's
+        recency order (oldest first) within a class.  Caller holds the lock."""
+        return sorted(list(items), key=lambda item: self.warm_class(item[1]))
+
     def _drop_lru_warm(self, protect_keys=()) -> bool:
+        """Drop the first eligible warm entry in the class order (``evicted``)."""
         manager = self.manager
         with manager.lock:
             victim = next(
                 (
                     (key, entry)
-                    for key, entry in manager._exact_cache.items()
+                    for key, entry in self.eviction_order(manager._exact_cache.items())
                     if key not in protect_keys
                     and id(entry) not in manager._exact_leases
                 ),
@@ -1163,8 +1752,9 @@ class SerialSlotPool:
         """Make room for ``charge`` in the admission order (scope 5).
 
         Release the allocator cache; compact idle hot slots (LRU first) whose
-        net saving covers their cost; drop warm entries in LRU order (never
-        ``protect_keys`` or a leased entry).  A cancel between these committed
+        net saving covers their cost; drop warm entries by class, oldest first
+        within a class (``eviction_order``; never ``protect_keys`` or a leased
+        entry).  A cancel between these committed
         steps stops making room (the steps already taken stand).  Nothing is
         converted or dropped when even reclaiming every eligible slot and
         entry could not make the charge fit.
@@ -1189,12 +1779,13 @@ class SerialSlotPool:
 
         With windows (the served path) the allocator-cache limit is held at
         the working-set reserve until ``finish_request``: the windows' total-
-        resident bound uses the limit in force, and the threshold's reserve
-        is what admission keeps free for the allocator cache.
+        resident bound uses the limit in force, and every admission charges
+        that allowance as resident (the cache may fill it at any point).
         """
         self.windows = windows
         self.lease = None
         self._cancel_check = None
+        self._prefill_plan = None
         if windows is not None and self._saved_cache_limit is None:
             previous = int(mx.set_cache_limit(0))
             self._saved_cache_limit = previous
@@ -1204,6 +1795,7 @@ class SerialSlotPool:
         """End the request's scope: restore the allocator-cache limit."""
         self.windows = None
         self._cancel_check = None
+        self._prefill_plan = None
         previous, self._saved_cache_limit = self._saved_cache_limit, None
         if previous is not None:
             mx.set_cache_limit(previous)
@@ -1458,6 +2050,14 @@ class SerialSlotPool:
 
         Probing changes nothing; every committing step re-checks cancellation
         first, and room-making re-checks it between its committed steps.
+
+        Every route's charge (scope 5, C462) is its allocation (floor growth,
+        the chunk's KV, a conversion's destination and staging) plus the
+        prefill's chunk workspace at the request's context
+        (``prefill_workspace``); the allocator-cache allowance is charged by
+        ``fits``.  No room is reserved for the prefill's interior captures:
+        each is charged when it is made (``capture_charge``: the copy and
+        the remaining prefill), dropping warm entries then or skipped.
         """
         from . import apc as _apc
         from .apc_adapters import cache_memory_components
@@ -1470,10 +2070,15 @@ class SerialSlotPool:
         self._cancel_check = cancelled
         lease = SerialLease(tokens=list(tokens), extra_hash=extra_hash)
         self.lease = lease
+        total = len(tokens)
+        self._prefill_plan = (capacity, chunk_size, total)
         if self.windows is not None and self.windows.current_kind != "admission":
             self.windows.begin("admission")
         if is_cancelled():
             return None, 0
+
+        def workspace_from(boundary):
+            return self.prefill_workspace(total - boundary, total, chunk_size)
 
         def take_cold(reason):
             if is_cancelled():
@@ -1482,11 +2087,12 @@ class SerialSlotPool:
             if is_cancelled():
                 return None, 0
             required = (
-                memory.serial_bytes(None, 0, capacity, min(chunk_size, len(tokens)))
+                memory.serial_bytes(None, 0, capacity, min(chunk_size, total))
                 if memory.has_serial_layout()
                 else 0
             )
-            charge = max(required, self.floor_bytes)
+            workspace = workspace_from(0)
+            charge = max(required, self.floor_bytes) + workspace
             if not self.ensure_room(charge):
                 if is_cancelled():
                     return None, 0
@@ -1498,7 +2104,9 @@ class SerialSlotPool:
                     stage="known_layout",
                     required_bytes=charge,
                 )
-            admitted = manager.prepare_serial_cold(required)
+            admitted = manager.prepare_serial_cold(
+                required + workspace if required > 0 else 0
+            )
             if is_cancelled():
                 return None, 0
             if not admitted:
@@ -1507,7 +2115,7 @@ class SerialSlotPool:
                     raise _apc.APCColdCapacityError(
                         "Insufficient memory for serial prefill",
                         stage="known_layout",
-                        required_bytes=required,
+                        required_bytes=required + workspace,
                     )
                 raise _apc.APCAdmissionError("Insufficient memory for serial prefill")
             lease.slot = HotSlot(self.state_factory())
@@ -1519,12 +2127,12 @@ class SerialSlotPool:
             stage, required = cold_retry
             from .generate.dispatch import _check_serial_cold_replay
 
+            workspace = workspace_from(0)
             if stage == "known_layout":
                 required = max(
                     required,
-                    memory.serial_bytes(
-                        None, 0, capacity, min(chunk_size, len(tokens))
-                    ),
+                    memory.serial_bytes(None, 0, capacity, min(chunk_size, total))
+                    + workspace,
                 )
                 if not _check_serial_cold_replay(manager, required, request_id, stage):
                     report("rejected", 0, reason="pressure")
@@ -1533,7 +2141,7 @@ class SerialSlotPool:
                         stage=stage,
                         required_bytes=required,
                     )
-            elif not manager.serial_headroom(0):
+            elif not manager.serial_headroom(workspace):
                 report("rejected", 0, reason="pressure")
                 raise _apc.APCColdCapacityError(
                     "Insufficient memory for serial prefill",
@@ -1585,6 +2193,7 @@ class SerialSlotPool:
                     min(chunk_size, len(tokens) - boundary),
                     live=True,
                 )
+                need += workspace_from(boundary)
                 if not (
                     self.ensure_room(need, protect=(slot,))
                     and manager.serial_headroom(need)
@@ -1659,12 +2268,14 @@ class SerialSlotPool:
             floor = sum(c.footprint(capacity) for c in components)
             source = sum(c.source_bytes for c in components)
             stage = max((c.source_bytes for c in components), default=0)
-            workspace = sum(
+            chunk_kv = sum(
                 c.footprint(min(chunk_size, len(tokens) - warm.prefix_len))
                 for c in components
             )
-            charge = (floor - source + 2 * stage if parked else floor + stage) + (
-                workspace
+            charge = (
+                (floor - source + 2 * stage if parked else floor + stage)
+                + chunk_kv
+                + workspace_from(warm.prefix_len)
             )
             del entry, components
             # One admission plan (scope 5): release the allocator cache, make
@@ -1720,20 +2331,46 @@ class SerialSlotPool:
         leased = self.leased_slot
         return self.ensure_room(charge, protect=() if leased is None else (leased,))
 
-    def admit_decode(self, prompt_cache, offset: int, capacity: int, rows: int) -> int:
+    def admit_decode(
+        self,
+        prompt_cache,
+        offset: int,
+        capacity: int,
+        rows: int,
+        *,
+        verify_rows: Optional[int] = None,
+        drafter: bool = False,
+        budget: Optional[int] = None,
+    ) -> int:
         """Charge the decode / verify working set before decode starts (scope 5).
 
         ``rows`` is what one step stages (1 for plain decode, the verify block
         for speculative decoding, MTP included).  The charge comes from the same
         memory plan as the routing charges: any floor growth up to ``capacity``
-        plus the step's rows.  Room is made in the admission order; when it
-        cannot be, the request is refused before the allocation is made.
+        plus the step's rows, and the step's workspace at its context (C462:
+        the verify block's activations, attention and both heads' logits, and
+        for ``verify_rows > 1`` the states every gated-delta layer retains
+        until the block commits).  ``drafter`` (an MTP request) adds the
+        drafter's own cache: its growth to the request's reach (the last
+        prompt step + ``budget``, the resolved generation budget, + one
+        block; the capacity when ``budget`` is None), a growth's staging copy
+        and its prompt-step forward (``SerialDrafterCache``).
+        Room is made in the admission order; when it cannot be, the request is
+        refused before the allocation is made.
         """
         from . import apc as _apc
 
+        rows = max(1, int(rows))
         charge = self.manager.memory_plan.serial_bytes(
-            prompt_cache, offset, capacity, max(1, int(rows)), live=True
+            prompt_cache, offset, capacity, rows, live=True
         )
+        charge += self.step_workspace(
+            rows, int(offset) + rows, verify=True, verify_rows=verify_rows
+        )
+        if drafter and self.drafter is not None:
+            # The MTP drafter's own cache (outside the slot and the plan).
+            block = rows if verify_rows is None else verify_rows
+            charge += self.drafter.request_bytes(offset, capacity, block, budget)
         if not self.admit_working_set(charge):
             raise _apc.APCAdmissionError(
                 "Insufficient memory for the serial decode / verify working set"
@@ -1770,10 +2407,17 @@ __all__ = [
     "REASON_CODES",
     "SERIAL_CAPACITY_INPUTS",
     "SerialSlotPool",
+    "SerialDrafterCache",
+    "SerialStepWorkspace",
     "compact_layers",
     "convert_layers",
     "expand_layers",
     "measure_conversion",
     "process_peak_memory",
+    "missing_drafter_dimensions",
+    "missing_text_dimensions",
+    "recurrent_layer_count",
+    "serial_drafter_cache",
     "process_peak_memory_gb",
+    "serial_step_workspace",
 ]

@@ -308,6 +308,26 @@ def _serial_decode_rows(draft_model, draft_kind, draft_block_size) -> int:
     return block + 1
 
 
+# Fork (M87 s1, C462): the tokens one verify block feeds the target, which is
+# what each gated-delta layer's speculative transaction retains states for.
+def _serial_verify_rows(draft_model, draft_kind, draft_block_size) -> int:
+    """Tokens of one speculative verify block (1 without a drafter).
+
+    MTP verifies the bonus plus ``block - 1`` drafts (``draft_block`` returns
+    ``block_size - 1`` tokens; ``_mtp_next_block_size`` never exceeds the
+    larger of the configured and requested totals); other kinds are bounded
+    by ``block + 1``.
+    """
+    if draft_model is None:
+        return 1
+    config = getattr(draft_model, "config", None)
+    configured = int(getattr(config, "block_size", None) or draft_block_size or 1)
+    block = max(configured, int(draft_block_size or configured))
+    if draft_kind == "suffix":
+        block = max(block, int(getattr(draft_model, "max_draft", None) or 0))
+    return block if draft_kind == "mtp" else block + 1
+
+
 @on_generation_stream
 def generate_step(
     input_ids: mx.array,
@@ -1045,6 +1065,7 @@ def generate_step(
                 if speculating
                 else 1
             ),
+            max_tokens,  # the resolved generation budget (the drafter's reach)
         )
     if speculating:
         last_outputs = speculative_prefill.finish(last_outputs)

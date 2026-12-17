@@ -2130,6 +2130,39 @@ class ResponseGenerator:
                 )
             },
         )
+        # Scope 5 (C462): each step's workspace bound, from the model config,
+        # the served prefill step and the resolved layout / attention kernels.
+        step = getattr(self, "prefill_step_size", None)
+        workspace = _apc_serial.serial_step_workspace(
+            self.model,
+            capacity,
+            int(step) if step else get_prefill_step_size(),
+            kv_bits=getattr(self, "kv_bits", None),
+            kv_key_bits=getattr(self, "kv_key_bits", None),
+            kv_value_bits=getattr(self, "kv_value_bits", None),
+            kv_quant_scheme=getattr(self, "kv_quant_scheme", None),
+            tq4_mode=getattr(self, "tq4_attention", None),
+            attention_policy=getattr(self, "attention_policy", None),
+        )
+        if workspace is None:
+            # The served path never charges a zero workspace (C462).
+            missing = ", ".join(_apc_serial.missing_text_dimensions(self.model))
+            raise _apc_serial.APCSerialFeasibilityError(
+                "serial APC is requested but the step workspace bound cannot be "
+                f"derived: the model's text config lacks {missing}"
+            )
+        # The MTP drafter's own cache is outside the slot and the floor (C462).
+        draft_model = getattr(self, "draft_model", None)
+        draft_kind = getattr(self, "draft_kind", None)
+        drafter = _apc_serial.serial_drafter_cache(
+            draft_model, draft_kind, workspace.prefill_step
+        )
+        lacking = _apc_serial.missing_drafter_dimensions(draft_model, draft_kind)
+        if lacking:
+            raise _apc_serial.APCSerialFeasibilityError(
+                "serial APC is requested but the MTP drafter's cache bound cannot "
+                f"be derived: the drafter's text config lacks {', '.join(lacking)}"
+            )
         pool = _apc_serial.SerialSlotPool(
             manager,
             max_hot=inputs.max_hot,
@@ -2137,6 +2170,8 @@ class ResponseGenerator:
             state_factory=_new_prompt_cache_state,
             baseline_bytes=baseline,
             floor_bytes=floor,
+            workspace=workspace,
+            drafter=drafter,
         )
         try:
             pool.check_feasible()
@@ -2146,6 +2181,8 @@ class ResponseGenerator:
         print(
             f"SABLE_APC serial_pool max_hot={pool.max_hot} limit_bytes={limit} "
             f"baseline_bytes={baseline} floor_bytes={floor} "
+            f"step_workspace_bytes={pool.load_workspace_bytes} "
+            f"drafter_token_bytes={0 if drafter is None else drafter.token_bytes} "
             f"warm_budget_bytes={pool.warm_budget}",
             file=sys.stderr,
             flush=True,
