@@ -13,6 +13,7 @@ from ..generate import DEFAULT_REPETITION_CONTEXT_SIZE
 from ..generate.common import resolve_sampling_defaults
 from ..prompt_utils import (  # Fork: THINKING_FORMATS registry for the assistant-thinking strip
     THINKING_FORMATS,
+    detect_thinking_format,
     extract_text_from_content,
     normalize_image_content,
 )
@@ -61,27 +62,66 @@ def validate_chat_context_management(value: Any):
     return _context_management_adapter().validate_python(value)
 
 
-def _strip_assistant_thinking(content: str) -> str:
-    # Fork: moved from server/openai.py at the v0.7.6 sync (one normalizer path).
-    """Remove reasoning blocks from a prior assistant message's content.
+def model_thinking_formats(processor) -> Optional[Tuple[Any, ...]]:
+    # Fork (C461 fix round 2): the thinking markers of THIS model's template.
+    """The THINKING_FORMATS families the model's chat template itself uses.
 
-    Strips complete ``opener...closer`` blocks for every family in
-    THINKING_FORMATS, plus stray closer-only blocks (the prefilled-opener
-    case where the model emitted only the closer in its reply).
+    ``(family,)`` when the template contains one of the registry's openers,
+    ``()`` when it has a template but no thinking markers (nothing to strip),
+    ``None`` when no template is available (the caller then falls back to the
+    registry families).
     """
-    for fmt in THINKING_FORMATS:
+    for owner in (processor, getattr(processor, "tokenizer", None)):
+        template = getattr(owner, "chat_template", None)
+        if isinstance(template, dict):
+            template = template.get("default") or next(
+                (t for t in template.values() if isinstance(t, str)), None
+            )
+        if isinstance(template, str) and template:
+            fmt = detect_thinking_format(template)
+            return (fmt,) if fmt is not None else ()
+    return None
+
+
+def _strip_assistant_thinking(content: str, formats=None) -> str:
+    # Fork: moved from server/openai.py at the v0.7.6 sync (one normalizer path).
+    # Fork (C461): only reasoning the server can identify -- a LEADING
+    # ``opener...closer`` block of the MODEL'S OWN thinking family (``formats``,
+    # from model_thinking_formats) -- is removed. Blocks elsewhere, a closer
+    # without an opener, and other families' spellings are visible text the
+    # client sent (``Print </think> exactly.`` used to reach the model as
+    # ``exactly.``, ``Print <channel|> exactly.`` too on V); the separate
+    # reasoning field is the template's business.
+    """Remove a leading reasoning block from a prior assistant message's content.
+
+    A block is recognised for the families in ``formats`` (the model's own,
+    see :func:`model_thinking_formats`; ``None``: every family in
+    THINKING_FORMATS, for callers without a template): the content, after
+    leading whitespace, starts with one of the family's openers and a closer of
+    the same family follows. Trailing newlines after the closer go with it.
+    Anything else is left as written.
+    """
+    body = content.lstrip()
+    for fmt in THINKING_FORMATS if formats is None else formats:
         for op in fmt.openers:
-            for cl in fmt.closers:
-                pattern = re.escape(op) + r".*?" + re.escape(cl) + r"\n*"
-                content = re.sub(pattern, "", content, flags=re.DOTALL)
-    for fmt in THINKING_FORMATS:
-        for cl in fmt.closers:
-            if cl in content and not any(op in content for op in fmt.openers):
-                content = content.split(cl, 1)[1]
+            if not body.startswith(op):
+                continue
+            closers = [
+                (idx, cl) for cl in fmt.closers if (idx := body.find(cl, len(op))) >= 0
+            ]
+            if not closers:
+                continue
+            idx, cl = min(closers)
+            body = re.sub(r"^\n*", "", body[idx + len(cl) :])
+            return body.strip()
     return content.strip()
 
 
-def _chat_message_to_prompt(message):
+def _chat_message_to_prompt(message, *, strip=None):
+    # Fork (C461 fix round 2): ``strip`` is the assistant-thinking strip to apply
+    # (a callable; default: the registry-wide one, for callers without a
+    # template; False: none -- the chat endpoint strips once the model, and so
+    # its thinking family, is known). Passed explicitly, never patched in.
     content = message.get("content")
     if isinstance(content, list):
         content = (
@@ -92,8 +132,10 @@ def _chat_message_to_prompt(message):
     # Fork: strip thinking blocks from prior assistant turns (token bloat across
     # multi-turn chats). Done here so the endpoint and compaction's renderer share
     # one path; pinned by tests/test_chat_request_contracts.py.
-    if message["role"] == "assistant" and isinstance(content, str):
-        content = _strip_assistant_thinking(content)
+    if strip is None:
+        strip = _strip_assistant_thinking
+    if strip and message["role"] == "assistant" and isinstance(content, str):
+        content = strip(content)
     msg = {"role": message["role"], "content": content}
     # Preserve tool-calling metadata.
     # Ensure arguments are dicts (not JSON strings) for Jinja templates
@@ -122,6 +164,45 @@ def _chat_message_to_prompt(message):
         msg["reasoning"] = message.get("reasoning_content")
 
     return msg
+
+
+def assistant_thinking_stripped_view(messages):
+    # Fork (C461 fix round 4): the pre-load input check's view.
+    """``messages`` with each assistant string content passed through the
+    family-agnostic leading-block strip (every registry family), as new dicts;
+    ``messages`` is not changed. Needs no model: the chat endpoint decides its
+    effective-input rejection on this before loading anything."""
+    out = []
+    for message in messages or []:
+        if (
+            isinstance(message, dict)
+            and message.get("role") == "assistant"
+            and isinstance(message.get("content"), str)
+        ):
+            message = {
+                **message,
+                "content": _strip_assistant_thinking(message["content"]),
+            }
+        out.append(message)
+    return out
+
+
+def strip_prior_assistant_thinking(message_lists, formats) -> None:
+    # Fork (C461 fix round 2): the chat endpoint's deferred strip.
+    """Apply the model's thinking strip to every assistant message (string
+    content) in ``message_lists``, in place, once per message object."""
+    seen = set()
+    for messages in message_lists:
+        for message in messages or []:
+            if id(message) in seen or not isinstance(message, dict):
+                continue
+            seen.add(id(message))
+            if message.get("role") == "assistant" and isinstance(
+                message.get("content"), str
+            ):
+                message["content"] = _strip_assistant_thinking(
+                    message["content"], formats
+                )
 
 
 def _normalize_instruction_messages(

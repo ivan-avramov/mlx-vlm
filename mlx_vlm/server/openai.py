@@ -31,9 +31,12 @@ from ..generate.edit_image import edit_image
 from ..generate.image import ImageGenerationRequest as CoreImageGenerationRequest
 from ..generate.image import generate_image, parse_size
 from ..generate.video import resolve_video_inputs
+from ..prompt_provenance import (  # Fork (C461): shared encoder, provenance-aware scans
+    encode_prompt_ids,
+    trusted_view,
+)
 from ..prompt_utils import (  # Fork: THINKING_FORMATS / detect_thinking_format / get_cache_alignment_kwargs are fork-only (1c3f1e50)
     THINKING_FORMATS,
-    _encode_retrying_on_borrow_error,
     apply_chat_template,
     detect_thinking_format,
     get_cache_alignment_kwargs,
@@ -60,7 +63,10 @@ from .request_normalization import (  # Fork: _strip_assistant_thinking lives he
     _chat_message_to_prompt,
     _normalize_instruction_messages,
     _strip_assistant_thinking,
+    assistant_thinking_stripped_view,
     chat_compaction_enabled,
+    model_thinking_formats,
+    strip_prior_assistant_thinking,
     validate_chat_context_management,
 )
 from .responses_state import (  # Fork: _CONTENT_MARKERS is fork-only (08723a3f's marker-set union); Fork: _step_thinking_state is fork-only — the positional opener scan that supersedes upstream's ThinkingStreamState.feed on the streaming chat path when the model ships no parse_response template
@@ -388,6 +394,8 @@ def _is_prompt_inside_thinking(
     """
     if not isinstance(formatted_prompt, str):
         return False
+    # Fork (C461): decided by the template's markers; quoted ones are masked.
+    formatted_prompt = trusted_view(formatted_prompt)
     markers = ThinkingStreamState._build_open_close_markers(
         thinking_start_token, thinking_end_token
     )
@@ -494,7 +502,8 @@ def _resolve_streaming_thinking_format(
          so output-emitted tags from a model whose prompt lacked a marker
          are still split out of visible content.
     """
-    fmt = detect_thinking_format(formatted_prompt)
+    # Fork (C461): a quoted opener of another family does not pick the format.
+    fmt = detect_thinking_format(trusted_view(formatted_prompt))
     if fmt is not None:
         return fmt
     return _union_thinking_format(thinking_start_token, thinking_end_token)
@@ -506,9 +515,14 @@ def _next_rendering_ids(
     """Fork (M48): token ids of the NEXT request's rendering of this conversation with
     the assistant turn ``content`` echoed and a dummy user turn appended, plus the
     longest common token prefix with the live prompt ids and the offset where the
-    dummy user turn starts. None when the rendering is unusable."""
+    dummy user turn starts. None when the rendering is unusable.
+
+    Fork (C461): encoded by the served prompt path's shared encoder
+    (``prompt_provenance.encode_prompt_ids``) so quoted special-token spellings
+    in the history are text here exactly as in the served ids, and the dummy
+    turn is located on the template's own marker (provenance-aware anchor)."""
     from ..generate.common import _compute_anchor_before_latest_user_offset
-    from ..prompt_utils import _encode_retrying_on_borrow_error
+    from ..prompt_provenance import encode_prompt_ids
 
     next_messages = list(messages) + [
         {"role": "assistant", "content": content},
@@ -517,7 +531,7 @@ def _next_rendering_ids(
     rendered = render(next_messages, add_generation_prompt=True, **template_kwargs)
     if not isinstance(rendered, str):
         return None
-    ids = _encode_retrying_on_borrow_error(tokenizer, rendered)
+    ids = encode_prompt_ids(tokenizer, rendered)
     k = 0
     n = min(len(ids), len(prompt_ids))
     while k < n and ids[k] == prompt_ids[k]:
@@ -547,6 +561,9 @@ def _retention_boundary(*, prompt_ids, messages, tokenizer, render, template_kwa
     return k if k > 0 else None
 
 
+_SPLIT_HERE = object()  # Fork (C461 fix round 2): no visible content supplied
+
+
 def _canonical_assistant_suffix(
     *,
     answer_text: str,
@@ -562,6 +579,8 @@ def _canonical_assistant_suffix(
     processor=None,
     prompt="",
     starts_in_thinking=False,
+    visible_content=_SPLIT_HERE,
+    thinking_formats=None,
 ):
     """Fork (M48): token ids of the template's HISTORY rendering of the assistant
     turn just generated, FROM the retention boundary — the bytes the client will
@@ -576,20 +595,36 @@ def _canonical_assistant_suffix(
     Thinking is stripped (clients echo ``content``); tool-call turns are not
     predicted (their echoed JSON serialisation is client-specific); empty content
     is not cached.
+
+    Fork (C461 fix round 2, Sol 4): ``visible_content`` is the content the
+    response actually delivered (the endpoint passes the parse of its own
+    response mode, so the replay is the client's echo); without it the turn is
+    split here as before. ``thinking_formats`` is the model's own thinking
+    family for the request normaliser's strip.
     """
     if tool_calls_present:
         return None
-    splitter = _split_thinking or _default_split_thinking
-    _reasoning, content = splitter(
-        answer_text,
-        thinking_start_token,
-        thinking_end_token,
-        starts_in_thinking,
-        processor,
-        prompt=prompt,
-    )
+    if visible_content is _SPLIT_HERE:
+        splitter = _split_thinking or _default_split_thinking
+        _reasoning, content = splitter(
+            answer_text,
+            thinking_start_token,
+            thinking_end_token,
+            starts_in_thinking,
+            processor,
+            prompt=prompt,
+        )
+    else:
+        content = visible_content
     content = (content or "").strip("\n")
     if not content.strip():
+        return None
+    # Fork (C461): the client's echo of this content passes the request
+    # normaliser's thinking strip on the next request; the replay follows the
+    # same rule (only a leading reasoning block of the model's own family goes,
+    # never text after a quoted closer).
+    content = _strip_assistant_thinking(content, thinking_formats)
+    if not content:
         return None
     r = _next_rendering_ids(
         content=content,
@@ -607,6 +642,77 @@ def _canonical_assistant_suffix(
     if end is None or end <= boundary or end > len(ids):
         return None
     return [int(t) for t in ids[boundary:end]]
+
+
+def _chat_visible_content(full_text, processor, formatted_prompt, gen_args):
+    # Fork (C461 fix round 2, Sol 4): the non-streaming chat response's split,
+    # shared with retention so the replayed turn is the one the client receives.
+    """``(template_response, reasoning, content)`` of a non-streaming chat reply."""
+    template_response = _parse_response_template(
+        full_text, processor, prompt=formatted_prompt
+    )
+    if template_response is not None:
+        return template_response, template_response[0], template_response[1]
+    split = _split_thinking
+    if split is None:
+        from .responses_state import _split_thinking as split
+    reasoning, content = split(
+        full_text,
+        gen_args.thinking_start_token,
+        gen_args.thinking_end_token,
+        prompt_has_open_thinking(
+            formatted_prompt,
+            gen_args.enable_thinking,
+            gen_args.thinking_start_token,
+            gen_args.thinking_end_token,
+        ),
+        prompt=formatted_prompt,
+        allow_reopen=True,  # Fork: match the streaming delimiter fallback.
+    )
+    return None, reasoning, content
+
+
+def _chat_streamed_content(
+    full_text,
+    processor,
+    formatted_prompt,
+    gen_args,
+    thinking_format,
+    in_thinking,
+    *,
+    generator_backend=True,
+    tool_module=None,
+):
+    # Fork (C461 fix round 2, Sol 4): what the streaming chat loop of the backend
+    # that serves the request emits as delta.content for ``full_text``: the
+    # ResponseGenerator loop (``_step_thinking_state`` unless the model ships a
+    # response template) or the stream_generate fallback (the response stream
+    # state with ``allow_reopen``), then the tool-markup filter and the tail flush.
+    """The visible content a streaming chat client accumulates."""
+    state = make_response_stream_state(
+        processor,
+        prompt_has_open_thinking(
+            formatted_prompt,
+            gen_args.enable_thinking,
+            gen_args.thinking_start_token,
+            gen_args.thinking_end_token,
+        ),
+        gen_args.thinking_start_token,
+        gen_args.thinking_end_token,
+        prompt=formatted_prompt,
+        **({} if generator_backend else {"allow_reopen": True}),
+    )
+    tool_state = ToolCallStreamState(
+        tool_module.tool_call_start if tool_module else None,
+        tool_module.tool_call_end if tool_module else None,
+    )
+    if generator_backend and not isinstance(state, ResponseTemplateStreamState):
+        content = _step_thinking_state(full_text, in_thinking, "", thinking_format)[3]
+    else:
+        content = state.feed(full_text, last=True).content
+    content = tool_state.feed(content, last=True) or ""
+    _, tail = finish_content_streams(state, tool_state)
+    return content + (tail or "")
 
 
 def _default_split_thinking(
@@ -634,8 +740,10 @@ def _is_template_thinking_asymmetric(formatted_prompt: str) -> bool:
     assistant message back. The simplest correct heuristic is "if a thinking
     format is in play, assume the client will strip" — true of every commonly
     deployed thinking-aware UI.
+
+    Fork (C461): only the template's own markers count (quoted ones masked).
     """
-    return detect_thinking_format(formatted_prompt) is not None
+    return detect_thinking_format(trusted_view(formatted_prompt)) is not None
 
 
 def _adapter_path_or_inherit(request):
@@ -2176,6 +2284,13 @@ async def responses_endpoint(request: Request):
                             finish_reason=finish_reason,
                         )
                     )
+                    # Fork (C461 fix round 4): the parsers were seeded with the
+                    # continued client text masked; what is stored, retrieved and
+                    # chained carries the client's own text.
+                    _continued = continuation.ACTIVE.get()
+                    if _continued is not None:
+                        _continued.restore_output(output_items)
+                        clean_text = _continued.restore_text("content", clean_text)
                     pending = tool_delta_state.incomplete_call
                     if pending and pending["id"] in function_item_ids:
                         output_items.append(
@@ -2740,8 +2855,12 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             video = _extract_video_reference(item)
                             if video:
                                 videos.append(video)
+            # Fork (C461 fix round 2): the assistant-thinking strip runs once the
+            # model -- and so its own thinking markers -- is known (below).
             processed_messages.append(
-                _chat_message_to_prompt(message.model_dump(exclude_none=True))
+                _chat_message_to_prompt(
+                    message.model_dump(exclude_none=True), strip=False
+                )
             )
 
         stable_messages = compaction.with_transient_context(
@@ -2753,7 +2872,14 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         )
 
         _normalize_instruction_messages(processed_messages)
-        _ensure_effective_input(processed_messages, images=images, audio=audio)
+        # Fork (C461 fix round 4): decided before any model load, as 4cd6fd40
+        # did, on the content 4cd6fd40's family-agnostic leading-block strip
+        # would leave. The model-aware strip below governs rendering only.
+        _ensure_effective_input(
+            assistant_thinking_stripped_view(processed_messages),
+            images=images,
+            audio=audio,
+        )
 
         processed_messages, tools, tool_choice = _prepare_chat_tool_choice(
             processed_messages,
@@ -2763,6 +2889,10 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
 
         model, processor, config = await asyncio.to_thread(
             get_cached_model, request.model, adapter_path
+        )
+        # Fork (C461 fix round 2): only reasoning this model's template marks.
+        strip_prior_assistant_thinking(
+            [processed_messages, stable_messages], model_thinking_formats(processor)
         )
 
         video_resolution = resolve_video_inputs(
@@ -2944,9 +3074,9 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     **kw,
                 )
                 try:
-                    _prompt_ids = _encode_retrying_on_borrow_error(
-                        _tk, formatted_prompt
-                    )
+                    # Fork (C461): the served encoding (shared encoder), not a
+                    # second whole-string tokenization of the render.
+                    _prompt_ids = encode_prompt_ids(_tk, formatted_prompt)
                     _boundary = _retention_boundary(
                         prompt_ids=_prompt_ids,
                         messages=_msgs,
@@ -2963,6 +3093,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     _boundary = None
 
                 if _boundary is not None:
+                    _generator_backend = runtime.response_generator is not None
 
                     def _canonical_suffix_fn(
                         answer_text, prompt_ids, _tk=_tk, _b=_boundary
@@ -2970,6 +3101,24 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         calls_present = False
                         if tool_module is not None:
                             calls_present = bool(parse_tools(answer_text).calls)
+                        # Fork (C461 fix round 2, Sol 4): replay the content THIS
+                        # response delivers (its own mode's parse), i.e. what the
+                        # client echoes on the next request.
+                        if request.stream:
+                            visible = _chat_streamed_content(
+                                answer_text,
+                                processor,
+                                formatted_prompt,
+                                gen_args,
+                                thinking_format,
+                                thinking_prefilled,
+                                generator_backend=_generator_backend,
+                                tool_module=tool_module,
+                            )
+                        else:
+                            visible = _chat_visible_content(
+                                answer_text, processor, formatted_prompt, gen_args
+                            )[2]
                         return _canonical_assistant_suffix(
                             answer_text=answer_text,
                             prompt_ids=prompt_ids,
@@ -2984,6 +3133,8 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             processor=processor,
                             prompt=formatted_prompt,
                             starts_in_thinking=thinking_prefilled,
+                            visible_content=visible,
+                            thinking_formats=model_thinking_formats(processor),
                         )
 
                     session_retention = SessionRetention(
@@ -3722,25 +3873,10 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 mx.clear_cache()
                 gc.collect()
 
-                template_response = _parse_response_template(
-                    full_text, processor, prompt=formatted_prompt
+                # Fork (C461 fix round 2): one split, shared with retention.
+                template_response, reasoning, content = _chat_visible_content(
+                    full_text, processor, formatted_prompt, gen_args
                 )
-                if template_response is not None:
-                    reasoning, content = template_response
-                else:
-                    reasoning, content = _split_thinking(
-                        full_text,
-                        gen_args.thinking_start_token,
-                        gen_args.thinking_end_token,
-                        prompt_has_open_thinking(
-                            formatted_prompt,
-                            gen_args.enable_thinking,
-                            gen_args.thinking_start_token,
-                            gen_args.thinking_end_token,
-                        ),
-                        prompt=formatted_prompt,
-                        allow_reopen=True,  # Fork: match the streaming delimiter fallback.
-                    )
 
                 # Count raw generated tokens minus thinking tag tokens (clamped,
                 # like the streaming sibling and both Anthropic sites)

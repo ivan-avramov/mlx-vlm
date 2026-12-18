@@ -21,6 +21,7 @@ from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse, Response
 
 from .. import apc as _apc
+from .. import prompt_provenance as _prompt_provenance  # Fork (C461): profile state
 from ..generate.edit_image import load_image_edit_model
 from ..generate.image import is_image_generation_model, load_image_generation_model
 from ..generate.image_defaults import ImageSamplingDefaults, resolve_image_defaults
@@ -1311,6 +1312,11 @@ def _get_cached_model(
         "model_kind": "text_generation",
         "response_generator": response_generator,
         "apc_manager": runtime.apc_manager,
+        # Fork (C461 fix round 2, Sol 1): the quoted-token profile state, checked
+        # once here (an audited model that misses logs an ERROR) and on /health.
+        "prompt_profile": _prompt_provenance.check_profile_at_load(
+            model_path, processor
+        ),
     }
     registry.set(cache_group, cache)
     runtime.response_generator = response_generator
@@ -1636,6 +1642,23 @@ async def managed_worker_ready(request: Request):
     return Response(status_code=204, headers={"X-MLX-Worker-Launch": launch_id})
 
 
+def _prompt_profile_states() -> dict:
+    # Fork (C461 fix round 2, Sol 1): /health's per-model profile state.
+    """``{model_path: {"state", "profile", "mismatch"}}`` for loaded text models."""
+    out = {}
+    for _, cache in _model_cache_registry().items():
+        model_path = cache.get("model_path")
+        kind = cache.get("model_kind", "text_generation")
+        if not model_path or kind != "text_generation":
+            continue
+        out[str(model_path)] = cache.get("prompt_profile") or {
+            "state": "none",
+            "profile": None,
+            "mismatch": [],
+        }
+    return out
+
+
 @app.get("/health")
 async def health_check(request: Request):
     """
@@ -1658,6 +1681,10 @@ async def health_check(request: Request):
         "loaded_tool_parser": snapshot["loaded_tool_parser"],
         "continuous_batching_enabled": snapshot["continuous_batching_enabled"],
         "apc_enabled": snapshot["apc"]["enabled"],
+        # Fork (C461 fix round 2, Sol 1): per loaded text model, whether quoted
+        # special tokens are protected: audited / missing (an audited profile
+        # did not match; the ERROR at load names the parts) / none.
+        "prompt_profiles": _prompt_profile_states(),
     }
     from .runtime import runtime as server_runtime
 

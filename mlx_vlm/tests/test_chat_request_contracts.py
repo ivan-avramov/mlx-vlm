@@ -36,6 +36,16 @@ except ImportError:  # pre-sync tree: no compaction module at all
 
 FIXTURE = Path(__file__).parent / "fixtures" / "chat_prompt_identity_664c2ead.json"
 CASES = json.loads(FIXTURE.read_text())["cases"]
+# C461 scope 1: the normaliser strips only identifiable reasoning (a leading
+# thinking block or the separate field), never text before or after a bare
+# closer. The fixture keeps 664c2ead's record; these cases changed on purpose.
+C461_CHANGED_MESSAGES = {
+    "closer_only_think": [
+        {"content": "x", "role": "user"},
+        {"content": "thought text</think>\n\nanswer", "role": "assistant"},
+        {"content": "y", "role": "user"},
+    ],
+}
 LIMIT = 262144
 MAX_TOKENS = 102400  # deployed max_tokens; limit - MAX_TOKENS = 159744
 
@@ -106,7 +116,7 @@ def test_chat_messages_match_pre_sync_golden(client, name, stream):
     expected = case["expected"]
     assert len(templ.call_args_list) == expected["calls"]
     call = templ.call_args_list[0]
-    assert call.args[2] == expected["messages"]
+    assert call.args[2] == C461_CHANGED_MESSAGES.get(name, expected["messages"])
     assert call.kwargs.get("num_images") == expected["num_images"]
     assert call.kwargs.get("tools") == expected["tools"]
 
@@ -121,7 +131,11 @@ def test_chat_message_to_prompt_owns_the_assistant_thinking_strip():
         "role": "assistant",
         "content": "A",
     }
-    assert to_prompt({"role": "assistant", "content": "x</think>B"})["content"] == "B"
+    # C461 scope 1: a closer without an opener is visible text, never a strip
+    # point (this used to assert "B", i.e. the text before a quoted closer lost).
+    assert to_prompt({"role": "assistant", "content": "x</think>B"})["content"] == (
+        "x</think>B"
+    )
     # user and tool content are never stripped
     assert to_prompt({"role": "user", "content": "<think>u</think>"})["content"] == (
         "<think>u</think>"

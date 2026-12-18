@@ -1,0 +1,5662 @@
+{
+ "anthropic/assistant_content": {
+  "len": 1586,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1135
+   ],
+   [
+    1163,
+    1183
+   ],
+   [
+    1235,
+    1266
+   ],
+   [
+    1290,
+    1301
+   ],
+   [
+    1314,
+    1320
+   ],
+   [
+    1322,
+    1329
+   ],
+   [
+    1354,
+    1357
+   ],
+   [
+    1359,
+    1375
+   ],
+   [
+    1457,
+    1469
+   ],
+   [
+    1514,
+    1534
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "7248a2fa37d5e72718259c8dcc2b180328da81dac68f9a31ebdc503c661fd4ad",
+  "type": "RenderedPrompt"
+ },
+ "anthropic/schema_description": {
+  "len": 1586,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    296
+   ],
+   [
+    1124,
+    1146
+   ],
+   [
+    1174,
+    1194
+   ],
+   [
+    1246,
+    1266
+   ],
+   [
+    1290,
+    1301
+   ],
+   [
+    1314,
+    1320
+   ],
+   [
+    1322,
+    1329
+   ],
+   [
+    1354,
+    1357
+   ],
+   [
+    1359,
+    1375
+   ],
+   [
+    1457,
+    1469
+   ],
+   [
+    1514,
+    1534
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "a1f6707bc598ebf16f6c35e2987c7d22f13b79667f5bd0679568714ccb25583c",
+  "type": "RenderedPrompt"
+ },
+ "anthropic/schema_key": {
+  "len": 1586,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    296
+   ],
+   [
+    1124,
+    1146
+   ],
+   [
+    1174,
+    1194
+   ],
+   [
+    1246,
+    1266
+   ],
+   [
+    1290,
+    1301
+   ],
+   [
+    1314,
+    1320
+   ],
+   [
+    1322,
+    1329
+   ],
+   [
+    1354,
+    1357
+   ],
+   [
+    1359,
+    1375
+   ],
+   [
+    1457,
+    1469
+   ],
+   [
+    1514,
+    1534
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "799c5dfe8cfc18bfd9ab319c5a001364cade9846df001f17a2455efae6a7c1f3",
+  "type": "RenderedPrompt"
+ },
+ "anthropic/schema_name": {
+  "len": 1586,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    296
+   ],
+   [
+    1124,
+    1146
+   ],
+   [
+    1174,
+    1194
+   ],
+   [
+    1246,
+    1266
+   ],
+   [
+    1290,
+    1301
+   ],
+   [
+    1314,
+    1320
+   ],
+   [
+    1322,
+    1329
+   ],
+   [
+    1354,
+    1357
+   ],
+   [
+    1359,
+    1375
+   ],
+   [
+    1457,
+    1469
+   ],
+   [
+    1514,
+    1534
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "4c9b02ab5876d87e51d325860656df80f5fd3f32e3fc505891a9689fe099ef99",
+  "type": "RenderedPrompt"
+ },
+ "anthropic/system": {
+  "len": 1586,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1146
+   ],
+   [
+    1174,
+    1194
+   ],
+   [
+    1246,
+    1266
+   ],
+   [
+    1290,
+    1301
+   ],
+   [
+    1314,
+    1320
+   ],
+   [
+    1322,
+    1329
+   ],
+   [
+    1354,
+    1357
+   ],
+   [
+    1359,
+    1375
+   ],
+   [
+    1457,
+    1469
+   ],
+   [
+    1514,
+    1534
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "1ea7cbbb7ccb3285fe1b09a66020805103e6e1c59e277f7fc8955c6583dc7bdd",
+  "type": "RenderedPrompt"
+ },
+ "anthropic/tool_call_json_value": {
+  "len": 1586,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1135
+   ],
+   [
+    1163,
+    1183
+   ],
+   [
+    1235,
+    1255
+   ],
+   [
+    1279,
+    1290
+   ],
+   [
+    1303,
+    1309
+   ],
+   [
+    1311,
+    1318
+   ],
+   [
+    1343,
+    1346
+   ],
+   [
+    1348,
+    1375
+   ],
+   [
+    1457,
+    1469
+   ],
+   [
+    1514,
+    1534
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "a28dc0e3f3857dfbd258e8b78e841c9df83d805b37c6100978cf22039647032e",
+  "type": "RenderedPrompt"
+ },
+ "anthropic/tool_call_key": {
+  "len": 1586,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1135
+   ],
+   [
+    1163,
+    1183
+   ],
+   [
+    1235,
+    1255
+   ],
+   [
+    1279,
+    1290
+   ],
+   [
+    1303,
+    1320
+   ],
+   [
+    1322,
+    1329
+   ],
+   [
+    1354,
+    1357
+   ],
+   [
+    1359,
+    1375
+   ],
+   [
+    1457,
+    1469
+   ],
+   [
+    1514,
+    1534
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "06d1b3496e8fabc9ceacd13cf64149cb91015bc452021f530a61d484df629d4c",
+  "type": "RenderedPrompt"
+ },
+ "anthropic/tool_call_name": {
+  "len": 1586,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1135
+   ],
+   [
+    1163,
+    1183
+   ],
+   [
+    1235,
+    1255
+   ],
+   [
+    1279,
+    1301
+   ],
+   [
+    1314,
+    1320
+   ],
+   [
+    1322,
+    1329
+   ],
+   [
+    1354,
+    1357
+   ],
+   [
+    1359,
+    1375
+   ],
+   [
+    1457,
+    1469
+   ],
+   [
+    1514,
+    1534
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "74d2fda019f5a59a7e792cc68627e87bb719e2c8e8cf34d4029b36ad7eecc46e",
+  "type": "RenderedPrompt"
+ },
+ "anthropic/tool_call_value": {
+  "len": 1586,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1135
+   ],
+   [
+    1163,
+    1183
+   ],
+   [
+    1235,
+    1255
+   ],
+   [
+    1279,
+    1290
+   ],
+   [
+    1303,
+    1309
+   ],
+   [
+    1311,
+    1329
+   ],
+   [
+    1354,
+    1357
+   ],
+   [
+    1359,
+    1375
+   ],
+   [
+    1457,
+    1469
+   ],
+   [
+    1514,
+    1534
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "b1f9745ab666808a5d6c5a42dc1160071217c23b5a7cf000bb4092ce737d9c0d",
+  "type": "RenderedPrompt"
+ },
+ "anthropic/tool_result": {
+  "len": 1586,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1135
+   ],
+   [
+    1163,
+    1183
+   ],
+   [
+    1235,
+    1255
+   ],
+   [
+    1279,
+    1290
+   ],
+   [
+    1303,
+    1309
+   ],
+   [
+    1311,
+    1318
+   ],
+   [
+    1343,
+    1346
+   ],
+   [
+    1348,
+    1364
+   ],
+   [
+    1446,
+    1469
+   ],
+   [
+    1514,
+    1534
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "1cf4ee82e1beae250cc4564137b352618faea3b79b2e1868954d7d05804c2896",
+  "type": "RenderedPrompt"
+ },
+ "anthropic/user": {
+  "len": 1586,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1135
+   ],
+   [
+    1163,
+    1183
+   ],
+   [
+    1235,
+    1255
+   ],
+   [
+    1279,
+    1290
+   ],
+   [
+    1303,
+    1309
+   ],
+   [
+    1311,
+    1318
+   ],
+   [
+    1343,
+    1346
+   ],
+   [
+    1348,
+    1364
+   ],
+   [
+    1446,
+    1458
+   ],
+   [
+    1503,
+    1534
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "ba17421f70860665d4d32ac30d0104fa37de18baad2a0c500b24a55d050eb37b",
+  "type": "RenderedPrompt"
+ },
+ "anthropic/user_first": {
+  "len": 1586,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1135
+   ],
+   [
+    1163,
+    1194
+   ],
+   [
+    1246,
+    1266
+   ],
+   [
+    1290,
+    1301
+   ],
+   [
+    1314,
+    1320
+   ],
+   [
+    1322,
+    1329
+   ],
+   [
+    1354,
+    1357
+   ],
+   [
+    1359,
+    1375
+   ],
+   [
+    1457,
+    1469
+   ],
+   [
+    1514,
+    1534
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "e73a825d7e5e32f989a34dbc516cbb3ce1be704a4c8a2bd7774accc8d15f14e6",
+  "type": "RenderedPrompt"
+ },
+ "clean/agentic_no_tools_schema/default": {
+  "len": 491,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    41
+   ],
+   [
+    69,
+    89
+   ],
+   [
+    130,
+    140
+   ],
+   [
+    151,
+    171
+   ],
+   [
+    195,
+    206
+   ],
+   [
+    219,
+    225
+   ],
+   [
+    227,
+    234
+   ],
+   [
+    259,
+    262
+   ],
+   [
+    264,
+    280
+   ],
+   [
+    362,
+    374
+   ],
+   [
+    419,
+    439
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "55a64a1aca77047806041464457fd3ea5252914ca814c50baf15ec093e2e1d65",
+  "type": "RenderedPrompt"
+ },
+ "clean/agentic_no_tools_schema/thinking_off": {
+  "len": 491,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    41
+   ],
+   [
+    69,
+    89
+   ],
+   [
+    130,
+    140
+   ],
+   [
+    151,
+    171
+   ],
+   [
+    195,
+    206
+   ],
+   [
+    219,
+    225
+   ],
+   [
+    227,
+    234
+   ],
+   [
+    259,
+    262
+   ],
+   [
+    264,
+    280
+   ],
+   [
+    362,
+    374
+   ],
+   [
+    419,
+    439
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "55a64a1aca77047806041464457fd3ea5252914ca814c50baf15ec093e2e1d65",
+  "type": "RenderedPrompt"
+ },
+ "clean/agentic_no_tools_schema/thinking_on": {
+  "len": 689,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    228,
+    250
+   ],
+   [
+    278,
+    298
+   ],
+   [
+    339,
+    349
+   ],
+   [
+    360,
+    380
+   ],
+   [
+    404,
+    415
+   ],
+   [
+    428,
+    434
+   ],
+   [
+    436,
+    443
+   ],
+   [
+    468,
+    471
+   ],
+   [
+    473,
+    489
+   ],
+   [
+    571,
+    583
+   ],
+   [
+    628,
+    648
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "2e8319664348c5dd863ad7b6f5d2ad54efeb38a857d8cac28bae53fadb9874f0",
+  "type": "RenderedPrompt"
+ },
+ "clean/agentic_tool_history/default": {
+  "len": 1601,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1549
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "43c8870596182eab21f2a5e70560b876c7c7c305f1637db210a34472867ae4ee",
+  "type": "RenderedPrompt"
+ },
+ "clean/agentic_tool_history/thinking_off": {
+  "len": 1601,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1549
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "43c8870596182eab21f2a5e70560b876c7c7c305f1637db210a34472867ae4ee",
+  "type": "RenderedPrompt"
+ },
+ "clean/agentic_tool_history/thinking_on": {
+  "len": 1799,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    290,
+    510
+   ],
+   [
+    1338,
+    1360
+   ],
+   [
+    1388,
+    1408
+   ],
+   [
+    1449,
+    1459
+   ],
+   [
+    1470,
+    1490
+   ],
+   [
+    1514,
+    1525
+   ],
+   [
+    1538,
+    1544
+   ],
+   [
+    1546,
+    1553
+   ],
+   [
+    1578,
+    1581
+   ],
+   [
+    1583,
+    1599
+   ],
+   [
+    1681,
+    1693
+   ],
+   [
+    1738,
+    1758
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "6bb7794245f684e50026aaf55de5ba9c4603bfd0872addcd27c6ea4fe4344880",
+  "type": "RenderedPrompt"
+ },
+ "clean/assistant_inline_thinking_block/default": {
+  "len": 166,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    21
+   ],
+   [
+    73,
+    74
+   ],
+   [
+    102,
+    114
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "f2174ca2b94050720a8849c74b56fee2e77bea0d3f7eb578af6070c0c53ce1af",
+  "type": "RenderedPrompt"
+ },
+ "clean/assistant_inline_thinking_block/thinking_off": {
+  "len": 166,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    21
+   ],
+   [
+    73,
+    74
+   ],
+   [
+    102,
+    114
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "f2174ca2b94050720a8849c74b56fee2e77bea0d3f7eb578af6070c0c53ce1af",
+  "type": "RenderedPrompt"
+ },
+ "clean/assistant_inline_thinking_block/thinking_on": {
+  "len": 392,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    254,
+    258
+   ],
+   [
+    310,
+    311
+   ],
+   [
+    339,
+    351
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "2e8c7451e13922bfea55f811a02dc1c16dd8f7ef0b09f4a84c3a690f8c05f085",
+  "type": "RenderedPrompt"
+ },
+ "clean/assistant_with_reasoning/default": {
+  "len": 182,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    21
+   ],
+   [
+    62,
+    78
+   ],
+   [
+    89,
+    90
+   ],
+   [
+    118,
+    130
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "6119f8167916b28aa299a10a09a8adabcde1b6cd9a817669ced1bdebff94f18b",
+  "type": "RenderedPrompt"
+ },
+ "clean/assistant_with_reasoning/thinking_off": {
+  "len": 182,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    21
+   ],
+   [
+    62,
+    78
+   ],
+   [
+    89,
+    90
+   ],
+   [
+    118,
+    130
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "6119f8167916b28aa299a10a09a8adabcde1b6cd9a817669ced1bdebff94f18b",
+  "type": "RenderedPrompt"
+ },
+ "clean/assistant_with_reasoning/thinking_on": {
+  "len": 408,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    254,
+    258
+   ],
+   [
+    299,
+    315
+   ],
+   [
+    326,
+    327
+   ],
+   [
+    355,
+    367
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "2925fb09f7736ae0e4c291f2310c8a4be9b11a3ec1c801c01903eef6f9bee390",
+  "type": "RenderedPrompt"
+ },
+ "clean/long_code_text/default": {
+  "len": 3228,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    3176
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "8c20c7aa60994a8add267874d28a3e4997ae58c58bb8c9636f25a4b6efd57cc2",
+  "type": "RenderedPrompt"
+ },
+ "clean/long_code_text/thinking_off": {
+  "len": 3228,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    3176
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "8c20c7aa60994a8add267874d28a3e4997ae58c58bb8c9636f25a4b6efd57cc2",
+  "type": "RenderedPrompt"
+ },
+ "clean/long_code_text/thinking_on": {
+  "len": 3454,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    254,
+    3413
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "adfc078294db43943a648db57d814e55d323d7942126532623370f62f614f2ee",
+  "type": "RenderedPrompt"
+ },
+ "clean/multi_turn/default": {
+  "len": 225,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    28
+   ],
+   [
+    56,
+    74
+   ],
+   [
+    126,
+    132
+   ],
+   [
+    160,
+    173
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "ed90800b62eb3a296964c5a8c7de36e097bff8eefb1f3fbbca488bc35ca8c902",
+  "type": "RenderedPrompt"
+ },
+ "clean/multi_turn/thinking_off": {
+  "len": 225,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    28
+   ],
+   [
+    56,
+    74
+   ],
+   [
+    126,
+    132
+   ],
+   [
+    160,
+    173
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "ed90800b62eb3a296964c5a8c7de36e097bff8eefb1f3fbbca488bc35ca8c902",
+  "type": "RenderedPrompt"
+ },
+ "clean/multi_turn/thinking_on": {
+  "len": 423,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    228,
+    237
+   ],
+   [
+    265,
+    283
+   ],
+   [
+    335,
+    341
+   ],
+   [
+    369,
+    382
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "69beea609088dcde828ae48b0aca10e52b8aafe031f22e9c75f3b1a4d4c6025c",
+  "type": "RenderedPrompt"
+ },
+ "clean/near_miss_spellings/default": {
+  "len": 229,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    177
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "95de036f1b9fd3430fe3ddec7d4dbd4d2ee3e47eb7d05825e4b76dfbd6b5d588",
+  "type": "RenderedPrompt"
+ },
+ "clean/near_miss_spellings/thinking_off": {
+  "len": 229,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    177
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "95de036f1b9fd3430fe3ddec7d4dbd4d2ee3e47eb7d05825e4b76dfbd6b5d588",
+  "type": "RenderedPrompt"
+ },
+ "clean/near_miss_spellings/thinking_on": {
+  "len": 455,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    254,
+    414
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "a3b16e8bfabdac84b56bb8073f56e52eb90b075800acdb0f2d3c1d083583aa3d",
+  "type": "RenderedPrompt"
+ },
+ "clean/single_user/default": {
+  "len": 94,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    42
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "4ce308738f94880b92e81b6925675b2ea460e1bf75bca140631260e088858db2",
+  "type": "RenderedPrompt"
+ },
+ "clean/single_user/thinking_off": {
+  "len": 94,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    42
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "4ce308738f94880b92e81b6925675b2ea460e1bf75bca140631260e088858db2",
+  "type": "RenderedPrompt"
+ },
+ "clean/single_user/thinking_on": {
+  "len": 320,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    254,
+    279
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "ea8db791a9232894bc48fbca4b87570ec9db250a376bfb54310a71c86a3143bd",
+  "type": "RenderedPrompt"
+ },
+ "clean/system_user/default": {
+  "len": 144,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    45
+   ],
+   [
+    73,
+    92
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "f03e758708c30d034faab7f35ed8ac3e4fa9e0ea13cff54687b1bc8c6697ddea",
+  "type": "RenderedPrompt"
+ },
+ "clean/system_user/thinking_off": {
+  "len": 144,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    45
+   ],
+   [
+    73,
+    92
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "f03e758708c30d034faab7f35ed8ac3e4fa9e0ea13cff54687b1bc8c6697ddea",
+  "type": "RenderedPrompt"
+ },
+ "clean/system_user/thinking_on": {
+  "len": 342,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    228,
+    254
+   ],
+   [
+    282,
+    301
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "cb96f58d2a6103d193c8ae1a60da994ef752535787a6f6fc9e4d16f67250355b",
+  "type": "RenderedPrompt"
+ },
+ "clean/unicode_and_spacing/default": {
+  "len": 103,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    51
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "f56ca8d596559a1beb20c2f7874158ea38b589a3dc07b1edb5ce7870491a60b7",
+  "type": "RenderedPrompt"
+ },
+ "clean/unicode_and_spacing/thinking_off": {
+  "len": 103,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    51
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "f56ca8d596559a1beb20c2f7874158ea38b589a3dc07b1edb5ce7870491a60b7",
+  "type": "RenderedPrompt"
+ },
+ "clean/unicode_and_spacing/thinking_on": {
+  "len": 329,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    254,
+    288
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "4c00b31fb934c21160f63df682b37822ec5e23ea8a7e235c6a7b9b64a2542f0f",
+  "type": "RenderedPrompt"
+ },
+ "media/<|image_pad|>": {
+  "len": 1585,
+  "media": [
+   [
+    1116,
+    1159
+   ],
+   [
+    1490,
+    1533
+   ]
+  ],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    225
+   ],
+   [
+    1053,
+    1070
+   ],
+   [
+    1098,
+    1116
+   ],
+   [
+    1200,
+    1219
+   ],
+   [
+    1230,
+    1247
+   ],
+   [
+    1271,
+    1285
+   ],
+   [
+    1298,
+    1312
+   ],
+   [
+    1314,
+    1329
+   ],
+   [
+    1411,
+    1428
+   ],
+   [
+    1473,
+    1490
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "b94d26a0c5ee44343a1b71a37c3a240c97fb678bc4b92c6f87160cff59d2f754",
+  "type": "RenderedPrompt"
+ },
+ "media/<|placeholder|>": {
+  "len": 1607,
+  "media": [
+   [
+    1124,
+    1167
+   ],
+   [
+    1512,
+    1555
+   ]
+  ],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    229
+   ],
+   [
+    1057,
+    1076
+   ],
+   [
+    1104,
+    1124
+   ],
+   [
+    1208,
+    1229
+   ],
+   [
+    1240,
+    1259
+   ],
+   [
+    1283,
+    1299
+   ],
+   [
+    1312,
+    1328
+   ],
+   [
+    1330,
+    1347
+   ],
+   [
+    1429,
+    1448
+   ],
+   [
+    1493,
+    1512
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "22489dfd4c0d7fcd9fdca968136a3359a73b997aaf6d5e369d9574fac8c42a22",
+  "type": "RenderedPrompt"
+ },
+ "media/<|video_pad|>": {
+  "len": 1585,
+  "media": [
+   [
+    1116,
+    1159
+   ],
+   [
+    1490,
+    1533
+   ]
+  ],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    225
+   ],
+   [
+    1053,
+    1070
+   ],
+   [
+    1098,
+    1116
+   ],
+   [
+    1200,
+    1219
+   ],
+   [
+    1230,
+    1247
+   ],
+   [
+    1271,
+    1285
+   ],
+   [
+    1298,
+    1312
+   ],
+   [
+    1314,
+    1329
+   ],
+   [
+    1411,
+    1428
+   ],
+   [
+    1473,
+    1490
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "48b2e30ed5614e508cb89e3802b2df85290e1f384c111b6cae4c6fd7a909fa25",
+  "type": "RenderedPrompt"
+ },
+ "media/<|vision_start|><|image_pad|><|vision_end|>": {
+  "len": 1915,
+  "media": [
+   [
+    1236,
+    1279
+   ],
+   [
+    1820,
+    1863
+   ]
+  ],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1160
+   ],
+   [
+    1188,
+    1236
+   ],
+   [
+    1320,
+    1369
+   ],
+   [
+    1380,
+    1427
+   ],
+   [
+    1451,
+    1495
+   ],
+   [
+    1508,
+    1552
+   ],
+   [
+    1554,
+    1599
+   ],
+   [
+    1681,
+    1728
+   ],
+   [
+    1773,
+    1820
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "9045f6d861b3cbf7a50eeb30b2e0469c54fbfbfe01355a691bc7b48ac841ce89",
+  "type": "RenderedPrompt"
+ },
+ "media/QZQ": {
+  "len": 1475,
+  "media": [
+   [
+    1076,
+    1119
+   ],
+   [
+    1380,
+    1423
+   ]
+  ],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    205
+   ],
+   [
+    1033,
+    1040
+   ],
+   [
+    1068,
+    1076
+   ],
+   [
+    1160,
+    1169
+   ],
+   [
+    1180,
+    1187
+   ],
+   [
+    1211,
+    1215
+   ],
+   [
+    1228,
+    1232
+   ],
+   [
+    1234,
+    1239
+   ],
+   [
+    1321,
+    1328
+   ],
+   [
+    1373,
+    1380
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "a4554c1ceffda986bda68fe71f9d93fbd60a37427c0e4e39a865d55814e5ec9d",
+  "type": "RenderedPrompt"
+ },
+ "media_vid/<|image_pad|>": {
+  "len": 1235,
+  "media": [
+   [
+    1079,
+    1165
+   ]
+  ],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    225
+   ],
+   [
+    1165,
+    1183
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "864ac740aeab2003db586ab2ae985ff6a7ba231c5c0c46b1c5a89580d4bc0423",
+  "type": "RenderedPrompt"
+ },
+ "media_vid/<|placeholder|>": {
+  "len": 1241,
+  "media": [
+   [
+    1083,
+    1169
+   ]
+  ],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    229
+   ],
+   [
+    1169,
+    1189
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "f19b166e52dea24f6e3c709f3b862fa36a39ca71f5f618d06669c415d4b2b4cf",
+  "type": "RenderedPrompt"
+ },
+ "media_vid/<|video_pad|>": {
+  "len": 1235,
+  "media": [
+   [
+    1079,
+    1165
+   ]
+  ],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    225
+   ],
+   [
+    1165,
+    1183
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "649246473fbd8bd5037c5eced7ca2dfbce8880e2adc1e17e5a084ed22db2eec2",
+  "type": "RenderedPrompt"
+ },
+ "media_vid/<|vision_start|><|image_pad|><|vision_end|>": {
+  "len": 1325,
+  "media": [
+   [
+    1139,
+    1225
+   ]
+  ],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1225,
+    1273
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "ba8d2d4e5a109e40c983449f4bcec0e057590818612b9b2381da331c01bd6c0c",
+  "type": "RenderedPrompt"
+ },
+ "media_vid/QZQ": {
+  "len": 1205,
+  "media": [
+   [
+    1059,
+    1145
+   ]
+  ],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    205
+   ],
+   [
+    1145,
+    1153
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "02d5c60791b350a94536f1816fa9fe5fe879fae830023f19fe685eeb116d07da",
+  "type": "RenderedPrompt"
+ },
+ "responses/assistant_content": {
+  "len": 1636,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1135
+   ],
+   [
+    1163,
+    1183
+   ],
+   [
+    1235,
+    1266
+   ],
+   [
+    1340,
+    1351
+   ],
+   [
+    1364,
+    1370
+   ],
+   [
+    1372,
+    1379
+   ],
+   [
+    1404,
+    1407
+   ],
+   [
+    1409,
+    1425
+   ],
+   [
+    1507,
+    1519
+   ],
+   [
+    1564,
+    1584
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "0772eaee2c9626562889197fa4ca9f67ed9151f58036c4f536025b98bb909ff6",
+  "type": "RenderedPrompt"
+ },
+ "responses/schema_description": {
+  "len": 1636,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    296
+   ],
+   [
+    1124,
+    1146
+   ],
+   [
+    1174,
+    1194
+   ],
+   [
+    1246,
+    1266
+   ],
+   [
+    1340,
+    1351
+   ],
+   [
+    1364,
+    1370
+   ],
+   [
+    1372,
+    1379
+   ],
+   [
+    1404,
+    1407
+   ],
+   [
+    1409,
+    1425
+   ],
+   [
+    1507,
+    1519
+   ],
+   [
+    1564,
+    1584
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "6761c4641a6a83e1169f5c66d1c12520f8ab9a989035d91b63fcd316a36bfd76",
+  "type": "RenderedPrompt"
+ },
+ "responses/schema_key": {
+  "len": 1636,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    296
+   ],
+   [
+    1124,
+    1146
+   ],
+   [
+    1174,
+    1194
+   ],
+   [
+    1246,
+    1266
+   ],
+   [
+    1340,
+    1351
+   ],
+   [
+    1364,
+    1370
+   ],
+   [
+    1372,
+    1379
+   ],
+   [
+    1404,
+    1407
+   ],
+   [
+    1409,
+    1425
+   ],
+   [
+    1507,
+    1519
+   ],
+   [
+    1564,
+    1584
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "5b954471020fad560f3b0e3e62a1a89ef7a7357a1f18c0a2003e8d6d1f8d7c42",
+  "type": "RenderedPrompt"
+ },
+ "responses/schema_name": {
+  "len": 1636,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    296
+   ],
+   [
+    1124,
+    1146
+   ],
+   [
+    1174,
+    1194
+   ],
+   [
+    1246,
+    1266
+   ],
+   [
+    1340,
+    1351
+   ],
+   [
+    1364,
+    1370
+   ],
+   [
+    1372,
+    1379
+   ],
+   [
+    1404,
+    1407
+   ],
+   [
+    1409,
+    1425
+   ],
+   [
+    1507,
+    1519
+   ],
+   [
+    1564,
+    1584
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "062fb23e6e84cfebdd9943b478fa339e41ea6cab7dcc50ff03b415a6c410cf3e",
+  "type": "RenderedPrompt"
+ },
+ "responses/system": {
+  "len": 1636,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1146
+   ],
+   [
+    1174,
+    1194
+   ],
+   [
+    1246,
+    1266
+   ],
+   [
+    1340,
+    1351
+   ],
+   [
+    1364,
+    1370
+   ],
+   [
+    1372,
+    1379
+   ],
+   [
+    1404,
+    1407
+   ],
+   [
+    1409,
+    1425
+   ],
+   [
+    1507,
+    1519
+   ],
+   [
+    1564,
+    1584
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "21649a98959657f208e2d8681c163208627ae04e144157822a93edd6d64cfaf7",
+  "type": "RenderedPrompt"
+ },
+ "responses/tool_call_json_value": {
+  "len": 1636,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1135
+   ],
+   [
+    1163,
+    1183
+   ],
+   [
+    1235,
+    1255
+   ],
+   [
+    1329,
+    1340
+   ],
+   [
+    1353,
+    1359
+   ],
+   [
+    1361,
+    1368
+   ],
+   [
+    1393,
+    1396
+   ],
+   [
+    1398,
+    1425
+   ],
+   [
+    1507,
+    1519
+   ],
+   [
+    1564,
+    1584
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "2e79a5687d4d08d7d1ba709bc48fdb35cde32f3ea7a4d5c13b84d2511e956ae3",
+  "type": "RenderedPrompt"
+ },
+ "responses/tool_call_key": {
+  "len": 1636,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1135
+   ],
+   [
+    1163,
+    1183
+   ],
+   [
+    1235,
+    1255
+   ],
+   [
+    1329,
+    1340
+   ],
+   [
+    1353,
+    1370
+   ],
+   [
+    1372,
+    1379
+   ],
+   [
+    1404,
+    1407
+   ],
+   [
+    1409,
+    1425
+   ],
+   [
+    1507,
+    1519
+   ],
+   [
+    1564,
+    1584
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "19aeb5f624e984ec51ccb8b5bf9df04698a15b638f62a587f2c8f24f0d579194",
+  "type": "RenderedPrompt"
+ },
+ "responses/tool_call_name": {
+  "len": 1636,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1135
+   ],
+   [
+    1163,
+    1183
+   ],
+   [
+    1235,
+    1255
+   ],
+   [
+    1329,
+    1351
+   ],
+   [
+    1364,
+    1370
+   ],
+   [
+    1372,
+    1379
+   ],
+   [
+    1404,
+    1407
+   ],
+   [
+    1409,
+    1425
+   ],
+   [
+    1507,
+    1519
+   ],
+   [
+    1564,
+    1584
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "88e8289640bfcdefbafe98fbe5268b10593907f15d776f31eea0781f1745a381",
+  "type": "RenderedPrompt"
+ },
+ "responses/tool_call_value": {
+  "len": 1636,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1135
+   ],
+   [
+    1163,
+    1183
+   ],
+   [
+    1235,
+    1255
+   ],
+   [
+    1329,
+    1340
+   ],
+   [
+    1353,
+    1359
+   ],
+   [
+    1361,
+    1379
+   ],
+   [
+    1404,
+    1407
+   ],
+   [
+    1409,
+    1425
+   ],
+   [
+    1507,
+    1519
+   ],
+   [
+    1564,
+    1584
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "865970a15aefb61efddc16bd1dfbe5789b3ca49f41570423097a5c8c373d0619",
+  "type": "RenderedPrompt"
+ },
+ "responses/tool_result": {
+  "len": 1636,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1135
+   ],
+   [
+    1163,
+    1183
+   ],
+   [
+    1235,
+    1255
+   ],
+   [
+    1329,
+    1340
+   ],
+   [
+    1353,
+    1359
+   ],
+   [
+    1361,
+    1368
+   ],
+   [
+    1393,
+    1396
+   ],
+   [
+    1398,
+    1414
+   ],
+   [
+    1496,
+    1519
+   ],
+   [
+    1564,
+    1584
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "19f4b137756c38445a24709074f701f70a36dbb4c5474d88bd737defad728a56",
+  "type": "RenderedPrompt"
+ },
+ "responses/user": {
+  "len": 1636,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1135
+   ],
+   [
+    1163,
+    1183
+   ],
+   [
+    1235,
+    1255
+   ],
+   [
+    1329,
+    1340
+   ],
+   [
+    1353,
+    1359
+   ],
+   [
+    1361,
+    1368
+   ],
+   [
+    1393,
+    1396
+   ],
+   [
+    1398,
+    1414
+   ],
+   [
+    1496,
+    1508
+   ],
+   [
+    1553,
+    1584
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "d67181a36949ea0afd6b2aad32328f961065d6a2f3e2e95fa98d3c8ba7d2cd6b",
+  "type": "RenderedPrompt"
+ },
+ "responses/user_first": {
+  "len": 1636,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    285
+   ],
+   [
+    1113,
+    1135
+   ],
+   [
+    1163,
+    1194
+   ],
+   [
+    1246,
+    1266
+   ],
+   [
+    1340,
+    1351
+   ],
+   [
+    1364,
+    1370
+   ],
+   [
+    1372,
+    1379
+   ],
+   [
+    1404,
+    1407
+   ],
+   [
+    1409,
+    1425
+   ],
+   [
+    1507,
+    1519
+   ],
+   [
+    1564,
+    1584
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "b7e595a40b075e04a44911e87c79fad604ae8c57ba6992027508b13bcf9b01df",
+  "type": "RenderedPrompt"
+ },
+ "shape/assistant_content_parts/quote": {
+  "len": 388,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    18
+   ],
+   [
+    70,
+    229
+   ],
+   [
+    257,
+    336
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "c0dd8356c9718b2858747dbe4cce5bbad200f5bcade931bdf3a4db3f4cbc72e5",
+  "type": "RenderedPrompt"
+ },
+ "shape/assistant_content_parts/sent": {
+  "len": 166,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    18
+   ],
+   [
+    70,
+    81
+   ],
+   [
+    109,
+    114
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "6a57d96798be1bcea3cc9bc440509e4358435270e4440834ad6ec9461d51b7ab",
+  "type": "RenderedPrompt"
+ },
+ "shape/developer_role_first/quote": {
+  "len": 259,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    100
+   ],
+   [
+    128,
+    207
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "1afa074b9256cb3bf3e083cfde708265f217c89e473264496ae5278582d5d20b",
+  "type": "RenderedPrompt"
+ },
+ "shape/developer_role_first/sent": {
+  "len": 111,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    26
+   ],
+   [
+    54,
+    59
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "bf5b91778d9e454b7b01e6c8126be48e7a1b256df99fef5fef2f45d3e7ea9905",
+  "type": "RenderedPrompt"
+ },
+ "shape/flat_tool_call_shape/quote": {
+  "len": 605,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    18
+   ],
+   [
+    70,
+    149
+   ],
+   [
+    173,
+    251
+   ],
+   [
+    264,
+    265
+   ],
+   [
+    267,
+    268
+   ],
+   [
+    350,
+    429
+   ],
+   [
+    474,
+    553
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "ed38827a5febb572bafd83e2c9d33884a79a5f6ab86ade4ed7ec45406c699748",
+  "type": "RenderedPrompt"
+ },
+ "shape/flat_tool_call_shape/sent": {
+  "len": 309,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    18
+   ],
+   [
+    70,
+    75
+   ],
+   [
+    99,
+    103
+   ],
+   [
+    116,
+    117
+   ],
+   [
+    119,
+    120
+   ],
+   [
+    202,
+    207
+   ],
+   [
+    252,
+    257
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "016b765d255ddf1e250beb1d1383728e52aa31fd33445aa232b6eab52419eb06",
+  "type": "RenderedPrompt"
+ },
+ "shape/parallel_tool_calls_with_content/quote": {
+  "len": 997,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    18
+   ],
+   [
+    70,
+    149
+   ],
+   [
+    173,
+    251
+   ],
+   [
+    264,
+    265
+   ],
+   [
+    267,
+    344
+   ],
+   [
+    405,
+    483
+   ],
+   [
+    496,
+    497
+   ],
+   [
+    499,
+    500
+   ],
+   [
+    525,
+    526
+   ],
+   [
+    528,
+    545
+   ],
+   [
+    627,
+    707
+   ],
+   [
+    741,
+    821
+   ],
+   [
+    866,
+    945
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "69d0c7f76074fadef7ffd5ae9950d482db188c24485111f4dfe262765d3f1044",
+  "type": "RenderedPrompt"
+ },
+ "shape/parallel_tool_calls_with_content/sent": {
+  "len": 479,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    18
+   ],
+   [
+    70,
+    75
+   ],
+   [
+    99,
+    103
+   ],
+   [
+    116,
+    117
+   ],
+   [
+    119,
+    122
+   ],
+   [
+    183,
+    187
+   ],
+   [
+    200,
+    201
+   ],
+   [
+    203,
+    204
+   ],
+   [
+    229,
+    230
+   ],
+   [
+    232,
+    249
+   ],
+   [
+    331,
+    337
+   ],
+   [
+    371,
+    377
+   ],
+   [
+    422,
+    427
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "3bc102df674ac89e9855c932b5a1a65a9a665db71a0fc49e3cd0140da4107f57",
+  "type": "RenderedPrompt"
+ },
+ "shape/payload_only_messages/quote": {
+  "len": 487,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    96
+   ],
+   [
+    124,
+    201
+   ],
+   [
+    253,
+    330
+   ],
+   [
+    358,
+    435
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "78752966c96d71a6bd0baadfbf6f0db4f8a533e05dc181e10356ad1c7e95628f",
+  "type": "RenderedPrompt"
+ },
+ "shape/payload_only_messages/sent": {
+  "len": 191,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    22
+   ],
+   [
+    50,
+    53
+   ],
+   [
+    105,
+    108
+   ],
+   [
+    136,
+    139
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "ad5023c9a83d7e2d2d1ac1e044706ae5bccea8981ed1fd6b5c9ba4211183c461",
+  "type": "RenderedPrompt"
+ },
+ "shape/preserve_thinking_false/quote": {
+  "len": 466,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    96
+   ],
+   [
+    137,
+    216
+   ],
+   [
+    227,
+    306
+   ],
+   [
+    334,
+    414
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "9f230066aa90f8573ef76c9ad57573b7607d36cfe961a333718f064575bf2735",
+  "type": "RenderedPrompt"
+ },
+ "shape/preserve_thinking_false/sent": {
+  "len": 170,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    22
+   ],
+   [
+    63,
+    68
+   ],
+   [
+    79,
+    84
+   ],
+   [
+    112,
+    118
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "afd9147812622511e7d96bfa72693d6d1fbd70c648522385c7756aea073ad4b8",
+  "type": "RenderedPrompt"
+ },
+ "shape/reasoning_effort_low/quote": {
+  "len": 257,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    98
+   ],
+   [
+    126,
+    205
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "b465b9a4acd5459b0aee0ead9c8432b34ef67bfae0f5816ea0015f1082048e94",
+  "type": "RenderedPrompt"
+ },
+ "shape/reasoning_effort_low/sent": {
+  "len": 109,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    24
+   ],
+   [
+    52,
+    57
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "e45c9f06a04f9033fab48d732fdc663e94117eb6921236669ba5f03f89bba5fe",
+  "type": "RenderedPrompt"
+ },
+ "shape/reasoning_effort_medium/quote": {
+  "len": 148,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    96
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "4b142980070b976410410e13431d093b956785e1ef978b303e1285c4df302d06",
+  "type": "RenderedPrompt"
+ },
+ "shape/reasoning_effort_medium/sent": {
+  "len": 74,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    22
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "928f7dab32b3a8cd72a27816b2f0b41a3fabce6b0c341f0e5e0f2a267a83837c",
+  "type": "RenderedPrompt"
+ },
+ "shape/system_after_user/quote": {
+  "len": 368,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    101
+   ],
+   [
+    129,
+    208
+   ],
+   [
+    236,
+    316
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "5331852c603142210981fa2cc05b3a4e4aaea646201d4af205f0ba215dbbe516",
+  "type": "RenderedPrompt"
+ },
+ "shape/system_after_user/sent": {
+  "len": 146,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    27
+   ],
+   [
+    55,
+    60
+   ],
+   [
+    88,
+    94
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "87156627d62ce9e8f8df23d86819048113189d1488e5490a40842015543433e7",
+  "type": "RenderedPrompt"
+ },
+ "shape/system_content_parts/quote": {
+  "len": 337,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    178
+   ],
+   [
+    206,
+    285
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "6e7e0886be5c7de5ac8996c8d61bf80cd979a7e24ad07d6388568c6672d09faa",
+  "type": "RenderedPrompt"
+ },
+ "shape/system_content_parts/sent": {
+  "len": 115,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    30
+   ],
+   [
+    58,
+    63
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "1816862dcb471e5b7c6a28fce8188e9b4bf011bd638e6dc1d4705467d0323df6",
+  "type": "RenderedPrompt"
+ },
+ "shape/thinking_off/quote": {
+  "len": 466,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    96
+   ],
+   [
+    137,
+    216
+   ],
+   [
+    227,
+    306
+   ],
+   [
+    334,
+    414
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "9f230066aa90f8573ef76c9ad57573b7607d36cfe961a333718f064575bf2735",
+  "type": "RenderedPrompt"
+ },
+ "shape/thinking_off/sent": {
+  "len": 170,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    22
+   ],
+   [
+    63,
+    68
+   ],
+   [
+    79,
+    84
+   ],
+   [
+    112,
+    118
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "afd9147812622511e7d96bfa72693d6d1fbd70c648522385c7756aea073ad4b8",
+  "type": "RenderedPrompt"
+ },
+ "shape/tool_call_without_content_with_reasoning/quote": {
+  "len": 497,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    18
+   ],
+   [
+    59,
+    138
+   ],
+   [
+    171,
+    172
+   ],
+   [
+    242,
+    321
+   ],
+   [
+    366,
+    445
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "d03308cb8d7370a7843b59eae1a25998dfc4d61b1aabcba9197492dac665a550",
+  "type": "RenderedPrompt"
+ },
+ "shape/tool_call_without_content_with_reasoning/sent": {
+  "len": 275,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    18
+   ],
+   [
+    59,
+    64
+   ],
+   [
+    97,
+    98
+   ],
+   [
+    168,
+    173
+   ],
+   [
+    218,
+    223
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "0c66d2125efbb63b36a878140c94b531da7b79ef3ce2c976185ae80e820b03be",
+  "type": "RenderedPrompt"
+ },
+ "shape/tool_result_parts/quote": {
+  "len": 529,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    18
+   ],
+   [
+    92,
+    93
+   ],
+   [
+    106,
+    107
+   ],
+   [
+    109,
+    110
+   ],
+   [
+    192,
+    353
+   ],
+   [
+    398,
+    477
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "f84b18f31a01724f7a8744d1459e4e2574f74a4f97256291f0f86e5976668a16",
+  "type": "RenderedPrompt"
+ },
+ "shape/tool_result_parts/sent": {
+  "len": 307,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    18
+   ],
+   [
+    92,
+    93
+   ],
+   [
+    106,
+    107
+   ],
+   [
+    109,
+    110
+   ],
+   [
+    192,
+    205
+   ],
+   [
+    250,
+    255
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "b2b50f6f918a2b7bc5cd8f26bd99af26d5e399773f3903eaf3f9ef3fd8e5f3ef",
+  "type": "RenderedPrompt"
+ },
+ "shape/tools_and_multiple_schemas/quote": {
+  "len": 1827,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    353
+   ],
+   [
+    354,
+    761
+   ],
+   [
+    1589,
+    1668
+   ],
+   [
+    1696,
+    1775
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "8e079bd77c7aa1c264f2145cf7e7e9a9dd311599eb48d0594bb5790e9affea9e",
+  "type": "RenderedPrompt"
+ },
+ "shape/tools_and_multiple_schemas/sent": {
+  "len": 1309,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    205
+   ],
+   [
+    206,
+    391
+   ],
+   [
+    1219,
+    1224
+   ],
+   [
+    1252,
+    1257
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "8ec415c29a76c6c6a0d64c9a46005be600aad8fea9c1294cd1135b2bea2279fc",
+  "type": "RenderedPrompt"
+ },
+ "shape/two_leading_system_messages/quote": {
+  "len": 340,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    181
+   ],
+   [
+    209,
+    288
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "6abc72e34221e0a250487f910572ffedb03caaa3bfc7253805afe4aae0c1697d",
+  "type": "RenderedPrompt"
+ },
+ "shape/two_leading_system_messages/sent": {
+  "len": 118,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    33
+   ],
+   [
+    61,
+    66
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "5aa6d1343f56cdbf83a5d812ec3cabf3e653c5909f9944f854c5913d53d3ccb8",
+  "type": "RenderedPrompt"
+ },
+ "shape/unicode_and_combining_marks/quote": {
+  "len": 415,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    184
+   ],
+   [
+    258,
+    337
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "68c368ff8ec0ed5a24c6472b1bb4c872dd6503e0594ef6c56dabce6de2fcf25a",
+  "type": "RenderedPrompt"
+ },
+ "shape/unicode_and_combining_marks/sent": {
+  "len": 193,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    36
+   ],
+   [
+    110,
+    115
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "7047a187e887ff972b0209c4814512a8fe73b6bf784a7e1ee5cfa080a6f35698",
+  "type": "RenderedPrompt"
+ },
+ "shape/user_content_parts/quote": {
+  "len": 228,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    176
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "67fd5739c9986b2d610e62019ae5c666f103bea2aa39865ac6bc672ca2251d4b",
+  "type": "RenderedPrompt"
+ },
+ "shape/user_content_parts/sent": {
+  "len": 80,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    17,
+    28
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "34cfca7990d5033341ac49d37425492a890c5eca42208baafa7ca553b4fc133a",
+  "type": "RenderedPrompt"
+ },
+ "shape/whitespace_around_payload/quote": {
+  "len": 487,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    96
+   ],
+   [
+    124,
+    201
+   ],
+   [
+    253,
+    330
+   ],
+   [
+    358,
+    435
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "78752966c96d71a6bd0baadfbf6f0db4f8a533e05dc181e10356ad1c7e95628f",
+  "type": "RenderedPrompt"
+ },
+ "shape/whitespace_around_payload/sent": {
+  "len": 191,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    19,
+    22
+   ],
+   [
+    50,
+    53
+   ],
+   [
+    105,
+    108
+   ],
+   [
+    136,
+    139
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "ad5023c9a83d7e2d2d1ac1e044706ae5bccea8981ed1fd6b5c9ba4211183c461",
+  "type": "RenderedPrompt"
+ },
+ "slot/assistant_content/part": {
+  "len": 1605,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1285
+   ],
+   [
+    1309,
+    1320
+   ],
+   [
+    1333,
+    1339
+   ],
+   [
+    1341,
+    1348
+   ],
+   [
+    1373,
+    1376
+   ],
+   [
+    1378,
+    1394
+   ],
+   [
+    1476,
+    1488
+   ],
+   [
+    1533,
+    1553
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "614bf48d1d0b81418b04716b6250c7af75611a4f0c591e61d5e42bbe635a117a",
+  "type": "RenderedPrompt"
+ },
+ "slot/assistant_content/plain": {
+  "len": 1601,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1549
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "43c8870596182eab21f2a5e70560b876c7c7c305f1637db210a34472867ae4ee",
+  "type": "RenderedPrompt"
+ },
+ "slot/assistant_content/quote": {
+  "len": 1618,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1298
+   ],
+   [
+    1322,
+    1333
+   ],
+   [
+    1346,
+    1352
+   ],
+   [
+    1354,
+    1361
+   ],
+   [
+    1386,
+    1389
+   ],
+   [
+    1391,
+    1407
+   ],
+   [
+    1489,
+    1501
+   ],
+   [
+    1546,
+    1566
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "bd8ceaea231ae62b2a0cbd50530def231617d45beffb975da1677c71400517ee",
+  "type": "RenderedPrompt"
+ },
+ "slot/reasoning_content/part": {
+  "len": 1605,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1254
+   ],
+   [
+    1265,
+    1285
+   ],
+   [
+    1309,
+    1320
+   ],
+   [
+    1333,
+    1339
+   ],
+   [
+    1341,
+    1348
+   ],
+   [
+    1373,
+    1376
+   ],
+   [
+    1378,
+    1394
+   ],
+   [
+    1476,
+    1488
+   ],
+   [
+    1533,
+    1553
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "d770a316ef21293ee0e432abb8b5bb07cc0cfcdea140504758fb0bc6d65c8a73",
+  "type": "RenderedPrompt"
+ },
+ "slot/reasoning_content/plain": {
+  "len": 1601,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1549
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "43c8870596182eab21f2a5e70560b876c7c7c305f1637db210a34472867ae4ee",
+  "type": "RenderedPrompt"
+ },
+ "slot/reasoning_content/quote": {
+  "len": 1618,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1267
+   ],
+   [
+    1278,
+    1298
+   ],
+   [
+    1322,
+    1333
+   ],
+   [
+    1346,
+    1352
+   ],
+   [
+    1354,
+    1361
+   ],
+   [
+    1386,
+    1389
+   ],
+   [
+    1391,
+    1407
+   ],
+   [
+    1489,
+    1501
+   ],
+   [
+    1546,
+    1566
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "25a64ba5fdfa7232e7ea5d286a48f70930ec10971b9c3373b6933f168457e527",
+  "type": "RenderedPrompt"
+ },
+ "slot/schema_description/part": {
+  "len": 1605,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    305
+   ],
+   [
+    1133,
+    1155
+   ],
+   [
+    1183,
+    1203
+   ],
+   [
+    1244,
+    1254
+   ],
+   [
+    1265,
+    1285
+   ],
+   [
+    1309,
+    1320
+   ],
+   [
+    1333,
+    1339
+   ],
+   [
+    1341,
+    1348
+   ],
+   [
+    1373,
+    1376
+   ],
+   [
+    1378,
+    1394
+   ],
+   [
+    1476,
+    1488
+   ],
+   [
+    1533,
+    1553
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "01571704d8ce2d8d5d8c977550f6432885e4b1e43380ef349efbbc70bc6a61f8",
+  "type": "RenderedPrompt"
+ },
+ "slot/schema_description/plain": {
+  "len": 1601,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1549
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "43c8870596182eab21f2a5e70560b876c7c7c305f1637db210a34472867ae4ee",
+  "type": "RenderedPrompt"
+ },
+ "slot/schema_description/quote": {
+  "len": 1618,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    318
+   ],
+   [
+    1146,
+    1168
+   ],
+   [
+    1196,
+    1216
+   ],
+   [
+    1257,
+    1267
+   ],
+   [
+    1278,
+    1298
+   ],
+   [
+    1322,
+    1333
+   ],
+   [
+    1346,
+    1352
+   ],
+   [
+    1354,
+    1361
+   ],
+   [
+    1386,
+    1389
+   ],
+   [
+    1391,
+    1407
+   ],
+   [
+    1489,
+    1501
+   ],
+   [
+    1546,
+    1566
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "ae8400c25ab73fef878cf1a98636df49db7de5c3224ec808492f8d112a550b61",
+  "type": "RenderedPrompt"
+ },
+ "slot/schema_key/part": {
+  "len": 1605,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    305
+   ],
+   [
+    1133,
+    1155
+   ],
+   [
+    1183,
+    1203
+   ],
+   [
+    1244,
+    1254
+   ],
+   [
+    1265,
+    1285
+   ],
+   [
+    1309,
+    1320
+   ],
+   [
+    1333,
+    1339
+   ],
+   [
+    1341,
+    1348
+   ],
+   [
+    1373,
+    1376
+   ],
+   [
+    1378,
+    1394
+   ],
+   [
+    1476,
+    1488
+   ],
+   [
+    1533,
+    1553
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "bd7ac302d736a0d72719786ea21e688d9b052b92b6eb32c79809f4353adf299e",
+  "type": "RenderedPrompt"
+ },
+ "slot/schema_key/plain": {
+  "len": 1601,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1549
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "43c8870596182eab21f2a5e70560b876c7c7c305f1637db210a34472867ae4ee",
+  "type": "RenderedPrompt"
+ },
+ "slot/schema_key/quote": {
+  "len": 1618,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    318
+   ],
+   [
+    1146,
+    1168
+   ],
+   [
+    1196,
+    1216
+   ],
+   [
+    1257,
+    1267
+   ],
+   [
+    1278,
+    1298
+   ],
+   [
+    1322,
+    1333
+   ],
+   [
+    1346,
+    1352
+   ],
+   [
+    1354,
+    1361
+   ],
+   [
+    1386,
+    1389
+   ],
+   [
+    1391,
+    1407
+   ],
+   [
+    1489,
+    1501
+   ],
+   [
+    1546,
+    1566
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "20b17b3d118be8f6cdcc64ff472935a51417c758e5421c2f9d910a9d59ae2490",
+  "type": "RenderedPrompt"
+ },
+ "slot/schema_name/part": {
+  "len": 1605,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    305
+   ],
+   [
+    1133,
+    1155
+   ],
+   [
+    1183,
+    1203
+   ],
+   [
+    1244,
+    1254
+   ],
+   [
+    1265,
+    1285
+   ],
+   [
+    1309,
+    1320
+   ],
+   [
+    1333,
+    1339
+   ],
+   [
+    1341,
+    1348
+   ],
+   [
+    1373,
+    1376
+   ],
+   [
+    1378,
+    1394
+   ],
+   [
+    1476,
+    1488
+   ],
+   [
+    1533,
+    1553
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "2b7afcc707fef3c74cf6aa5580a453e4da1076be79011f3e43a0a228ac597a38",
+  "type": "RenderedPrompt"
+ },
+ "slot/schema_name/plain": {
+  "len": 1601,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1549
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "43c8870596182eab21f2a5e70560b876c7c7c305f1637db210a34472867ae4ee",
+  "type": "RenderedPrompt"
+ },
+ "slot/schema_name/quote": {
+  "len": 1618,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    318
+   ],
+   [
+    1146,
+    1168
+   ],
+   [
+    1196,
+    1216
+   ],
+   [
+    1257,
+    1267
+   ],
+   [
+    1278,
+    1298
+   ],
+   [
+    1322,
+    1333
+   ],
+   [
+    1346,
+    1352
+   ],
+   [
+    1354,
+    1361
+   ],
+   [
+    1386,
+    1389
+   ],
+   [
+    1391,
+    1407
+   ],
+   [
+    1489,
+    1501
+   ],
+   [
+    1546,
+    1566
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "a5bdd8060927a671e45119e75f5d4a884c157dccd06d1676759e54da71ac5fe4",
+  "type": "RenderedPrompt"
+ },
+ "slot/system/part": {
+  "len": 1605,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1155
+   ],
+   [
+    1183,
+    1203
+   ],
+   [
+    1244,
+    1254
+   ],
+   [
+    1265,
+    1285
+   ],
+   [
+    1309,
+    1320
+   ],
+   [
+    1333,
+    1339
+   ],
+   [
+    1341,
+    1348
+   ],
+   [
+    1373,
+    1376
+   ],
+   [
+    1378,
+    1394
+   ],
+   [
+    1476,
+    1488
+   ],
+   [
+    1533,
+    1553
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "e0ac8e6586e4ec4d4af38b82b3d46c18c3c69b939bf167576c715ad747212a1a",
+  "type": "RenderedPrompt"
+ },
+ "slot/system/plain": {
+  "len": 1601,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1549
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "43c8870596182eab21f2a5e70560b876c7c7c305f1637db210a34472867ae4ee",
+  "type": "RenderedPrompt"
+ },
+ "slot/system/quote": {
+  "len": 1618,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1168
+   ],
+   [
+    1196,
+    1216
+   ],
+   [
+    1257,
+    1267
+   ],
+   [
+    1278,
+    1298
+   ],
+   [
+    1322,
+    1333
+   ],
+   [
+    1346,
+    1352
+   ],
+   [
+    1354,
+    1361
+   ],
+   [
+    1386,
+    1389
+   ],
+   [
+    1391,
+    1407
+   ],
+   [
+    1489,
+    1501
+   ],
+   [
+    1546,
+    1566
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "82bc456d10437c4dbfccf71a2dfdf662ce29cc5e648e0ee46c2138f1d3556916",
+  "type": "RenderedPrompt"
+ },
+ "slot/tool_call_json_value/part": {
+  "len": 1605,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1394
+   ],
+   [
+    1476,
+    1488
+   ],
+   [
+    1533,
+    1553
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "027fbf924990a5ff2c94eaf65a07bbc41001caba07a238eb7c65549270d9133d",
+  "type": "RenderedPrompt"
+ },
+ "slot/tool_call_json_value/plain": {
+  "len": 1601,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1549
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "43c8870596182eab21f2a5e70560b876c7c7c305f1637db210a34472867ae4ee",
+  "type": "RenderedPrompt"
+ },
+ "slot/tool_call_json_value/quote": {
+  "len": 1618,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1407
+   ],
+   [
+    1489,
+    1501
+   ],
+   [
+    1546,
+    1566
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "abe42ac3826448a4196f7357177006fbf38893dd5dd066c7fa07212b616f48de",
+  "type": "RenderedPrompt"
+ },
+ "slot/tool_call_key/part": {
+  "len": 1605,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1339
+   ],
+   [
+    1341,
+    1348
+   ],
+   [
+    1373,
+    1376
+   ],
+   [
+    1378,
+    1394
+   ],
+   [
+    1476,
+    1488
+   ],
+   [
+    1533,
+    1553
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "e563fedf9265ead3ca11ca587f224b2d22db7aac0ef1bafa454958ff582524d9",
+  "type": "RenderedPrompt"
+ },
+ "slot/tool_call_key/plain": {
+  "len": 1601,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1549
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "43c8870596182eab21f2a5e70560b876c7c7c305f1637db210a34472867ae4ee",
+  "type": "RenderedPrompt"
+ },
+ "slot/tool_call_key/quote": {
+  "len": 1618,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1352
+   ],
+   [
+    1354,
+    1361
+   ],
+   [
+    1386,
+    1389
+   ],
+   [
+    1391,
+    1407
+   ],
+   [
+    1489,
+    1501
+   ],
+   [
+    1546,
+    1566
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "3dc3de0195dbc1e5e51f75c4b812227bb0f8a597e00195b4ef53bbe1434c92f2",
+  "type": "RenderedPrompt"
+ },
+ "slot/tool_call_name/part": {
+  "len": 1605,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1320
+   ],
+   [
+    1333,
+    1339
+   ],
+   [
+    1341,
+    1348
+   ],
+   [
+    1373,
+    1376
+   ],
+   [
+    1378,
+    1394
+   ],
+   [
+    1476,
+    1488
+   ],
+   [
+    1533,
+    1553
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "406a5877341376e2134bc457741e48b6377b8b14152c0523f0b7b8226c19a967",
+  "type": "RenderedPrompt"
+ },
+ "slot/tool_call_name/plain": {
+  "len": 1601,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1549
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "43c8870596182eab21f2a5e70560b876c7c7c305f1637db210a34472867ae4ee",
+  "type": "RenderedPrompt"
+ },
+ "slot/tool_call_name/quote": {
+  "len": 1618,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1333
+   ],
+   [
+    1346,
+    1352
+   ],
+   [
+    1354,
+    1361
+   ],
+   [
+    1386,
+    1389
+   ],
+   [
+    1391,
+    1407
+   ],
+   [
+    1489,
+    1501
+   ],
+   [
+    1546,
+    1566
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "e5b0b3751cd8ff1d3dc16742fa1b49256491942a09ebb76a34debd14da022b81",
+  "type": "RenderedPrompt"
+ },
+ "slot/tool_call_value/part": {
+  "len": 1605,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1348
+   ],
+   [
+    1373,
+    1376
+   ],
+   [
+    1378,
+    1394
+   ],
+   [
+    1476,
+    1488
+   ],
+   [
+    1533,
+    1553
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "d56dd1ed23cf64dd7aa7cc305598c9e719bc5f5724d240276a8a0e230b19801b",
+  "type": "RenderedPrompt"
+ },
+ "slot/tool_call_value/plain": {
+  "len": 1601,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1549
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "43c8870596182eab21f2a5e70560b876c7c7c305f1637db210a34472867ae4ee",
+  "type": "RenderedPrompt"
+ },
+ "slot/tool_call_value/quote": {
+  "len": 1618,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1361
+   ],
+   [
+    1386,
+    1389
+   ],
+   [
+    1391,
+    1407
+   ],
+   [
+    1489,
+    1501
+   ],
+   [
+    1546,
+    1566
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "eaf21d8829981b9f78279aa4fa9b521bb256a41f3a24563dae823c29e1ab4f6e",
+  "type": "RenderedPrompt"
+ },
+ "slot/tool_result/part": {
+  "len": 1605,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1488
+   ],
+   [
+    1533,
+    1553
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "490707a79a99aaee50ef103611a504bd6b29e57a2febc319aac73e7d17f727a7",
+  "type": "RenderedPrompt"
+ },
+ "slot/tool_result/plain": {
+  "len": 1601,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1549
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "43c8870596182eab21f2a5e70560b876c7c7c305f1637db210a34472867ae4ee",
+  "type": "RenderedPrompt"
+ },
+ "slot/tool_result/quote": {
+  "len": 1618,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1501
+   ],
+   [
+    1546,
+    1566
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "6a980a4e37104828cf7b3f66891f2b7cb7e2f509990f709028604ab943f774e5",
+  "type": "RenderedPrompt"
+ },
+ "slot/user/part": {
+  "len": 1605,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1553
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "3fd3447df4e53f78b096d84f1f642c816a4badc41d9b1753b6546d54707434f0",
+  "type": "RenderedPrompt"
+ },
+ "slot/user/plain": {
+  "len": 1601,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1549
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "43c8870596182eab21f2a5e70560b876c7c7c305f1637db210a34472867ae4ee",
+  "type": "RenderedPrompt"
+ },
+ "slot/user/quote": {
+  "len": 1618,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1566
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "b3c01350f6a167116156c2af440c97c2b34dd25bd8f1a1985d9aca373ca76961",
+  "type": "RenderedPrompt"
+ },
+ "slot/user_first/part": {
+  "len": 1605,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1203
+   ],
+   [
+    1244,
+    1254
+   ],
+   [
+    1265,
+    1285
+   ],
+   [
+    1309,
+    1320
+   ],
+   [
+    1333,
+    1339
+   ],
+   [
+    1341,
+    1348
+   ],
+   [
+    1373,
+    1376
+   ],
+   [
+    1378,
+    1394
+   ],
+   [
+    1476,
+    1488
+   ],
+   [
+    1533,
+    1553
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "4cc2f37e2030a19c28650b63b2f76728e4851923cbaffb827930c9448ec1266a",
+  "type": "RenderedPrompt"
+ },
+ "slot/user_first/plain": {
+  "len": 1601,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1199
+   ],
+   [
+    1240,
+    1250
+   ],
+   [
+    1261,
+    1281
+   ],
+   [
+    1305,
+    1316
+   ],
+   [
+    1329,
+    1335
+   ],
+   [
+    1337,
+    1344
+   ],
+   [
+    1369,
+    1372
+   ],
+   [
+    1374,
+    1390
+   ],
+   [
+    1472,
+    1484
+   ],
+   [
+    1529,
+    1549
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "43c8870596182eab21f2a5e70560b876c7c7c305f1637db210a34472867ae4ee",
+  "type": "RenderedPrompt"
+ },
+ "slot/user_first/quote": {
+  "len": 1618,
+  "media": [],
+  "model": "caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",
+  "payload": [
+   [
+    81,
+    301
+   ],
+   [
+    1129,
+    1151
+   ],
+   [
+    1179,
+    1216
+   ],
+   [
+    1257,
+    1267
+   ],
+   [
+    1278,
+    1298
+   ],
+   [
+    1322,
+    1333
+   ],
+   [
+    1346,
+    1352
+   ],
+   [
+    1354,
+    1361
+   ],
+   [
+    1386,
+    1389
+   ],
+   [
+    1391,
+    1407
+   ],
+   [
+    1489,
+    1501
+   ],
+   [
+    1546,
+    1566
+   ]
+  ],
+  "profile": "qwen3.8-fable-distill-v",
+  "sha": "b6489319686494f5691dce495d5dfeddb281be45bb8b0c09817de332be5f9a77",
+  "type": "RenderedPrompt"
+ }
+}
