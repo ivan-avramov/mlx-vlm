@@ -13,7 +13,6 @@ supplies the processor's expansion counts; the quoted request must give the same
 features and the ids ``stl_helpers.expected_ids`` derives (payload as ordinary ids).
 """
 
-
 import numpy as np
 import pytest
 import stl_helpers as H

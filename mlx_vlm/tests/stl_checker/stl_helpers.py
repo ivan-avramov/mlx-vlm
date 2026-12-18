@@ -42,7 +42,9 @@ MODEL_NAME = "Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed"
 MODEL_REPO = "caslca/" + MODEL_NAME
 HERE = Path(__file__).parent
 FIXTURES = HERE / "fixtures"
-MATERIAL = HERE / "fixtures" / "material"  # the spec material (V's template, added tokens), vendored at acceptance
+MATERIAL = (
+    HERE / "fixtures" / "material"
+)  # the spec material (V's template, added tokens), vendored at acceptance
 
 
 class HarnessError(Exception):
