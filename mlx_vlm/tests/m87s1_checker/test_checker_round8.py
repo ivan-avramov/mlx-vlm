@@ -21,7 +21,6 @@ the cut).  Every turn is driven as a served request: ``select``, the prefill's c
 + served reply, ``end_request``.
 """
 
-
 import mlx.core as mx
 import pytest
 
