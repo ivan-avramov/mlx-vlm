@@ -595,6 +595,9 @@ def prepare_generation(prompt, images, audio, args, videos):
 
 class ContinuationTokens:
     def __init__(self, iterator, state, prefix_token):
+        # Fork (C461 fix round 2): the parsers are seeded with ``state.replay``
+        # (the continued text with client payload masked), not ``state.prefix``,
+        # so a quoted delimiter in the continued message never moves their state.
         self.iterator, self.state = iterator, state
         self.prefix_token = prefix_token if state.replay else None
         cursor = len(state.record.parts)
