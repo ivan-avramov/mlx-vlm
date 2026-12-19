@@ -8,6 +8,7 @@ import sys  # Fork: M34 startup evidence must reach worker stderr.
 import time
 from collections import deque
 from contextlib import ExitStack, nullcontext
+from contextvars import ContextVar  # Fork (C461): render for the budget scans
 from dataclasses import dataclass, field
 from queue import Empty as QueueEmpty
 from queue import Queue
@@ -51,6 +52,10 @@ from ..generate.diffusion import (
 from ..kv_quant import kv_bits_for_model  # Fork: serving and packed-kernel policy.
 from ..load_progress import ModelLoadCancelled
 from ..models.cache import cache_nbytes
+from ..prompt_provenance import (  # Fork (C461): provenance-aware budget scans
+    has_provenance,
+    trusted_view,
+)
 from ..prompt_utils import (  # Fork: fork-only, the THINKING_FORMATS registry (1c3f1e50)
     cached_special_token_encode,
     detect_thinking_format,
@@ -89,6 +94,11 @@ DEFAULT_ENABLE_THINKING = False
 METRICS_HISTORY_LIMIT = 100
 METRICS_RECENT_LIMIT = 32
 _DRAFT_BLOCK_SIZE_FROM_ENV = object()
+# Fork (C461): the render ``generate`` is preprocessing, for the thinking-budget
+# delimiter scans (ResponseGenerator._make_thinking_budget_criteria).
+_THINKING_SCAN_PROMPT: ContextVar = ContextVar(
+    "c461_thinking_scan_prompt", default=None
+)
 
 # Fork: this block of constants is fork-only — TOKEN_QUEUE_TIMEOUT_SECS,
 # CACHED_PATH_HEARTBEAT_INTERVAL_SECS and STREAM_TELEMETRY_INTERVAL all serve the
@@ -2286,9 +2296,15 @@ class ResponseGenerator:
                     if actual != expected:
                         break
                     args.cache_checkpoint_len += 1
-            thinking_budget_criteria = self._make_thinking_budget_criteria(
-                args, raw_inputs.get("input_ids")
-            )
+            # Fork (C461): the budget's delimiter scans read this render's
+            # provenance (the call keeps its two-argument shape).
+            scan_token = _THINKING_SCAN_PROMPT.set(prompt)
+            try:
+                thinking_budget_criteria = self._make_thinking_budget_criteria(
+                    args, raw_inputs.get("input_ids")
+                )
+            finally:
+                _THINKING_SCAN_PROMPT.reset(scan_token)
         prompt_tokens = _count_prompt_tokens(raw_inputs)
         _apply_generation_budget(args, prompt_tokens)
 
@@ -3381,9 +3397,23 @@ class ResponseGenerator:
         return thinking_start_token_id, thinking_end_token_id
 
     def _prompt_has_open_thinking(
-        self, args: GenerationArguments, input_ids: mx.array
+        self, args: GenerationArguments, input_ids: mx.array, prompt=None
     ) -> bool:
+        # Fork (C461): with the render's provenance (``prompt``, or the one
+        # ``generate`` is preprocessing) the template's markers decide; the
+        # decoded ids cannot tell a quoted opener from a real one.
         if not args.enable_thinking:
+            return False
+        prompt = _THINKING_SCAN_PROMPT.get() if prompt is None else prompt
+        if has_provenance(prompt):
+            text = trusted_view(prompt)
+            if prompt_is_inside_thinking(text):
+                return True
+            start, end = args.thinking_start_token, args.thinking_end_token
+            if start:
+                last_start = text.rfind(start)
+                last_end = text.rfind(end) if end else -1
+                return last_start >= 0 and last_end < last_start
             return False
         # Detect an open thinking block across ALL registered formats, not
         # just the hardcoded <think>. Gemma 4 opens with <|think|> (system
@@ -3473,20 +3503,28 @@ class ResponseGenerator:
         ]
 
     def _make_thinking_budget_criteria(
-        self, args: GenerationArguments, input_ids: mx.array
+        self, args: GenerationArguments, input_ids: mx.array, prompt=None
     ) -> Optional[ThinkingBudgetCriteria]:
         if args.thinking_budget is None:
             return None
         tokenizer = self.tokenizer
         thinking_start_token = args.thinking_start_token or DEFAULT_THINKING_START_TOKEN
         thinking_end_token = args.thinking_end_token or DEFAULT_THINKING_END_TOKEN
-        prompt_preopens_thinking = self._prompt_has_open_thinking(args, input_ids)
+        prompt = _THINKING_SCAN_PROMPT.get() if prompt is None else prompt
+        prompt_preopens_thinking = self._prompt_has_open_thinking(
+            args, input_ids, prompt=prompt
+        )
         # Fork: feed the criteria the model's real delimiters via the registry,
         # preferring a single-token closer so the forced close sequence is
         # exact. The hardcoded <think>/</think> are not real tokens for
         # families like Gemma 4 (opener <|think|>, closer <channel|>); see
         # prompt_utils.THINKING_FORMATS. Mirrors the dispatch.py path.
-        fmt = detect_thinking_format(tokenizer.decode(input_ids.flatten().tolist()))
+        # Fork (C461): detected on the template's bytes when provenance exists.
+        fmt = detect_thinking_format(
+            trusted_view(prompt)
+            if has_provenance(prompt)
+            else tokenizer.decode(input_ids.flatten().tolist())
+        )
         if fmt is not None:
             thinking_start_token = fmt.openers[0]
             thinking_end_token = fmt.closers[0]

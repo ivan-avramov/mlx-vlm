@@ -1279,7 +1279,7 @@ def get_chat_template(
 
         return str(content) if content is not None else ""
 
-    def _messages_to_plain_prompt() -> str:
+    def _messages_to_plain_prompt(messages=messages) -> str:
         image_token = _get_image_token()
         video_token = _get_video_token()
         normalized = []
@@ -1322,6 +1322,18 @@ def get_chat_template(
             lines.append("Assistant:")
 
         return "\n".join(lines).strip()
+
+    def _plain_prompt() -> str:
+        # Fork (C461 fix round 4): the plain fallback (no chat template) warns on
+        # a quoted special-token spelling like an unaudited template does.
+        from .prompt_provenance import warn_unaudited_plain
+
+        return warn_unaudited_plain(
+            _messages_to_plain_prompt(),
+            processor=processor,
+            messages=messages,
+            render=_messages_to_plain_prompt,
+        )
 
     def _missing_template_error(error: Exception) -> bool:
         message = str(error)
@@ -1382,7 +1394,7 @@ def get_chat_template(
                 template_processor = processor
 
         if template_processor is None:
-            return _messages_to_plain_prompt()
+            return _plain_prompt()
 
         template_kwargs = dict(kwargs)
         if "tools" in template_kwargs:
@@ -1401,18 +1413,34 @@ def get_chat_template(
             )
 
         try:
-            return template_processor.apply_chat_template(
+            rendered = template_processor.apply_chat_template(
                 messages,
                 tokenize=tokenize,
                 add_generation_prompt=add_generation_prompt,
                 **template_kwargs,
             )
+            if tokenize:
+                return rendered
+            # Fork (C461): the render carries the provenance of its characters
+            # (payload vs template output vs real media placeholders) so a quoted
+            # special-token spelling is encoded as text. Unannotated it equals
+            # today's render; outside an audited profile it is returned as is.
+            from .prompt_provenance import annotate_render
+
+            return annotate_render(
+                rendered,
+                template_processor=template_processor,
+                processor=processor,
+                messages=messages,
+                template_kwargs=template_kwargs,
+                add_generation_prompt=add_generation_prompt,
+            )
         except ValueError as e:
             if chat_template_override is None and _missing_template_error(e):
-                return _messages_to_plain_prompt()
+                return _plain_prompt()
             raise
     except AttributeError:
-        return _messages_to_plain_prompt()
+        return _plain_prompt()
 
 
 def apply_chat_template(

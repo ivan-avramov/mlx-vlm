@@ -1093,24 +1093,28 @@ def _compute_anchor_before_latest_user_offset(
     character position of that marker becomes the anchor's substring
     boundary; we re-tokenize just the prefix and return its token count.
     """
+    from ..prompt_provenance import encode_prompt_ids, trusted_view
     from ..prompt_utils import USER_TURN_OPEN_MARKERS
 
+    # Fork (C461): search the template's markers only (payload masked, same
+    # length), and count the prefix with the served encoder, so a quoted
+    # `<|im_start|>user\n` neither moves the anchor nor miscounts it.
+    scan = trusted_view(formatted_prompt)
     last_pos = -1
     for marker in USER_TURN_OPEN_MARKERS:
-        idx = formatted_prompt.rfind(marker)
+        idx = scan.rfind(marker)
         if idx > last_pos:
             last_pos = idx
     if last_pos < 0:
         return None
 
     prefix = formatted_prompt[:last_pos]
-    from ..prompt_utils import _encode_retrying_on_borrow_error
 
     try:
         # Retried past pyo3's transient "Already borrowed" (M48 live find,
         # 2026-09-28: this exact call raised it on the GPU thread while the
         # HTTP thread tokenised the next request; the request 500'd).
-        prefix_ids = _encode_retrying_on_borrow_error(tokenizer, prefix)
+        prefix_ids = encode_prompt_ids(tokenizer, prefix)
     except TypeError:
         # Some tokenizers (e.g. SentencePiece-only) don't accept
         # ``add_special_tokens``; fall back to plain encode.

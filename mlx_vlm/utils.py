@@ -27,6 +27,9 @@ from PIL import Image, ImageOps
 from transformers import AutoProcessor
 from transformers.processing_utils import ProcessorMixin
 
+from . import (
+    prompt_provenance as _prompt_provenance,  # Fork (C461): provenance encoding
+)
 from .load_progress import (
     LoadingProgress,
     ModelLoadCancelled,
@@ -2113,6 +2116,25 @@ def prepare_inputs(
         # Ensure pad_token exists when padding text-only inputs
         if padding and tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
+        # Fork (C461): a render whose payload holds a special-token spelling is
+        # encoded with provenance (quoted spellings stay text); every other
+        # prompt takes the tokenizer call below unchanged.
+        provenance_inputs = _prompt_provenance.encode_text_inputs(
+            tokenizer,
+            prompts,
+            add_special_tokens=add_special_tokens,
+            padding=padding,
+            padding_side=padding_side,
+            length_kwargs={
+                key: kwargs[key]
+                for key in kwargs.keys() & _tokenizer_length_kwargs(type(tokenizer))
+            },
+        )
+        if provenance_inputs is not None:
+            return {
+                "input_ids": mx.array(provenance_inputs["input_ids"]),
+                "attention_mask": mx.array(provenance_inputs["attention_mask"]),
+            }
         inputs = tokenizer(
             prompts,
             add_special_tokens=add_special_tokens,
@@ -2323,16 +2345,44 @@ def prepare_inputs(
                 extra["fps"] = video_fps
             if video_metadata is not None:
                 extra["video_metadata"] = video_metadata
-        inputs = process_inputs_with_fallback(
-            processor,
-            images=images,
-            audio=audio,
-            prompts=prompts,
-            padding=padding,
-            add_special_tokens=add_special_tokens,
-            **extra,
-            **kwargs,
+        # Fork (C461): quoted media spellings never reach the processor's string
+        # expansion; unchanged (same processor, same prompts) for clean prompts.
+        call_processor, call_prompts = _prompt_provenance.processor_for_prompts(
+            processor, prompts
         )
+        try:
+            inputs = process_inputs_with_fallback(
+                call_processor,
+                images=images,
+                audio=audio,
+                prompts=call_prompts,
+                padding=padding,
+                add_special_tokens=add_special_tokens,
+                **extra,
+                **kwargs,
+            )
+        except Exception:
+            if not _prompt_provenance.fell_back(call_processor):
+                raise
+            inputs = None
+        if inputs is None or _prompt_provenance.fell_back(call_processor):
+            # Fork (C461 fix round 4): options the provenance encoding cannot
+            # honour -- today's request exactly: the original processor on the
+            # original (unmasked) prompts.
+            inputs = process_inputs_with_fallback(
+                processor,
+                images=images,
+                audio=audio,
+                prompts=(
+                    [str(p) for p in prompts]
+                    if isinstance(prompts, list)
+                    else str(prompts)
+                ),
+                padding=padding,
+                add_special_tokens=add_special_tokens,
+                **extra,
+                **kwargs,
+            )
 
         if "images" in inputs:
             inputs["pixel_values"] = inputs["images"]

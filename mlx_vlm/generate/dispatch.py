@@ -973,6 +973,36 @@ def _has_native_serial_preallocation(prompt_cache, capacity):
     return has_native_kv
 
 
+def _report_serial_media_bypass(request_id, prefill_tokens):
+    # Fork (P10, C461 scope 4): the serial media guard's fallback route line.
+    print(
+        f"SABLE_APC request={request_id} route=bypass restored_tokens=0 "
+        f"prefill_tokens={prefill_tokens} reason=media",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _has_single_user_marker_family(prompt) -> bool:
+    # Fork (C461): exactly one USER_TURN_OPEN_MARKERS family in the TEMPLATE's
+    # output (payload masked), for the before-user checkpoint hint.
+    from ..prompt_provenance import trusted_view
+
+    scan = trusted_view(prompt)
+    return sum(marker in scan for marker in USER_TURN_OPEN_MARKERS) == 1
+
+
+def _thinking_scan_text(prompt, tokenizer, token_ids) -> str:
+    # Fork (C461): the text the thinking-budget delimiters are detected on. The
+    # decoded served ids cannot tell a quoted `<|think|>` from a real opener;
+    # with provenance the render's template bytes decide (payload masked).
+    from ..prompt_provenance import has_provenance, trusted_view
+
+    if has_provenance(prompt):
+        return trusted_view(prompt)
+    return tokenizer.decode(token_ids)
+
+
 def _select_serial_prefix(
     coordinator,
     state,
@@ -1512,18 +1542,25 @@ def stream_generate(
     if serial_apc and apc_coordinator is not None:
         # The server screens out explicit masks, media and other payloads.
         # A direct caller or an accidental media placeholder must also stay cold.
-        if (
-            apc_tenant is None
-            or apc_manager.disk is not None
-            or apc_safe_prefix_min
+        media_guard = bool(
+            apc_safe_prefix_min
             or image is not None
             or pixel_values is not None
             or audio is not None
             or video is not None
+            or video_timing
+        )
+        if (
+            apc_tenant is None
+            or apc_manager.disk is not None
+            or media_guard
             or custom_inputs_embeds is not None
             or custom_mask is not None
-            or video_timing
         ):
+            if media_guard:
+                # Fork (P10, C461 scope 4): the media guard's fallback reports
+                # its route instead of serving the chat uncached silently.
+                _report_serial_media_bypass(serial_request_id, original_prompt_length)
             apc_coordinator = None
             if prompt_cache_state is not None:
                 prompt_cache_state.clear()
@@ -1768,7 +1805,7 @@ def stream_generate(
         # tokenize to subword pieces both ending in ">", so upstream's
         # `<think>`-id-in-prompt check reads False and the forced closer would
         # have been a bare ">". See prompt_utils.THINKING_FORMATS.
-        decoded_prompt = tokenizer.decode(full_input_ids_list)
+        decoded_prompt = _thinking_scan_text(prompt, tokenizer, full_input_ids_list)
         eff_start_token = thinking_start_token or DEFAULT_THINKING_START_TOKEN
         eff_end_token = thinking_end_token or DEFAULT_THINKING_END_TOKEN
         customized = (eff_start_token, eff_end_token) != (
@@ -1906,7 +1943,7 @@ def stream_generate(
                 serial_apc
                 and serial_before_user
                 and isinstance(prompt, str)
-                and sum(marker in prompt for marker in USER_TURN_OPEN_MARKERS) == 1
+                and _has_single_user_marker_family(prompt)
             ):
                 # Reuse the session anchor lookup, including a missing marker.
                 anchor = snapshot_at_offset

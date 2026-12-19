@@ -861,7 +861,7 @@ way. (This
 line goes stale on every restore that adds a guard — trust the run, not the number.)
 
 **Dependency floors are upstream's now** (`mlx>=0.32.4`, `mlx-audio>=0.6.2`,
-`transformers>=5.14.0`, `datasets>=4.0.0`). The lesson from the old `mlx-audio` 0.4.8 fork
+`datasets>=4.0.0`), except `transformers>=5.15.0` (fork, C461: the quoted-special-token profiles are audited from 5.15.0; upstream 5.14.0). The lesson from the old `mlx-audio` 0.4.8 fork
 bump still holds: a missing floor makes test files fail *at collection*, which pytest
 reports as `Interrupted` — the whole suite does not run, and a `| tail` of that output
 looks nothing like a test failure. If the suite reports errors rather than failures,
@@ -1157,7 +1157,7 @@ are disabled on the fork). Everything that used to be CI runs locally:
   0.32.3 is unsupported (exact verifier kernels are 0.32.4-only since #2527); a
   consumer on 0.32.3 must move to 0.32.4 in the same step it takes this fork
 - `mlx-audio` >= 0.6.2 — same floor as upstream (#2600, 2026-10-26 sync) (the old 0.4.8 fork bump is moot)
-- `transformers` >= 5.14.0 — configs, tokenizers, processors; keep
+- `transformers` >= 5.15.0 (fork; upstream 5.14.0 — C461's prompt profiles are audited from 5.15.0) — configs, tokenizers, processors; keep
   `huggingface-hub` < 2.0 when installing extras into an existing env (5.14 rejects 2.x)
 - `huggingface-hub` — model downloads
 - `Pillow`, `opencv-python`, `miniaudio` — image/video/audio

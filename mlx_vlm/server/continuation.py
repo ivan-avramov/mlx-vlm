@@ -39,6 +39,11 @@ class Generation:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     prompt: str | None = None
     initial_prefix: str = ""
+    # Fork (C461 fix round 4): the parsers' view of ``initial_prefix`` (client
+    # payload masked, same length) and the client's own continued strings, so
+    # assembled output gets the real text back (``StreamState.restore_*``).
+    initial_replay: str = ""
+    original: dict = field(default_factory=dict)
     parts: list[str] = field(default_factory=list)
     touched: float = field(default_factory=time.monotonic)
     session: InferenceSession | None = None
@@ -186,6 +191,20 @@ async def checkpoint_cleanup(interval=30):
             await asyncio.to_thread(store.clear)
 
 
+def _unmask(original, text):
+    # Fork (C461 fix round 4): ``(text, used)`` with the leading characters of
+    # ``text`` that are still the parsers' mask of ``original`` replaced by the
+    # client's characters; ``used`` is how many of ``original`` were consumed.
+    from ..prompt_provenance import MASK_CHAR
+
+    if not isinstance(text, str) or not original:
+        return text, 0
+    count = min(len(original), len(text))
+    if text[:count] != MASK_CHAR * count:
+        return text, 0
+    return original[:count] + text[count:], count
+
+
 class StreamState:
     def __init__(self, record, checkpoint=None):
         self.record = record
@@ -194,6 +213,18 @@ class StreamState:
         self.prefix = (
             record.initial_prefix + "".join(record.parts) if self.resuming else ""
         )
+        # Fork (C461 fix round 2, Sol 3): the text replayed through the stream
+        # parsers. The model gets ``prefix``; the parsers get its trusted view
+        # (client payload masked at the same length), so a quoted delimiter in
+        # the continued message never moves their state. Round 4: output
+        # assembly gets the client's text back from ``original``. A record
+        # without a parser view (none masked) replays its prefix as is.
+        self.replay = (
+            (record.initial_replay or record.initial_prefix) + "".join(record.parts)
+            if self.resuming
+            else ""
+        )
+        self.original = dict(record.original)
         self.previous = {
             key: int((checkpoint or {}).get(key, 0)) for key in ("content", "reasoning")
         }
@@ -273,6 +304,28 @@ class StreamState:
         if self.record.prompt is not None:
             event["continuation"] = self.checkpoint()
         return event
+
+    def restore_text(self, kind, text):
+        # Fork (C461 fix round 4): the parsers saw the continued client text
+        # masked; the leading ``len(original)`` characters of the parsed
+        # ``kind`` text are that view. Put the client's characters back where
+        # (and only where) they are still the mask.
+        return _unmask(self.original.get(kind) or "", text)[0]
+
+    def restore_output(self, items):
+        """Output items with the client's continued text in place of its
+        masked view (stored responses, retrieval, the next chained prompt)."""
+        remaining = {
+            key: self.original.get(key) or "" for key in ("content", "reasoning")
+        }
+        for item in items:
+            key = "reasoning" if item.get("type") == "reasoning" else "content"
+            for field_name in ("summary", "content"):
+                for part in item.get(field_name) or []:
+                    if isinstance(part, dict) and "text" in part and remaining[key]:
+                        part["text"], used = _unmask(remaining[key], part["text"])
+                        remaining[key] = remaining[key][used:]
+        return items
 
     def trim_output(self, items):
         remaining = dict(self.previous)
@@ -503,8 +556,20 @@ def render_prompt(template, *args, **kwargs):
             if left != right:
                 break
             boundary += 1
+        from ..prompt_provenance import trusted_view
+
         state.prefix = rendered[boundary:]
+        # Fork (C461 fix round 2, Sol 3): parsers are seeded from the template's
+        # structure only; the payload chars are masked (same length, so the
+        # already-delivered counts below still line up).
+        state.replay = trusted_view(state.prefix)
+        # Fork (C461 fix round 4): the record keeps the real prefix (for output
+        # and resume prefill accounting), its parser view, and the client's
+        # own strings for output assembly.
         state.record.initial_prefix = state.prefix
+        state.record.initial_replay = state.replay
+        state.original = {"content": content, "reasoning": reasoning}
+        state.record.original = dict(state.original)
         state.previous = {"content": len(content), "reasoning": len(reasoning)}
         state.remaining = dict(state.previous)
         state.delivered = dict(state.previous)
@@ -531,7 +596,7 @@ def prepare_generation(prompt, images, audio, args, videos):
 class ContinuationTokens:
     def __init__(self, iterator, state, prefix_token):
         self.iterator, self.state = iterator, state
-        self.prefix_token = prefix_token if state.prefix else None
+        self.prefix_token = prefix_token if state.replay else None
         cursor = len(state.record.parts)
         if self.prefix_token is not None and cursor:
             previous = state.record.session.history[cursor - 1]
@@ -540,7 +605,7 @@ class ContinuationTokens:
             self.prefix_token = SessionOutput(
                 replace(
                     previous.value,
-                    text=state.prefix,
+                    text=state.replay,
                     token=prefix_token.token,
                     logprobs=prefix_token.logprobs,
                     finish_reason=None,
@@ -612,7 +677,7 @@ def start_generation(
             raise
         session.context = context
     prefix = StreamingToken(
-        text=state.prefix, token=0, logprobs=0, finish_reason=None, token_count=0
+        text=state.replay, token=0, logprobs=0, finish_reason=None, token_count=0
     )
     return context, ContinuationTokens(iterator, state, prefix)
 
@@ -648,4 +713,4 @@ def stream_generation(generate, *, prompt, args, **kwargs):
         session = InferenceSession(ttl=CHECKPOINTS.ttl, source=iterator)
         state.record.session = session
     iterator = session.reader(len(state.record.parts), state.record.lease)
-    return ContinuationTokens(iterator, state, GenerationResult(text=state.prefix))
+    return ContinuationTokens(iterator, state, GenerationResult(text=state.replay))

@@ -346,7 +346,10 @@ def prompt_has_open_thinking(
     if not isinstance(prompt, str):
         return False
 
-    stripped_prompt = prompt.rstrip()
+    # Fork (C461): decided on the template's bytes (payload masked).
+    from ..prompt_provenance import trusted_view
+
+    stripped_prompt = trusted_view(prompt).rstrip()
     for start_marker, _ in ThinkingStreamState._build_open_close_markers(
         thinking_start_token, thinking_end_token
     ):

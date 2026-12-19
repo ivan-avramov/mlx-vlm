@@ -512,4 +512,6 @@ def test_health_without_the_mode_is_unchanged(client, monkeypatch):
         "loaded_tool_parser",
         "continuous_batching_enabled",
         "apc_enabled",
+        # C461 fix round 2 (Sol 1): per-model quoted-token profile state.
+        "prompt_profiles",
     }

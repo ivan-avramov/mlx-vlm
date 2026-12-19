@@ -43,9 +43,11 @@ from .generation import (
     _count_prompt_tokens,
     get_configured_context_limit,
 )
-from .request_normalization import (
+from .request_normalization import (  # Fork (C461): the model-aware thinking strip
     _chat_message_to_prompt,
     _normalize_instruction_messages,
+    _strip_assistant_thinking,
+    model_thinking_formats,
 )
 from .responses_state import (
     _response_items_to_chat,
@@ -719,6 +721,11 @@ async def compact_response_context(
     validate_items(items)
     limit = _context_limit(config)
     args = build_gen_args(request, processor, tenant_id=tenant)
+    model_formats = model_thinking_formats(processor)
+
+    def model_strip(content):  # Fork (C461 fix round 2)
+        return _strip_assistant_thinking(content, model_formats)
+
     tools = (
         request.tools
         if isinstance(request, ChatRequest)
@@ -729,7 +736,10 @@ async def compact_response_context(
         if generation_args is args:
             context = with_transient_context(context, request)
         if isinstance(request, ChatRequest):
-            messages = [_chat_message_to_prompt(item) for item in context]
+            # Fork (C461 fix round 2): the endpoint's strip, the model's markers.
+            messages = [
+                _chat_message_to_prompt(item, strip=model_strip) for item in context
+            ]
             _, images = _response_items_to_chat(
                 [item for item in context if item.get("role") == "user"]
             )
