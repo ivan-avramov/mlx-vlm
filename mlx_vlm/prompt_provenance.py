@@ -39,6 +39,7 @@ versus the processor's real media placeholders -- and encodes with it.
 from __future__ import annotations
 
 import bisect
+import contextvars
 import copy
 import hashlib
 import importlib
@@ -408,11 +409,16 @@ class EncoderProfile:
     models: Tuple[str, ...]
     template_sha256: str
     tokenizer_sha256: str  # of TOKENIZER_FILES
-    processor_sha256: str  # of PROCESSOR_FILES + processor class identity
+    # of PROCESSOR_FILES + processor class identity; None: audited as a bare
+    # tokenizer (no processor object, no media expansion)
+    processor_sha256: Optional[str]
     # Spellings the processor's string expansion consumes that are NOT added
     # tokens (added-token spellings are caught by the matcher already).
     processor_spellings: Tuple[str, ...]
     adapter: str  # key into _ADAPTERS
+    # Scope 5: key into _MESSAGE_PREPARERS -- what the endpoint hands the
+    # template for this profile before it renders (None: the messages as sent).
+    prepare_messages: Optional[str] = None
 
 
 # V (C461). Audited against caslca/Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed
@@ -422,8 +428,7 @@ class EncoderProfile:
 # defaults). Same key under transformers 5.15.0 (the serving stack) and 5.24.1
 # (this fork's venv). `Qwen3.8-27B-mlx-uniform-4bit` (@ 6302ea42) does NOT share
 # it: its template (12827f24...), tokenizer files and processor config files
-# all differ. It waits for its own profile; until then: today's encoding, an
-# ERROR at load if it is ever listed here, and the warning on quoted spellings.
+# all differ. It has its own profile, U_PROFILE below (scope 5).
 V_PROFILE = EncoderProfile(
     name="qwen3.8-fable-distill-v",
     models=("Qwen3.8-27B-Fable-Distill-OptiQ-4.5bpw-mixed",),
@@ -434,7 +439,99 @@ V_PROFILE = EncoderProfile(
     adapter="qwen3.8-v",
 )
 
-PROFILES: Tuple[EncoderProfile, ...] = (V_PROFILE,)
+# C461 scope 5. Audited against caslca/Qwen3.8-27B-mlx-uniform-4bit @ 6302ea42
+# (the cache's refs/main): chat_template.jinja, tokenizer.json and
+# tokenizer_config.json (no special_tokens_map.json / added_tokens.json),
+# preprocessor_config.json and video_preprocessor_config.json (no
+# processor_config.json), loaded as the fork's Qwen3VLProcessor /
+# Qwen3VLImageProcessor / Qwen3VLVideoProcessor. Its template is V's except that
+# a system / developer message after the first non-system message raises
+# (``_render_uniform_4bit``). Its tokenizer files differ from V's (pre-tokenizer
+# regex, ByteLevel decoder flags, tokenizer_class Qwen2Tokenizer, no
+# padding_side / processor_class) and load to the same 33 added tokens.
+U_PROFILE = EncoderProfile(
+    name="Qwen3.8-27B-mlx-uniform-4bit",
+    models=("Qwen3.8-27B-mlx-uniform-4bit",),
+    template_sha256="12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce",
+    tokenizer_sha256="11b36bd2174f77d324b27050584bdf158d9fab20c4c1fb1358f1d42004bd7088",
+    processor_sha256="92af16db251a31225b22bfd4112368a4c44eecd748889377ece0100758c07829",
+    processor_spellings=("<|placeholder|>",),
+    adapter="Qwen3.8-27B-mlx-uniform-4bit",
+)
+
+
+# Scope 5, track B. Audited against caslca/Qwen3.6-27B-Opus-Distill-OptiQ-4bit
+# @ 6eca8612 and caslca/Ornith-1.0-35B-mlx-uniform-4bit @ f3edbf91 (each the
+# cache's refs/main): chat_template.jinja, tokenizer.json, tokenizer_config.json
+# (no special_tokens_map.json / added_tokens.json), preprocessor_config.json,
+# video_preprocessor_config.json and processor_config.json, loaded as the fork's
+# Qwen3VLProcessor / Qwen3VLImageProcessor / Qwen3VLVideoProcessor (the same
+# classes, and so the same string expansion, as V's). Both tokenizers carry V's
+# 33 added tokens at V's ids, but their files differ from V's and from each
+# other's, so each model has its own key. The two templates differ only in the
+# assistant turn's thinking wrapper (see _render_think_split_template).
+OPUS_DISTILL_PROFILE = EncoderProfile(
+    name="qwen3.6-27b-opus-distill-optiq-4bit",
+    models=("Qwen3.6-27B-Opus-Distill-OptiQ-4bit",),
+    template_sha256="e84f32a23fdda27689f868aa4a1a5621f41133e51a48d7f3efcbea2839574259",
+    tokenizer_sha256="599a9005c519678bc630934f1e80d7323ed66e69446edd0bdff87ff30f3a6f62",
+    processor_sha256="17a3cccb21a9fbaf31ee28586522d4473718c3f4c01135ae54313ec32c6ef77d",
+    processor_spellings=("<|placeholder|>",),
+    adapter="think-split/after-last-query",
+    prepare_messages="keep-quoted-think-closers",
+)
+UNIFORM_MOE_PROFILE = EncoderProfile(
+    name="ornith-1.0-35b-mlx-uniform-4bit",
+    models=("Ornith-1.0-35B-mlx-uniform-4bit",),
+    template_sha256="182e77dd83bd8e9ca818b240b82e28f243762cd5dda32e6eef327df7b1cd107e",
+    tokenizer_sha256="1cf699d6707bb4a0163a44b09db4e2611a4f8343ffc54dbdd607ec2b3a2195e4",
+    processor_sha256="82b04c5c3a124754dcff1642ac19b51048e9b45f727d1c4af7783285ca5357fb",
+    processor_spellings=("<|placeholder|>",),
+    adapter="think-split/always",
+    prepare_messages="keep-quoted-think-closers",
+)
+
+# Text-only models (C461 scope 5, track C). Each loads as a BARE tokenizer
+# (``load_processor`` returns the tokenizer itself: no processor config files,
+# no image / video processor), so the processor part of the key is ``None``:
+# "no processor object; no media expansion". A loaded object that does carry a
+# processor misses the profile (see :func:`_mismatches`). No processor
+# spellings exist.
+#
+# mlx-community/Qwen2.5-1.5B-Instruct-4bit @ 8b403126: the template lives in
+# tokenizer_config.json; tokenizer files tokenizer.json, tokenizer_config.json,
+# special_tokens_map.json, added_tokens.json (22 added tokens).
+QWEN2_5_1_5B_INSTRUCT_4BIT_PROFILE = EncoderProfile(
+    name="Qwen2.5-1.5B-Instruct-4bit",
+    models=("Qwen2.5-1.5B-Instruct-4bit",),
+    template_sha256="d5495a1e5db0611132a97e46a65dbb64a642a499421228b9c8b93229097fa9a4",
+    tokenizer_sha256="d16a610f9bf9ce4aac6be0508c96695a6cbad81a0bfabd7601de2f75ad925062",
+    processor_sha256=None,
+    processor_spellings=(),
+    adapter="Qwen2.5-1.5B-Instruct-4bit",
+)
+# mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit @ 55ac8c89:
+# chat_template.jinja; tokenizer files tokenizer.json, tokenizer_config.json
+# (no special_tokens_map.json / added_tokens.json; 1000 added tokens).
+NVIDIA_NEMOTRON_3_5_LIGHTNING_30B_A3B_4BIT_PROFILE = EncoderProfile(
+    name="NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit",
+    models=("NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit",),
+    template_sha256="58933db77d3099b4f78c55a38347a72e1ea05b97d6bd8f38775303dc0194e0a9",
+    tokenizer_sha256="e6c391fa54196054702ff106116ac0ea3a188bd17d711b002c506448a0503c3c",
+    processor_sha256=None,
+    processor_spellings=(),
+    adapter="NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit",
+    prepare_messages="keep-quoted-think-markers-in-history",
+)
+
+PROFILES: Tuple[EncoderProfile, ...] = (
+    V_PROFILE,
+    U_PROFILE,
+    OPUS_DISTILL_PROFILE,
+    UNIFORM_MOE_PROFILE,
+    QWEN2_5_1_5B_INSTRUCT_4BIT_PROFILE,
+    NVIDIA_NEMOTRON_3_5_LIGHTNING_30B_A3B_4BIT_PROFILE,
+)
 _PROFILES_BY_NAME = {p.name: p for p in PROFILES}
 
 # Media spellings a processor class's string expansion consumes besides its
@@ -491,8 +588,10 @@ def _mismatches(profile, template, tokenizer, processor) -> List[str]:
         out.append("tokenizer files")
     elif key.problem:
         out.append(f"tokenizer ({key.problem})")
-    p_hash = processor_fingerprint(processor)
-    if p_hash is not None and p_hash != profile.processor_sha256:
+    # Exact, ``None`` included: a profile audited as a bare tokenizer
+    # (processor_sha256 None) misses any loaded object that carries a
+    # processor, and a profile audited with a processor misses an absent one.
+    if processor_fingerprint(processor) != profile.processor_sha256:
         out.append("processor")
     return out
 
@@ -1297,20 +1396,7 @@ def _annotate(
         else:
             text = "".join(t for t, _ in segments)
             if text == rendered:
-                payload, media, pos = [], [], 0
-                for t, kind in segments:
-                    if kind == PAYLOAD:
-                        payload.append((pos, pos + len(t)))
-                    elif kind == MEDIA:
-                        media.append((pos, pos + len(t)))
-                    pos += len(t)
-                return RenderedPrompt(
-                    rendered,
-                    payload,
-                    profile=profile.name,
-                    model=model_label(tokenizer),
-                    media_spans=media,
-                )
+                return _rendered_from_segments(segments, profile, tokenizer)
             reason = "adapter render differs from the template's render"
     if _render_quotes_a_spelling(
         rendered,
@@ -1329,6 +1415,24 @@ def _annotate(
             reason,
         )
     return rendered
+
+
+def _rendered_from_segments(segments, profile, tokenizer) -> RenderedPrompt:
+    """The :class:`RenderedPrompt` of an adapter's segments."""
+    payload, media, pos = [], [], 0
+    for t, kind in segments:
+        if kind == PAYLOAD:
+            payload.append((pos, pos + len(t)))
+        elif kind == MEDIA:
+            media.append((pos, pos + len(t)))
+        pos += len(t)
+    return RenderedPrompt(
+        "".join(t for t, _ in segments),
+        payload,
+        profile=profile.name,
+        model=model_label(tokenizer),
+        media_spans=media,
+    )
 
 
 def _iter_strings(value, *, keys=True):
@@ -1827,7 +1931,1186 @@ def _render_v(messages, template_kwargs, add_generation_prompt, template_process
     return out
 
 
-_ADAPTERS = {"qwen3.8-v": _render_v}
+def _render_uniform_4bit(
+    messages, template_kwargs, add_generation_prompt, template_processor
+):
+    """`Qwen3.8-27B-mlx-uniform-4bit`'s ``chat_template.jinja`` (sha256
+    ``U_PROFILE.template_sha256``) as provenance segments.
+
+    The template is V's but for one branch: inside the message loop it renders
+    ``content`` (with vision counting) BEFORE the role test and then raises
+    'System message must be at the beginning.' for a system / developer message
+    after the leading run, where V renders a system turn. Every other output
+    site is byte-identical to V's (audited line by line; the implementer report
+    lists them), so the render is V's port once that shape is refused. The real
+    render raises first on that shape, so the refusal is never reached from
+    ``annotate_render``; it keeps the adapter from deriving V's system turn."""
+    chat, _, _ = _hf_template_inputs(messages, template_kwargs, template_processor)
+    num_sys = 0
+    for index, m in enumerate(chat):
+        if num_sys == index and m.get("role") in ("system", "developer"):
+            num_sys += 1
+    if any(m.get("role") in ("system", "developer") for m in chat[num_sys:]):
+        raise _Unsupported("system message after the first non-system message")
+    return _render_v(
+        messages, template_kwargs, add_generation_prompt, template_processor
+    )
+
+
+# ---------------------------------------------------------------------------
+# Scope 5, track B: the think-split templates
+# ---------------------------------------------------------------------------
+#
+# Output-site audit of the two templates (OPUS_DISTILL_PROFILE,
+# UNIFORM_MOE_PROFILE; their only difference is site 9's wrapper):
+#
+#  1. render_content(): a string content -> PAYLOAD; a text item's ``text`` ->
+#     PAYLOAD; an image item -> optional 'Picture N: ' (TEMPLATE, with
+#     add_vision_id) + '<|vision_start|><|image_pad|><|vision_end|>' (MEDIA); a
+#     video item likewise with '<|video_pad|>' (MEDIA); images / videos in the
+#     system message raise. Every caller applies ``|trim``.
+#  2. tools: '<|im_start|>system\n# Tools...<tools>' (TEMPLATE), per tool
+#     '\n' (TEMPLATE) + ``tool | tojson`` (PAYLOAD: the client's schema),
+#     '\n</tools>' + the function-call instructions (TEMPLATE), then
+#     '\n\n' (TEMPLATE) + the leading system message's content (PAYLOAD) when
+#     non-empty, and '<|im_end|>\n' (TEMPLATE).
+#  3. no tools, leading system message: '<|im_start|>system\n' + content
+#     (PAYLOAD, also when empty) + '<|im_end|>\n'.
+#  4. the last-query scan (no output): branches on a user message's trimmed
+#     content starting / ending with '<tool_response>' -- payload decides a
+#     template branch, reproduced as is; no user query found raises.
+#  5. a system message anywhere but first raises; other roles raise.
+#  6. user: '<|im_start|>user\n' + content (PAYLOAD) + '<|im_end|>\n'.
+#  7. assistant reasoning: ``reasoning_content`` when it is a string (PAYLOAD,
+#     trimmed); otherwise, when the trimmed content holds '</think>', the
+#     template SPLITS the content: reasoning = the text before the first closer,
+#     right-stripped of '\n', after its last '<think>', left-stripped of '\n';
+#     content = the text after the last closer, left-stripped of '\n' (both
+#     still PAYLOAD -- substrings of client text; the deleted markers are client
+#     bytes that never reach the render). See _MESSAGE_PREPARERS for why a
+#     quoted closer does not reach this split on the served path.
+#  8. (no output) ``reasoning_content|trim``.
+#  9. assistant wrapper: '<|im_start|>assistant\n<think>\n' + reasoning +
+#     '\n</think>\n\n' + content (first model: only with preserve_thinking is
+#     true or after the last query, else '<|im_start|>assistant\n' + content;
+#     second model: always). Markers TEMPLATE, reasoning / content PAYLOAD.
+# 10. tool calls: '\n\n<tool_call>\n<function=' (first call, trimmed content
+#     non-empty) / '<tool_call>\n<function=' (first call, else) /
+#     '\n<tool_call>\n<function=' (later calls) (TEMPLATE) + ``name`` (PAYLOAD)
+#     + '>\n' (TEMPLATE); per argument '<parameter=' (TEMPLATE) + key (PAYLOAD)
+#     + '>\n' (TEMPLATE) + the value as is (a string) or ``tojson`` (PAYLOAD) +
+#     '\n</parameter>\n' (TEMPLATE); '</function>\n</tool_call>' (TEMPLATE);
+#     then '<|im_end|>\n'. Non-mapping arguments raise in the template.
+# 11. tool result: '<|im_start|>user' (TEMPLATE, unless the previous message is
+#     a tool result) + '\n<tool_response>\n' (TEMPLATE) + content (PAYLOAD) +
+#     '\n</tool_response>' (TEMPLATE) + '<|im_end|>\n' (TEMPLATE, unless the
+#     next message is a tool result).
+# 12. generation prompt: '<|im_start|>assistant\n' + '<think>\n\n</think>\n\n'
+#     (enable_thinking is false) or '<think>\n' (TEMPLATE).
+#
+# ``message.role`` is concatenated into sites 6 and 9 but only inside the
+# branch that tested it equal to 'user' / 'assistant', so it is template text.
+
+
+def _seq_slice(seq: _Seq, start: int, end: Optional[int] = None) -> _Seq:
+    """Characters ``[start, end)`` of ``seq``, kinds kept; ``end`` None means
+    the end of ``seq``. The one definition for both callers' shapes: track B's
+    think-split cuts pass ``(seq, start, end)``, track C's ``_seq_after_last``
+    passes ``(seq, start)`` and ``_seq_before_first`` ``(seq, 0, end)``."""
+    end = len(seq.text) if end is None else end
+    parts, pos = [], 0
+    for text, kind in seq.parts:
+        a, b = max(start, pos), min(end, pos + len(text))
+        if a < b:
+            parts.append((text[a - pos : b - pos], kind))
+        pos += len(text)
+    return _Seq(parts)
+
+
+def _seq_lstrip(seq: _Seq, chars: str) -> _Seq:
+    text = seq.text
+    return _seq_slice(seq, len(text) - len(text.lstrip(chars)), len(text))
+
+
+def _seq_rstrip(seq: _Seq, chars: str) -> _Seq:
+    return _seq_slice(seq, 0, len(seq.text.rstrip(chars)))
+
+
+_THINK_OPEN, _THINK_CLOSE = "<think>", "</think>"
+
+
+def _render_think_split_template(
+    messages,
+    template_kwargs,
+    add_generation_prompt,
+    template_processor,
+    *,
+    always_thinks: bool,
+):
+    """The two think-split templates (see the audit above) as provenance
+    segments. ``always_thinks``: the assistant wrapper of site 9 is
+    unconditional (UNIFORM_MOE_PROFILE) rather than conditional on
+    ``preserve_thinking`` / the last query (OPUS_DISTILL_PROFILE). Branches
+    follow the template line by line; any shape it would not render raises."""
+    chat, tools, kw = _hf_template_inputs(messages, template_kwargs, template_processor)
+    if not chat:
+        raise _Unsupported("no messages")
+    counts = {"image": 0, "video": 0}
+    add_vision_id = bool(kw.get("add_vision_id"))
+
+    def render_content(content, do_vision_count, is_system=False) -> _Seq:
+        if isinstance(content, str):
+            return _P(content)
+        if content is None:
+            return _Seq()
+        if isinstance(content, (list, tuple)):
+            parts = []
+            for item in content:
+                if not isinstance(item, dict):
+                    raise _Unsupported("non-mapping content item")
+                if (
+                    "image" in item
+                    or "image_url" in item
+                    or item.get("type") == "image"
+                ):
+                    if is_system:
+                        raise _Unsupported("image in system")
+                    if do_vision_count:
+                        counts["image"] += 1
+                    if add_vision_id:
+                        parts.append((f"Picture {counts['image']}: ", TEMPLATE))
+                    parts.append(("<|vision_start|><|image_pad|><|vision_end|>", MEDIA))
+                elif "video" in item or item.get("type") == "video":
+                    if is_system:
+                        raise _Unsupported("video in system")
+                    if do_vision_count:
+                        counts["video"] += 1
+                    if add_vision_id:
+                        parts.append((f"Video {counts['video']}: ", TEMPLATE))
+                    parts.append(("<|vision_start|><|video_pad|><|vision_end|>", MEDIA))
+                elif "text" in item:
+                    parts.extend(_P(item["text"]).parts)
+                else:
+                    raise _Unsupported("unexpected content item")
+            return _Seq(parts)
+        raise _Unsupported("unexpected content type")
+
+    def role(m):
+        return m.get("role") if isinstance(m, dict) else None
+
+    out: List[Tuple[str, str]] = []
+
+    def emit(*seqs: _Seq) -> None:
+        for seq in seqs:
+            out.extend(seq.parts)
+
+    leading_system = role(chat[0]) == "system"
+    if tools and isinstance(tools, (list, tuple)):
+        emit(_T("<|im_start|>system\n"), _T(_V_TOOLS_HEADER))
+        for tool in tools:
+            emit(_T("\n"), _P(_hf_tojson(tool)))
+        emit(_T("\n</tools>"), _T(_V_TOOLS_FOOTER))
+        if leading_system:
+            c = render_content(chat[0].get("content"), False, True).strip()
+            if c:
+                emit(_T("\n\n"), c)
+        emit(_T("<|im_end|>\n"))
+    elif leading_system:
+        c = render_content(chat[0].get("content"), False, True).strip()
+        emit(_T("<|im_start|>system\n"), c, _T("<|im_end|>\n"))
+
+    multi_step_tool, last_query_index = True, len(chat) - 1
+    for index in range(len(chat) - 1, -1, -1):
+        m = chat[index]
+        if multi_step_tool and role(m) == "user":
+            text = render_content(m.get("content"), False).strip().text
+            if not (
+                text.startswith("<tool_response>") and text.endswith("</tool_response>")
+            ):
+                multi_step_tool = False
+                last_query_index = index
+    if multi_step_tool:
+        raise _Unsupported("no user query")
+
+    preserve = kw.get("preserve_thinking") is True
+    for index, m in enumerate(chat):
+        content = render_content(m.get("content"), True).strip()
+        r = role(m)
+        if r == "system":
+            if index != 0:
+                raise _Unsupported("system message not first")
+        elif r == "user":
+            emit(_T("<|im_start|>user\n"), content, _T("<|im_end|>\n"))
+        elif r == "assistant":
+            raw_reasoning = m.get("reasoning_content")
+            if isinstance(raw_reasoning, str):
+                reasoning = _P(raw_reasoning)
+            else:
+                reasoning = _Seq()
+                text = content.text
+                if _THINK_CLOSE in text:
+                    head = _seq_rstrip(
+                        _seq_slice(content, 0, text.index(_THINK_CLOSE)), "\n"
+                    )
+                    opener = head.text.rfind(_THINK_OPEN)
+                    if opener >= 0:
+                        head = _seq_slice(
+                            head, opener + len(_THINK_OPEN), len(head.text)
+                        )
+                    reasoning = _seq_lstrip(head, "\n")
+                    tail = text.rindex(_THINK_CLOSE) + len(_THINK_CLOSE)
+                    content = _seq_lstrip(_seq_slice(content, tail, len(text)), "\n")
+            reasoning = reasoning.strip()
+            if always_thinks or preserve or index > last_query_index:
+                emit(
+                    _T("<|im_start|>assistant\n<think>\n"),
+                    reasoning,
+                    _T("\n</think>\n\n"),
+                    content,
+                )
+            else:
+                emit(_T("<|im_start|>assistant\n"), content)
+            calls = m.get("tool_calls")
+            if calls and isinstance(calls, (list, tuple)):
+                for j, call in enumerate(calls):
+                    if not isinstance(call, dict):
+                        raise _Unsupported("tool call shape")
+                    if "function" in call:
+                        call = call["function"]
+                        if not isinstance(call, dict):
+                            raise _Unsupported("tool call function shape")
+                    name = call.get("name")
+                    if not isinstance(name, str):
+                        raise _Unsupported("tool call name")
+                    if j == 0:
+                        lead = (
+                            "\n\n<tool_call>\n<function="
+                            if content.text.strip()
+                            else "<tool_call>\n<function="
+                        )
+                    else:
+                        lead = "\n<tool_call>\n<function="
+                    emit(_T(lead), _P(name), _T(">\n"))
+                    if "arguments" in call:
+                        args = call["arguments"]
+                        if not isinstance(args, dict):
+                            raise _Unsupported("argument type")
+                        for key, value in args.items():
+                            if not isinstance(key, str):
+                                raise _Unsupported("argument key")
+                            emit(_T("<parameter="), _P(key), _T(">\n"))
+                            emit(
+                                _P(
+                                    value
+                                    if isinstance(value, str)
+                                    else _hf_tojson(value)
+                                )
+                            )
+                            emit(_T("\n</parameter>\n"))
+                    emit(_T("</function>\n</tool_call>"))
+            emit(_T("<|im_end|>\n"))
+        elif r == "tool":
+            prev = chat[index - 1] if index > 0 else None
+            if prev and role(prev) != "tool":
+                emit(_T("<|im_start|>user"))
+            emit(_T("\n<tool_response>\n"), content, _T("\n</tool_response>"))
+            last = index == len(chat) - 1
+            if (not last and role(chat[index + 1]) != "tool") or last:
+                emit(_T("<|im_end|>\n"))
+        else:
+            raise _Unsupported("unexpected role")
+
+    if add_generation_prompt:
+        emit(_T("<|im_start|>assistant\n"))
+        if "enable_thinking" in kw and kw["enable_thinking"] is False:
+            emit(_T("<think>\n\n</think>\n\n"))
+        else:
+            emit(_T("<think>\n"))
+    return out
+
+
+def _render_think_split_after_last_query(*args):
+    return _render_think_split_template(*args, always_thinks=False)
+
+
+def _render_think_split_always(*args):
+    return _render_think_split_template(*args, always_thinks=True)
+
+
+# ---------------------------------------------------------------------------
+# Text-only template adapters (C461 scope 5, track C)
+# ---------------------------------------------------------------------------
+#
+# Both models below load as a bare tokenizer (no processor object, no media
+# expansion), so their renders carry no MEDIA segments. The helpers mirror the
+# Jinja semantics the two templates rely on: attribute access on a mapping
+# (``x.name`` is ``x["name"]``), ``default('', true)``, ``trim``, ``string``,
+# the ``mapping`` / ``sequence`` / ``string`` tests and transformers' ``tojson``.
+# The provenance cuts use the shared ``_seq_slice`` defined with track B's
+# think-split helpers above.
+
+_UNDEF = object()
+
+
+def _jget(obj, key):
+    """Jinja ``obj.key`` on the template data: the mapping's value or undefined."""
+    if isinstance(obj, dict) and key in obj:
+        return obj[key]
+    return _UNDEF
+
+
+def _jstring(value) -> str:
+    """Jinja's ``string`` filter / ``~`` operand (``soft_str``)."""
+    if value is _UNDEF:
+        return ""
+    return str(value)
+
+
+def _jsequence(value) -> bool:
+    """Jinja's ``sequence`` test, which is TRUE for a mapping too (``len`` and
+    ``__getitem__``; jinja2 3.1.6 ``tests.test_sequence``): every caller tests
+    ``mapping`` first, as the templates do."""
+    try:
+        len(value)
+        value.__getitem__
+    except Exception:  # noqa: BLE001 - the test's own semantics
+        return False
+    return True
+
+
+def _jiterable(value) -> bool:
+    """Jinja's ``iterable`` test."""
+    try:
+        iter(value)
+    except TypeError:
+        return False
+    return True
+
+
+def _jinja_json_or_string(value) -> str:
+    """``value | tojson`` for a mapping or a non-string sequence, else
+    ``value | string`` (the shape both templates use for argument values)."""
+    if isinstance(value, dict) or (_jsequence(value) and not isinstance(value, str)):
+        return _hf_tojson(value)
+    return _jstring(value)
+
+
+def _seq_after_last(seq: _Seq, marker: str) -> _Seq:
+    """``seq.split(marker)[-1]`` on the sequence's text, provenance kept."""
+    i = seq.text.rfind(marker)
+    return seq if i < 0 else _seq_slice(seq, i + len(marker))
+
+
+def _seq_before_first(seq: _Seq, marker: str) -> _Seq:
+    """``seq.split(marker)[0]`` on the sequence's text, provenance kept."""
+    i = seq.text.find(marker)
+    return seq if i < 0 else _seq_slice(seq, 0, i)
+
+
+def _payload_str(value, what: str) -> _Seq:
+    if not isinstance(value, str):
+        raise _Unsupported(f"non-string {what}")
+    return _P(value)
+
+
+# The literal text of mlx-community/Qwen2.5-1.5B-Instruct-4bit's template.
+_QWEN2_5_1_5B_INSTRUCT_4BIT_DEFAULT_SYSTEM = (
+    "You are Qwen, created by Alibaba Cloud."  # template text, allow-shorthand
+    " You are a helpful assistant."
+)
+_QWEN2_5_1_5B_INSTRUCT_4BIT_TOOLS_HEADER = (
+    "\n\n# Tools\n\nYou may call one or more functions to assist with the user "
+    "query.\n\nYou are provided with function signatures within <tools></tools> "
+    "XML tags:\n<tools>"
+)
+_QWEN2_5_1_5B_INSTRUCT_4BIT_TOOLS_FOOTER = (
+    "\n</tools>\n\nFor each function call, return a json object with function "
+    "name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n"
+    # the template's string literal holds doubled braces; Jinja writes them as is
+    '{{"name": <function-name>, "arguments": <args-json-object>}}\n</tool_call>'
+    "<|im_end|>\n"
+)
+
+
+def _render_qwen2_5_1_5b_instruct_4bit(
+    messages, template_kwargs, add_generation_prompt, template_processor
+):
+    """mlx-community/Qwen2.5-1.5B-Instruct-4bit's template (``tokenizer_config.json``,
+    sha256 in its profile) as provenance segments. Output sites:
+
+    * PAYLOAD: the leading system content, every user / later-system /
+      assistant content, each tool schema (``tool | tojson``), tool-call names,
+      tool-call arguments (``arguments | tojson``) and tool-result content.
+    * TEMPLATE: the role headers (``'<|im_start|>' + role`` for the three role
+      values the branch tests), the default system prompt, the tools header and
+      footer, ``<tool_call>`` / ``</tool_call>`` / ``<tool_response>`` wrappers,
+      ``<|im_end|>`` and the generation prompt.
+    * MEDIA: none (the template writes no media placeholder).
+
+    Messages with any other role render nothing, as in the template."""
+    chat, tools, _ = _hf_template_inputs(messages, template_kwargs, template_processor)
+    if not chat:
+        raise _Unsupported("no messages")
+    out: List[Tuple[str, str]] = []
+
+    def emit(*seqs: _Seq) -> None:
+        for seq in seqs:
+            out.extend(seq.parts)
+
+    def role(m):
+        r = _jget(m, "role")
+        if r is _UNDEF or not isinstance(r, str):
+            raise _Unsupported("message role")
+        return r
+
+    first_is_system = role(chat[0]) == "system"
+    if tools:
+        if not isinstance(tools, (list, tuple)):
+            raise _Unsupported("tools type")
+        emit(_T("<|im_start|>system\n"))
+        if first_is_system:
+            # ``{{- messages[0]['content'] }}``: any value, stringified
+            emit(_P(_jstring(_jget(chat[0], "content"))))
+        else:
+            emit(_T(_QWEN2_5_1_5B_INSTRUCT_4BIT_DEFAULT_SYSTEM))
+        emit(_T(_QWEN2_5_1_5B_INSTRUCT_4BIT_TOOLS_HEADER))
+        for tool in tools:
+            emit(_T("\n"), _P(_hf_tojson(tool)))
+        emit(_T(_QWEN2_5_1_5B_INSTRUCT_4BIT_TOOLS_FOOTER))
+    elif first_is_system:
+        emit(
+            _T("<|im_start|>system\n"),
+            _payload_str(_jget(chat[0], "content"), "system content"),
+            _T("<|im_end|>\n"),
+        )
+    else:
+        emit(
+            _T(
+                "<|im_start|>system\n"
+                + _QWEN2_5_1_5B_INSTRUCT_4BIT_DEFAULT_SYSTEM
+                + "<|im_end|>\n"
+            )
+        )
+
+    for index, m in enumerate(chat):
+        r = role(m)
+        calls = _jget(m, "tool_calls")
+        has_calls = calls is not _UNDEF and bool(calls)
+        if (
+            r == "user"
+            or (r == "system" and index != 0)
+            or (r == "assistant" and not has_calls)
+        ):
+            emit(
+                _T(f"<|im_start|>{r}\n"),
+                _payload_str(_jget(m, "content"), "content"),
+                _T("<|im_end|>\n"),
+            )
+        elif r == "assistant":
+            emit(_T("<|im_start|>assistant"))
+            content = _jget(m, "content")
+            if content is not _UNDEF and content:
+                emit(_T("\n"), _payload_str(content, "assistant content"))
+            if not isinstance(calls, (list, tuple)):
+                raise _Unsupported("tool_calls type")
+            for call in calls:
+                if not isinstance(call, dict):
+                    raise _Unsupported("tool call shape")
+                function = _jget(call, "function")
+                if function is not _UNDEF:
+                    call = function
+                    if not isinstance(call, dict):
+                        raise _Unsupported("tool call function shape")
+                name = _jget(call, "name")
+                arguments = _jget(call, "arguments")
+                if arguments is _UNDEF:
+                    raise _Unsupported("tool call without arguments")
+                emit(
+                    _T('\n<tool_call>\n{"name": "'),
+                    _P(_jstring(name)),  # ``{{- tool_call.name }}``
+                    _T('", "arguments": '),
+                    _P(_hf_tojson(arguments)),
+                    _T("}\n</tool_call>"),
+                )
+            emit(_T("<|im_end|>\n"))
+        elif r == "tool":
+            if index == 0 or role(chat[index - 1]) != "tool":
+                emit(_T("<|im_start|>user"))
+            emit(
+                _T("\n<tool_response>\n"),
+                _P(_jstring(_jget(m, "content"))),  # ``{{- message.content }}``
+                _T("\n</tool_response>"),
+            )
+            if index == len(chat) - 1 or role(chat[index + 1]) != "tool":
+                emit(_T("<|im_end|>\n"))
+        # any other role (or a leading system): the template writes nothing
+    if add_generation_prompt:
+        emit(_T("<|im_start|>assistant\n"))
+    return out
+
+
+_NVIDIA_NEMOTRON_3_5_LIGHTNING_30B_A3B_4BIT_TOOLS_HEADER = (
+    "# Tools\n\nYou have access to the following functions:\n\n<tools>"
+)
+# The tool-format instructions this template writes are V's, byte for byte.
+_NVIDIA_NEMOTRON_3_5_LIGHTNING_30B_A3B_4BIT_TOOLS_FOOTER = _V_TOOLS_FOOTER
+
+
+def _render_nvidia_nemotron_3_5_lightning_30b_a3b_4bit(
+    messages, template_kwargs, add_generation_prompt, template_processor
+):
+    """mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit's
+    ``chat_template.jinja`` (sha256 in its profile) as provenance segments.
+    Output sites:
+
+    * PAYLOAD: the leading system content; every tool's name, ``description |
+      trim``, each parameter's name, ``type | string``, ``description | trim``,
+      ``enum | tojson``, the extra keys AND their values (``render_extra_keys``
+      writes a client key as ``<key>``), ``required | tojson``; user / later
+      system / tool-result content; assistant content and ``reasoning_content``;
+      tool-call names, argument keys and values (``tojson`` or ``string``); the
+      role of a message outside user / system / assistant / tool (the template
+      writes it verbatim).
+    * TEMPLATE: role headers, ``<|im_end|>``, the tools header / XML wrappers /
+      footer, ``<think>\\n`` and ``</think>`` around replayed reasoning, the
+      ``<think></think>`` the template prepends to assistant content,
+      ``<tool_call>`` / ``<function=`` / ``<parameter=`` wrappers,
+      ``<tool_response>`` wrappers and the generation prompt (``<think>\\n`` or
+      ``<think></think>``).
+    * MEDIA: none.
+
+    The template's own tests on assistant content (``'<think>' in content``,
+    ``split('</think>')``) run on the combined text, exactly as Jinja does;
+    the provenance of what they keep is carried through the cut."""
+    chat, tools, kw = _hf_template_inputs(messages, template_kwargs, template_processor)
+    if not chat:
+        raise _Unsupported("no messages")
+    enable_thinking = kw.get("enable_thinking", True)
+    truncate = kw.get("truncate_history_thinking", True)
+
+    def role(m):
+        r = _jget(m, "role")
+        if not isinstance(r, str):
+            raise _Unsupported("message role")
+        return r
+
+    if role(chat[0]) == "system":
+        system = _payload_str(_jget(chat[0], "content"), "system content")
+        loop = chat[1:]
+    else:
+        system = _Seq()
+        loop = list(chat)
+    has_tools = False
+    if tools is not None:
+        try:
+            iter(tools)
+        except TypeError:
+            has_tools = False
+        else:
+            has_tools = len(tools) > 0
+    last_user = -1
+    for i, m in enumerate(loop):
+        if role(m) == "user":
+            last_user = i
+
+    out: List[Tuple[str, str]] = []
+
+    def emit(*seqs: _Seq) -> None:
+        for seq in seqs:
+            out.extend(seq.parts)
+
+    def trimmed(value) -> _Seq:
+        return _P(_jstring(value)).strip()
+
+    def extra_keys(mapping, handled) -> None:
+        if not isinstance(mapping, dict):
+            return
+        for key, value in mapping.items():
+            if key in handled:
+                continue
+            k = _P(_jstring(key))
+            if isinstance(value, dict) or (
+                _jsequence(value) and not isinstance(value, str)
+            ):
+                body = _P(_hf_tojson(value))
+            else:
+                body = _P(_jstring(value))
+            emit(_T("\n<"), k, _T(">"), body, _T("</"), k, _T(">"))
+
+    emit(_T("<|im_start|>system\n"), system)
+    if has_tools:
+        if system:
+            emit(_T("\n\n"))
+        emit(_T(_NVIDIA_NEMOTRON_3_5_LIGHTNING_30B_A3B_4BIT_TOOLS_HEADER))
+        for tool in tools:
+            if not isinstance(tool, dict):
+                raise _Unsupported("tool shape")
+            function = _jget(tool, "function")
+            if function is not _UNDEF:
+                tool = function
+                if not isinstance(tool, dict):
+                    raise _Unsupported("tool function shape")
+            emit(
+                _T("\n<function>\n<name>"),
+                _P(_jstring(_jget(tool, "name"))),
+                _T("</name>"),
+            )
+            description = _jget(tool, "description")
+            if description is not _UNDEF:
+                emit(_T("\n<description>"), trimmed(description), _T("</description>"))
+            emit(_T("\n<parameters>"))
+            # a ``parameters`` that is not a mapping: the template's ``is
+            # mapping`` guards skip the properties and extra keys, and its
+            # ``.required`` is undefined -- an empty block
+            params = _jget(tool, "parameters")
+            properties = _jget(params, "properties")
+            if isinstance(properties, dict):
+                for name, fields in properties.items():
+                    emit(_T("\n<parameter>"), _T("\n<name>"), _P(_jstring(name)))
+                    emit(_T("</name>"))
+                    kind = _jget(fields, "type")
+                    if kind is not _UNDEF:
+                        emit(_T("\n<type>"), _P(_jstring(kind)), _T("</type>"))
+                    pdesc = _jget(fields, "description")
+                    if pdesc is not _UNDEF:
+                        emit(
+                            _T("\n<description>"),
+                            trimmed(pdesc),
+                            _T("</description>"),
+                        )
+                    enum = _jget(fields, "enum")
+                    if enum is not _UNDEF:
+                        emit(_T("\n<enum>"), _P(_hf_tojson(enum)), _T("</enum>"))
+                    extra_keys(fields, ("name", "type", "description", "enum"))
+                    emit(_T("\n</parameter>"))
+            extra_keys(params, ("type", "properties", "required"))
+            required = _jget(params, "required")
+            if required is not _UNDEF:
+                emit(_T("\n<required>"), _P(_hf_tojson(required)), _T("</required>"))
+            emit(_T("\n</parameters>"))
+            extra_keys(tool, ("type", "name", "description", "parameters"))
+            emit(_T("\n</function>"))
+        emit(_T("\n</tools>"))
+        emit(_T(_NVIDIA_NEMOTRON_3_5_LIGHTNING_30B_A3B_4BIT_TOOLS_FOOTER))
+    emit(_T("<|im_end|>\n"))
+
+    for index, m in enumerate(loop):
+        r = role(m)
+        raw = _jget(m, "content")
+        if r == "assistant":
+            reasoning = _jget(m, "reasoning_content")
+            body = raw if raw is not _UNDEF and raw else ""
+            # ``content is string``: a non-string content (with no reasoning)
+            # stays as it is; the tool-call branch then writes none of it and
+            # the other branch writes it through ``| string``
+            content_is_string = True
+            if isinstance(reasoning, str) and reasoning.strip():
+                content = (
+                    _T("<think>\n")
+                    + _P(reasoning)
+                    + _T("</think>")
+                    + _P(_jstring(body))
+                )
+            elif not isinstance(body, str):
+                content, content_is_string = _P(_jstring(body)), False
+            elif "<think>" not in body and "</think>" not in body:
+                content = _T("<think></think>") + _P(body)
+            else:
+                content = _P(body)
+            calls = _jget(m, "tool_calls")
+            truncated = bool(truncate) and index < last_user
+            if calls is not _UNDEF and _jiterable(calls) and len(calls) > 0:
+                # ``is iterable``, then iterated as Jinja does (a mapping's
+                # keys, a string's characters)
+                emit(_T("<|im_start|>assistant\n"))
+                if content_is_string and content.strip():
+                    if not truncated:
+                        emit(content.strip(), _T("\n"))
+                    else:
+                        c = content
+                        if "</think>" in c.text:
+                            c = _seq_after_last(c, "</think>")
+                        elif "<think>" in c.text:
+                            c = _seq_before_first(c, "<think>")
+                        emit(_T("<think></think>"), c, _T("\n"))
+                else:
+                    emit(_T("<think></think>"))
+                for call in calls:
+                    # a non-mapping item (or ``function``) has no ``name`` /
+                    # ``arguments``: Jinja's attribute access is undefined
+                    function = _jget(call, "function")
+                    if function is not _UNDEF:
+                        call = function
+                    emit(
+                        _T("<tool_call>\n<function="),
+                        _P(_jstring(_jget(call, "name"))),
+                        _T(">\n"),
+                    )
+                    arguments = _jget(call, "arguments")
+                    if arguments is not _UNDEF:
+                        if not isinstance(arguments, dict):
+                            raise _Unsupported("tool call arguments shape")
+                        for key, value in arguments.items():
+                            emit(_T("<parameter="), _P(_jstring(key)), _T(">\n"))
+                            emit(
+                                _P(_jinja_json_or_string(value)),
+                                _T("\n</parameter>\n"),
+                            )
+                    emit(_T("</function>\n</tool_call>\n"))
+                emit(_T("<|im_end|>\n"))
+            elif not truncated:
+                emit(_T("<|im_start|>assistant\n"), content.strip(), _T("<|im_end|>\n"))
+            else:
+                c = content
+                if "<think>" in c.text and "</think>" in c.text:
+                    c = _T("<think></think>") + _seq_after_last(c, "</think>")
+                c = c.strip()
+                if c:
+                    emit(_T("<|im_start|>assistant\n"), c, _T("<|im_end|>\n"))
+                else:
+                    emit(_T("<|im_start|>assistant\n<|im_end|>\n"))
+        elif r in ("user", "system"):
+            emit(
+                _T(f"<|im_start|>{r}\n"),
+                _P(_jstring(raw)),  # ``message.content | string``
+                _T("<|im_end|>\n"),
+            )
+        elif r == "tool":
+            if index > 0 and role(loop[index - 1]) != "tool":
+                emit(_T("<|im_start|>user\n"))
+            emit(
+                _T("<tool_response>\n"),
+                _P(_jstring(raw)),  # ``{{- message.content }}``
+                _T("\n</tool_response>\n"),
+            )
+            is_last = index == len(loop) - 1
+            if (not is_last and role(loop[index + 1]) != "tool") or is_last:
+                emit(_T("<|im_end|>\n"))
+        else:
+            emit(
+                _T("<|im_start|>"),
+                _P(r),
+                _T("\n"),
+                _payload_str(raw, "content"),
+                _T("<|im_end|>\n"),
+            )
+    if add_generation_prompt:
+        if enable_thinking:
+            emit(_T("<|im_start|>assistant\n<think>\n"))
+        else:
+            emit(_T("<|im_start|>assistant\n<think></think>"))
+    return out
+
+
+_ADAPTERS = {
+    "qwen3.8-v": _render_v,  # V's adapter key, unchanged; allow-shorthand
+    "Qwen3.8-27B-mlx-uniform-4bit": _render_uniform_4bit,
+    "think-split/after-last-query": _render_think_split_after_last_query,
+    "think-split/always": _render_think_split_always,
+    "Qwen2.5-1.5B-Instruct-4bit": _render_qwen2_5_1_5b_instruct_4bit,
+    "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit": (
+        _render_nvidia_nemotron_3_5_lightning_30b_a3b_4bit
+    ),
+}
+
+
+# ---------------------------------------------------------------------------
+# Scope 5: what a profile hands its template (before the real render)
+# ---------------------------------------------------------------------------
+#
+# The think-split templates cut an assistant message's content at a quoted
+# '</think>' themselves (audit site 7) whenever ``reasoning_content`` is not a
+# string: ``Print </think> exactly.`` reaches the model as ``Print`` inside a
+# thinking block (second model) or as `` exactly.`` alone (first model, before
+# the last query) -- the same loss scope 1 removes from the endpoint's strip.
+# Under these profiles an assistant message whose content holds '</think>' is
+# therefore handed to the template with ``reasoning_content=""`` (an empty
+# string renders exactly as the template's own default reasoning), so its
+# content is rendered whole, as PAYLOAD -- EXCEPT the one shape whose reasoning
+# the server can identify: content that is a single leading
+# ``<think>...</think>`` block followed by the answer (one opener, one closer),
+# which the template keeps splitting exactly as today. Messages without
+# '</think>' in an assistant content are never touched, so a request without
+# that literal renders exactly as today; a message that is changed holds the
+# literal and is on the affected path anyway. The caller's messages are never
+# mutated. Content is inspected as the render writes it, a media part's block
+# included (fix round 1, Sol 2): text split around an image is not a leading
+# thinking block. NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit's preparer, whose
+# render gets client text put back, is described with it below.
+
+_TODAYS_RENDER: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "c461_todays_render", default=False
+)
+
+
+_IMAGE_BLOCK = "<|vision_start|><|image_pad|><|vision_end|>"
+_VIDEO_BLOCK = "<|vision_start|><|video_pad|><|vision_end|>"
+
+
+def _content_text(content) -> Optional[str]:
+    """The text render_content (audit site 1) writes for ``content``: the text
+    parts in order with each media part's block in its place, so a marker can
+    span adjacent text parts but never a media part, exactly as in the render
+    (fix round 1, Sol 2). (``add_vision_id``'s ``Picture N: `` label before a
+    block is template text that changes no marker test: the block alone is
+    already a boundary and never starts with a marker.) ``None`` for content
+    the render does not write as text."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, (list, tuple)):
+        return None
+    texts = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue  # the render raises; nothing to prepare
+        if "image" in item or "image_url" in item or item.get("type") == "image":
+            texts.append(_IMAGE_BLOCK)
+        elif "video" in item or item.get("type") == "video":
+            texts.append(_VIDEO_BLOCK)
+        elif isinstance(item.get("text"), str):
+            texts.append(item["text"])
+    return "".join(texts)
+
+
+def _quotes_a_think_closer(messages) -> bool:
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            if _THINK_CLOSE in (_content_text(message.get("content")) or ""):
+                return True
+    return False
+
+
+def _quotes_a_think_marker(messages) -> bool:
+    """Whether an assistant content, as either template family writes it
+    (render_content's text, or Jinja's ``string`` of a non-string value),
+    holds a thinking opener or closer: the gate of every preparer."""
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        texts = [_content_text(content) or ""]
+        if content is not None and not isinstance(content, str):
+            texts.append(_jstring(content))
+        if any(_THINK_OPEN in t or _THINK_CLOSE in t for t in texts):
+            return True
+    return False
+
+
+def _template_view(message: dict) -> dict:
+    """``message`` as the template sees it: after transformers' own aliasing of
+    the older reasoning field names, when the installed version has it."""
+    from transformers.utils import chat_template_utils as ctu
+
+    alias = getattr(ctu, "_alias_reasoning_fields", None)
+    return alias([dict(message)])[0] if callable(alias) else message
+
+
+def _has_string_reasoning(message: dict) -> bool:
+    """Whether the template will see a string ``reasoning_content``."""
+    return isinstance(_template_view(message).get("reasoning_content"), str)
+
+
+def _single_leading_think_block(text: str) -> bool:
+    """The one shape of inline reasoning the server can identify: content that
+    is a single leading ``<think>...</think>`` block followed by the answer
+    (one opener, one closer)."""
+    body = text.strip()
+    return (
+        body.startswith(_THINK_OPEN)
+        and body.count(_THINK_OPEN) == 1
+        and body.count(_THINK_CLOSE) == 1
+    )
+
+
+def _keep_quoted_think_closers(messages, template_kwargs):
+    out = None
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        text = _content_text(message.get("content"))
+        if text is None or _THINK_CLOSE not in text:
+            continue
+        if _has_string_reasoning(message):
+            continue
+        if _single_leading_think_block(text):
+            continue  # one identifiable leading block: the template's split
+        if out is None:
+            out = list(messages)
+        out[index] = {**message, "reasoning_content": ""}
+    return (messages if out is None else out), ()
+
+
+# NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit (fix round 1, Sol 1). With
+# ``truncate_history_thinking`` (default true) its template cuts the content of
+# an assistant turn before the last user query (template lines 113-128 with
+# tool calls, 150-160 without): after the LAST '</think>' (with tool calls,
+# else before the first '<think>'; without tool calls only when both markers
+# are present). Its ``content`` there is ``"<think>\n" ~ reasoning ~
+# "</think>" ~ content`` when the turn has a separate reasoning, so the cut
+# drops that reasoning -- and also every byte of the content before a QUOTED
+# closer: ``Print </think> exactly.`` reached the model as `` exactly.``.
+#
+# No message the template accepts keeps both the template's own structure and
+# such a content (``c.split('</think>')[-1]`` never keeps a '</think>', and
+# the untruncated branch drops the ``<think></think>`` marker for content
+# holding one). So the content of each turn whose cut would consume client text
+# is handed to the template as a SENTINEL -- a private-use string with no
+# marker, the content's edge whitespace kept around it -- and the template
+# decides everything (the truncation of the separate reasoning, its
+# ``<think></think>`` marker, trimming) exactly as for a clean answer. After
+# the real render has been checked against the adapter's render of the same
+# prepared messages, the sentinel is replaced by the client text, as PAYLOAD
+# (:func:`annotate_prepared_render`); if that check fails, the request is
+# rendered as sent (today). Untouched: a turn without a marker, the single
+# identifiable leading ``<think>...</think>`` block when it IS the turn's
+# reasoning (non-empty, and no separate reasoning beside it: the template's
+# split is then the truncation of identifiable reasoning), a turn whose client
+# text the cut keeps whole, a non-string content (the chat endpoint sends
+# assistant parts as text), every turn after the last user query, and
+# truncation off. So a request with no quoted marker in a history turn renders
+# exactly as today.
+#
+# Fix round 2: "the cut keeps the client text whole" is decided on positions in
+# the template's ``content`` string (its own prefix + the client's bytes), never
+# by searching the rendered text -- a substring test let the template's own
+# ``<think></think>`` stand in for a client ``</think>`` (``</think> tail``,
+# ``</think>``), and exempted ``<think>literal</think> rest`` even beside a
+# separate reasoning, where the block is client text, not the reasoning.
+
+
+def _history_separate_reasoning(view: dict) -> bool:
+    """Whether the template writes the turn's separate reasoning into its
+    ``content`` (lines 99-110: a non-blank string ``reasoning_content``)."""
+    reasoning = view.get("reasoning_content")
+    return isinstance(reasoning, str) and bool(reasoning.strip())
+
+
+def _history_content_prefix(view: dict, body: str) -> str:
+    """What the template's ``content`` (lines 99-110) puts BEFORE the client's
+    content string ``body``: ``content`` is this prefix + ``body``."""
+    if _history_separate_reasoning(view):
+        return "<think>\n" + view["reasoning_content"] + _THINK_CLOSE
+    if _THINK_OPEN not in body and _THINK_CLOSE not in body:
+        return "<think></think>"
+    return ""
+
+
+def _history_has_calls(calls) -> bool:
+    return calls is not None and _jiterable(calls) and len(calls) > 0
+
+
+def _history_kept_span(content: str, with_calls: bool) -> tuple:
+    """``(a, b)``: the slice of the template's ``content`` string a truncated
+    history turn keeps -- after the last '</think>' (tool-call branch, else
+    before the first '<think>'; the other branch only when both markers are
+    present). Only the trimming around it, which drops whitespace, is left."""
+    if with_calls:
+        if _THINK_CLOSE in content:
+            return content.rindex(_THINK_CLOSE) + len(_THINK_CLOSE), len(content)
+        if _THINK_OPEN in content:
+            return 0, content.index(_THINK_OPEN)
+    elif _THINK_OPEN in content and _THINK_CLOSE in content:
+        return content.rindex(_THINK_CLOSE) + len(_THINK_CLOSE), len(content)
+    return 0, len(content)
+
+
+def _history_cut_keeps_client_text(view: dict, body: str, with_calls: bool) -> bool:
+    """Whether every non-whitespace byte of the client's content ``body``
+    survives the template's cut: decided on positions in the ORIGINAL bytes,
+    so a marker the template adds itself can never stand in for client text."""
+    prefix = _history_content_prefix(view, body)
+    a, b = _history_kept_span(prefix + body, with_calls)
+    start = len(prefix) + len(body) - len(body.lstrip())
+    end = len(prefix) + len(body.rstrip())
+    return a <= start and b >= end
+
+
+def _history_reasoning_block(view: dict, body: str) -> bool:
+    """Whether ``body`` opens with the single identifiable inline thinking
+    block AND that block is the turn's reasoning: no separate reasoning
+    supplied, and the block is not empty (``<think></think>`` supplies none)."""
+    if _history_separate_reasoning(view) or not _single_leading_think_block(body):
+        return False
+    core = body.strip()
+    return bool(core[len(_THINK_OPEN) : core.index(_THINK_CLOSE)].strip())
+
+
+def _strings_of(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from _strings_of(k)
+            yield from _strings_of(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _strings_of(v)
+
+
+def _keep_quoted_think_markers_in_history(messages, template_kwargs):
+    unchanged = (messages, ())
+    if not messages or not template_kwargs.get("truncate_history_thinking", True):
+        return unchanged
+
+    def role(m):
+        return m.get("role") if isinstance(m, dict) else None
+
+    offset = 1 if role(messages[0]) == "system" else 0
+    loop = list(messages[offset:])
+    last_user = max((i for i, m in enumerate(loop) if role(m) == "user"), default=-1)
+    seen = None
+    out, restores = None, []
+    for i in range(last_user):
+        message = loop[i]
+        if role(message) != "assistant":
+            continue
+        view = _template_view(message)
+        body = view.get("content") or ""
+        if not isinstance(body, str) or not (
+            _THINK_OPEN in body or _THINK_CLOSE in body
+        ):
+            continue
+        if _history_reasoning_block(view, body):
+            continue  # identifiable reasoning: the template's own truncation
+        core = body.strip()
+        with_calls = _history_has_calls(view.get("tool_calls"))
+        if _history_cut_keeps_client_text(view, body, with_calls):
+            continue  # the cut keeps the client text whole
+        if seen is None:
+            seen = "".join(_strings_of(list(messages)))
+        n = len(restores)
+        sentinel = f"\U000f0000c461-{n}\U000f0001"
+        while sentinel in seen:
+            n += 1000
+            sentinel = f"\U000f0000c461-{n}\U000f0001"
+        lead = body[: len(body) - len(body.lstrip())]
+        trail = body[len(body.rstrip()) :]
+        if out is None:
+            out = list(messages)
+        out[offset + i] = {**message, "content": lead + sentinel + trail}
+        restores.append((sentinel, core))
+    return unchanged if out is None else (out, tuple(restores))
+
+
+_MESSAGE_PREPARERS = {
+    "keep-quoted-think-closers": _keep_quoted_think_closers,
+    "keep-quoted-think-markers-in-history": _keep_quoted_think_markers_in_history,
+}
+
+
+def prepare_render(messages, *, template_processor, processor, template_kwargs):
+    """``(messages, restores)``: the messages ``prompt_utils.get_chat_template``
+    hands the template, and the ``(sentinel, client text)`` pairs to put back
+    into its render (:func:`annotate_prepared_render`; ``()``: none). The
+    messages are ``messages`` itself unless the audited profile names a
+    preparer (see above) that changes one; never for a combination outside a
+    profile, nor inside :func:`todays_render`. The caller's messages are never
+    mutated."""
+    unchanged = (messages, ())
+    if _TODAYS_RENDER.get() or not isinstance(messages, (list, tuple)):
+        return unchanged
+    if not _quotes_a_think_marker(messages):
+        return unchanged
+    try:
+        tokenizer = _tokenizer_of(
+            processor if processor is not None else template_processor
+        )
+        if tokenizer is None or not hasattr(tokenizer, "added_tokens_decoder"):
+            return unchanged
+        template = _resolve_template(
+            template_processor, template_kwargs.get("chat_template")
+        )
+        profile = match_profile(template, tokenizer, processor)
+        if profile is None or profile.prepare_messages is None:
+            return unchanged
+        return _MESSAGE_PREPARERS[profile.prepare_messages](messages, template_kwargs)
+    except Exception as exc:  # noqa: BLE001 - never fail a request over this
+        logger.warning(
+            "prompt provenance: message preparation failed (%s: %s); rendered "
+            "as sent",
+            type(exc).__name__,
+            exc,
+        )
+        return unchanged
+
+
+def prepare_render_messages(
+    messages, *, template_processor, processor, template_kwargs
+):
+    """The messages of :func:`prepare_render` when its render needs nothing
+    put back; ``messages`` itself otherwise (sentinels never reach a caller
+    that does not restore them)."""
+    prepared, restores = prepare_render(
+        messages,
+        template_processor=template_processor,
+        processor=processor,
+        template_kwargs=template_kwargs,
+    )
+    return messages if restores else prepared
+
+
+def annotate_prepared_render(
+    rendered,
+    *,
+    restores,
+    template_processor,
+    processor,
+    messages,
+    template_kwargs: dict,
+    add_generation_prompt: bool,
+) -> Optional[RenderedPrompt]:
+    """The render of messages :func:`prepare_render` gave sentinels, with each
+    sentinel replaced by its client text as PAYLOAD; ``None`` (render the
+    request as sent instead) unless the profile's adapter reproduces
+    ``rendered`` exactly and each sentinel sits once inside a payload segment."""
+    try:
+        if not isinstance(rendered, str):
+            return None
+        tokenizer = _tokenizer_of(
+            processor if processor is not None else template_processor
+        )
+        template = _resolve_template(
+            template_processor, template_kwargs.get("chat_template")
+        )
+        profile = match_profile(template, tokenizer, processor)
+        if profile is None:
+            return None
+        segments = _ADAPTERS[profile.adapter](
+            messages, template_kwargs, add_generation_prompt, template_processor
+        )
+        if "".join(t for t, _ in segments) != rendered:
+            raise _Unsupported("adapter render differs from the template's render")
+        segments = list(segments)
+        for sentinel, text in restores:
+            hits = [i for i, (t, _) in enumerate(segments) if sentinel in t]
+            if rendered.count(sentinel) != 1 or len(hits) != 1:
+                raise _Unsupported("sentinel not written once")
+            t, kind = segments[hits[0]]
+            if kind != PAYLOAD:
+                raise _Unsupported("sentinel outside the payload")
+            segments[hits[0]] = (t.replace(sentinel, text), kind)
+        return _rendered_from_segments(segments, profile, tokenizer)
+    except Exception as exc:  # noqa: BLE001 - the request is rendered as sent
+        logger.warning(
+            "prompt provenance: prepared render not annotated (%s: %s); "
+            "rendered as sent",
+            type(exc).__name__,
+            exc,
+        )
+        return None
+
+
+class todays_render:
+    """Context manager: renders inside it get no profile message preparation
+    (``recertify_request``'s "today" side)."""
+
+    def __enter__(self):
+        self._token = _TODAYS_RENDER.set(True)
+        return self
+
+    def __exit__(self, *exc):
+        _TODAYS_RENDER.reset(self._token)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -1998,9 +3281,10 @@ def recertify_request(body: dict, model_dir, *, prefix_policy: bool = False) -> 
         out = prepare_inputs(processor, prompts=prompt, add_special_tokens=add_special)
         return [int(t) for t in out["input_ids"].reshape(-1).tolist()]
 
-    today_messages, today_prompt, today_rejected = render(
-        _legacy_strip_assistant_thinking
-    )
+    with todays_render():  # scope 5: no profile message preparation today
+        today_messages, today_prompt, today_rejected = render(
+            _legacy_strip_assistant_thinking
+        )
     new_messages, new_prompt, new_rejected = render(new_strip)
     today_ids = ids_of(None if today_prompt is None else str(today_prompt))
     new_ids = ids_of(new_prompt)
@@ -2023,10 +3307,16 @@ def recertify_request(body: dict, model_dir, *, prefix_policy: bool = False) -> 
 __all__ = [
     "EncoderProfile",
     "LegacyEncoding",
+    "NVIDIA_NEMOTRON_3_5_LIGHTNING_30B_A3B_4BIT_PROFILE",
+    "OPUS_DISTILL_PROFILE",
     "PROFILES",
+    "QWEN2_5_1_5B_INSTRUCT_4BIT_PROFILE",
     "RecertificationUnsupported",
     "RenderedPrompt",
+    "U_PROFILE",
+    "UNIFORM_MOE_PROFILE",
     "V_PROFILE",
+    "annotate_prepared_render",
     "annotate_render",
     "check_profile",
     "check_profile_at_load",
@@ -2038,12 +3328,15 @@ __all__ = [
     "match_profile",
     "ordinary_encoder",
     "payload_spans",
+    "prepare_render",
+    "prepare_render_messages",
     "private_encoders",
     "processor_for_prompts",
     "processor_fingerprint",
     "processor_media_spellings",
     "recertify_request",
     "scan_added_tokens",
+    "todays_render",
     "tokenizer_fingerprint",
     "trusted_view",
     "untrusted_matches",

@@ -9,12 +9,14 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+# the test modules import their siblings package-relatively: load them as the package's
+sys.path.insert(0, str(HERE.parent))
 import stl_cases as C  # noqa: E402
 import stl_cases_endpoints as E  # noqa: E402
 import stl_helpers as H  # noqa: E402
 import stl_matrix as M  # noqa: E402
-import test_j_candidate_review as J  # noqa: E402
-import test_k_media_slots as K  # noqa: E402
+from stl_checker import test_j_candidate_review as J  # noqa: E402
+from stl_checker import test_k_media_slots as K  # noqa: E402
 
 
 def record(prompt):

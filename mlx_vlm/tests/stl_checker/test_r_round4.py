@@ -149,7 +149,8 @@ def test_item4_processor_spelling_warns_when_a_media_part_makes_the_processor_ex
 
     from mlx_vlm.prompt_utils import apply_chat_template
 
-    u = H.load_other("caslca/Qwen3.8-27B-mlx-uniform-4bit")
+    # an unaudited model (no profile serves it; `Qwen3.8-27B-mlx-uniform-4bit` is audited, track A)
+    u = H.load_other("caslca/Qwen3.8-27B-Opus-Distill-v2-mlx-uniform-4bit")
     msgs = [
         {
             "role": "user",

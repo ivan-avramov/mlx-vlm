@@ -10,7 +10,8 @@ import threading
 
 import pytest
 import stl_helpers as H
-from test_b_quoted_payloads import SENT, sweep
+
+from .test_b_quoted_payloads import SENT, sweep
 
 # no newline / quote characters: tojson-serialised slots would escape them and the oracle
 # substitutes the payload verbatim
@@ -426,13 +427,15 @@ def test_a_one_byte_template_change_leaves_the_profile_and_warns(v, caplog):
 
 
 def test_uniform_4bit_sibling_is_outside_the_profile_and_warns(v, caplog):
-    """CLASS: spec scope 5 / 2a: `Qwen3.8-27B-mlx-uniform-4bit` may join V's profile only when the
-    profile key proves identical revisions; otherwise today's encoding + warning."""
+    """CLASS: spec scope 5 / 2a: a sibling checkpoint may join V's profile only when the profile
+    key proves identical revisions; otherwise today's encoding + warning. The sibling is
+    `Qwen3.8-27B-Opus-Distill-v2-mlx-uniform-4bit`, which no profile serves
+    (`Qwen3.8-27B-mlx-uniform-4bit` has its own profile since track A)."""
     from mlx_vlm.prompt_provenance import has_provenance
     from mlx_vlm.prompt_utils import apply_chat_template
 
     try:
-        u = H.load_other("caslca/Qwen3.8-27B-mlx-uniform-4bit")
+        u = H.load_other("caslca/Qwen3.8-27B-Opus-Distill-v2-mlx-uniform-4bit")
     except BaseException as exc:  # noqa: BLE001
         pytest.fail(f"harness: the sibling model could not be loaded: {exc}")
     prompt, warns = _warnings_for(

@@ -4,7 +4,8 @@ import logging
 import shutil  # noqa: F401
 
 import stl_helpers as H
-from test_o_round2 import QUOTE, _edit_template, _variant  # noqa: F401
+
+from .test_o_round2 import QUOTE, _edit_template, _variant  # noqa: F401
 
 
 def _health_states():

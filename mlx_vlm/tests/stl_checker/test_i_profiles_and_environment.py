@@ -8,9 +8,10 @@ CLASSES
   self-checks (all pass on the unmodified tree; a failure of the self-checks means the TESTS are
   wrong, not the candidate).
 
-Delivery 1 audits V only (spec 5), so ``Qwen2.5-1.5B-Instruct-4bit`` (a later delivery) is the
-out-of-profile model; its real tokenizer and template come from the Hugging Face cache and a
-missing model fails naming it.
+The out-of-profile model is ``Qwen3.8-27B-Opus-Distill-v2-mlx-uniform-4bit``, which no audited
+profile serves (integration of scope 5: ``Qwen2.5-1.5B-Instruct-4bit``, the delivery-1 stand-in,
+has its own profile since track C); its real tokenizer and template come from the Hugging Face
+cache and a missing model fails naming it.
 """
 
 import logging
@@ -18,8 +19,8 @@ import logging
 import stl_cases as C
 import stl_helpers as H
 
-OTHER = "mlx-community/Qwen2.5-1.5B-Instruct-4bit"
-OTHER_NAME = "Qwen2.5-1.5B-Instruct-4bit"
+OTHER = "caslca/Qwen3.8-27B-Opus-Distill-v2-mlx-uniform-4bit"
+OTHER_NAME = "Qwen3.8-27B-Opus-Distill-v2-mlx-uniform-4bit"
 
 
 def _body(text):

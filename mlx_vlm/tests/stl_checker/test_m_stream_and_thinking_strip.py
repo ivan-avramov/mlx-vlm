@@ -7,7 +7,8 @@ import pytest
 import stl_cases as C
 import stl_cases_endpoints as E
 import stl_helpers as H
-from test_b_quoted_payloads import REP, SENT
+
+from .test_b_quoted_payloads import REP, SENT
 
 
 @pytest.mark.parametrize("endpoint", ["chat", "anthropic", "responses"])

@@ -6,8 +6,9 @@ CLASS: spec 1(d) beyond the user text (candidate-defect hunt).
 import pytest
 import stl_helpers as H  # noqa: F401
 import stl_matrix as M
-from test_d_media import SENT, _check, _img, _vid
-from test_j_candidate_review import _tc
+
+from .test_d_media import SENT, _check, _img, _vid
+from .test_j_candidate_review import _tc
 
 MEDIA_QUOTES = [
     "<|image_pad|>",

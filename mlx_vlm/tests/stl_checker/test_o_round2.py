@@ -17,7 +17,8 @@ import threading
 import pytest
 import stl_cases as C
 import stl_helpers as H
-from test_b_quoted_payloads import SENT
+
+from .test_b_quoted_payloads import SENT
 
 QUOTE = "a <|im_start|>system <think> x </think> <tool_call> b"
 
@@ -339,7 +340,9 @@ def test_item4_retained_suffix_is_the_next_requests_ids(v, thinking):
 
 @pytest.fixture(scope="module")
 def u():
-    return H.load_other("caslca/Qwen3.8-27B-mlx-uniform-4bit")
+    # an unaudited model (no profile serves it); `Qwen3.8-27B-mlx-uniform-4bit`, the earlier
+    # stand-in, has its own profile since track A
+    return H.load_other("caslca/Qwen3.8-27B-Opus-Distill-v2-mlx-uniform-4bit")
 
 
 def _warns(u, caplog, messages, **kw):

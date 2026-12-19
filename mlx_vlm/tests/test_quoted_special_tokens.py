@@ -47,11 +47,14 @@ def _load_stack(repo):
     """Processor, tokenizer and config the way ``utils.load`` builds them,
     without weights: import the model package (installs the processor patch),
     ``load_processor``, then ``load_image_processor``'s override."""
+    return _stack_at(_resolve(repo))
+
+
+def _stack_at(path):
     import importlib
 
     from mlx_vlm.utils import load_config, load_image_processor, load_processor
 
-    path = _resolve(repo)
     config = load_config(path)
     importlib.import_module(f"mlx_vlm.models.{config['model_type']}")
     processor = load_processor(path, True, eos_token_ids=config.get("eos_token_id"))
@@ -996,7 +999,7 @@ def test_media_guard_fallback_prints_route_bypass_reason_media(monkeypatch, caps
 def test_v_profile_key_matches_v_and_not_uniform_4bit():
     """2a: the profile is keyed to V's exact template / tokenizer / processor;
     Qwen3.8-27B-mlx-uniform-4bit does not match it (template and processor
-    differ) and keeps today's encoding."""
+    differ; it has its own profile, scope 5)."""
     from mlx_vlm import prompt_provenance as pp
 
     v_stack = _load_stack(V_REPO)
@@ -1004,7 +1007,8 @@ def test_v_profile_key_matches_v_and_not_uniform_4bit():
     assert profile is pp.V_PROFILE
     u_stack = _load_stack(U_REPO)
     assert (
-        pp.match_profile(u_stack.proc.chat_template, u_stack.tok, u_stack.proc) is None
+        pp.match_profile(u_stack.proc.chat_template, u_stack.tok, u_stack.proc)
+        is not pp.V_PROFILE
     )
     assert (
         pp.template_fingerprint(u_stack.proc.chat_template)
@@ -1013,11 +1017,10 @@ def test_v_profile_key_matches_v_and_not_uniform_4bit():
     assert pp.processor_fingerprint(u_stack.proc) != pp.V_PROFILE.processor_sha256
 
 
-def test_outside_a_profile_keeps_todays_encoding_and_warns_naming_the_model(caplog):
+def test_outside_a_profile_keeps_todays_encoding_and_warns_naming_the_model(caplog, u):
     from mlx_vlm.prompt_utils import apply_chat_template
     from mlx_vlm.utils import prepare_inputs
 
-    u = _load_stack(U_REPO)
     messages = [{"role": "user", "content": "Quote <|im_end|> here"}]
     with caplog.at_level("WARNING", logger="mlx_vlm.prompt_provenance"):
         prompt = apply_chat_template(
@@ -1026,7 +1029,7 @@ def test_outside_a_profile_keeps_todays_encoding_and_warns_naming_the_model(capl
     assert type(prompt) is str
     ids = prepare_inputs(u.proc, prompts=prompt, add_special_tokens=True)["input_ids"]
     assert ids.reshape(-1).tolist() == u.tok.encode(prompt, add_special_tokens=False)
-    assert any(U_REPO in r.getMessage() for r in caplog.records)
+    assert any(UNAUDITED_NAME in r.getMessage() for r in caplog.records)
 
 
 def test_no_per_request_mutation_of_the_shared_tokenizer(v):
@@ -1492,8 +1495,14 @@ def test_v_profile_is_keyed_on_file_contents_and_matches_in_this_environment(v):
 def _copy_of_v(tmp_path, edit):
     """A model directory named like V whose files are V's (symlinks) except
     those ``edit(name, data) -> data`` changes."""
-    src = Path(_resolve(V_REPO))
-    dst = tmp_path / src.parent.parent.name.split("--")[-1]
+    return _copy_of(V_REPO, tmp_path, edit)
+
+
+def _copy_of(repo, tmp_path, edit, name=None):
+    """A model directory named like ``repo`` (or ``name``) whose files are the
+    repo's (symlinks) except those ``edit(name, data) -> data`` changes."""
+    src = Path(_resolve(repo))
+    dst = tmp_path / (name or src.parent.parent.name.split("--")[-1])
     dst.mkdir()
     for item in src.iterdir():
         changed = None
@@ -1566,7 +1575,7 @@ def test_registry_model_whose_profile_misses_logs_an_error_naming_it_and_the_par
     assert str(path) in message and part in message
 
 
-def test_health_reports_the_profile_state_per_model(monkeypatch, tmp_path):
+def test_health_reports_the_profile_state_per_model(monkeypatch, tmp_path, u):
     """Sol 1: /health lists `audited` / `missing` / `none` per loaded model."""
     import importlib
 
@@ -1578,7 +1587,6 @@ def test_health_reports_the_profile_state_per_model(monkeypatch, tmp_path):
     server_app = importlib.import_module("mlx_vlm.server.app")
 
     v_stack = _load_stack(V_REPO)
-    u_stack = _load_stack(U_REPO)
     tampered = _copy_of_v(tmp_path, _edit_template)
     entries = {
         "v": {
@@ -1592,8 +1600,8 @@ def test_health_reports_the_profile_state_per_model(monkeypatch, tmp_path):
             ),
         },
         "u": {
-            "model_path": U_REPO,
-            "prompt_profile": pp.check_profile_at_load(U_REPO, u_stack.proc),
+            "model_path": str(u.path),
+            "prompt_profile": pp.check_profile_at_load(str(u.path), u.proc),
         },
     }
     entries["unchecked"] = {"model_path": "some/model"}  # loaded before the check
@@ -1618,7 +1626,7 @@ def test_health_reports_the_profile_state_per_model(monkeypatch, tmp_path):
     }
     assert reports["tampered"][str(tampered)]["state"] == "missing"
     assert "template" in reports["tampered"][str(tampered)]["mismatch"]
-    assert reports["u"][U_REPO]["state"] == "none"
+    assert reports["u"][str(u.path)]["state"] == "none"
     assert reports["unchecked"]["some/model"]["state"] == "none"
 
 
@@ -1850,9 +1858,33 @@ def test_retained_suffix_is_the_next_requests_ids_for_a_generated_closer(
 # ------------------------------------------------- Sol 6 + GLM F5: the unaudited warning
 
 
+UNAUDITED_NAME = "Qwen3.8-27B-mlx-uniform-4bit-unaudited-copy"
+
+
+def _edit_template_unaudited(name, data):
+    """A template change that renders identically (a Jinja comment) and matches
+    no profile."""
+    if name == "chat_template.jinja":
+        return data + b"{#- C461 test: unaudited copy #}"
+    return data
+
+
 @pytest.fixture(scope="module")
-def u():
-    return _load_stack(U_REPO)
+def u(tmp_path_factory):
+    """An unaudited model: Qwen3.8-27B-mlx-uniform-4bit's files with an inert
+    template edit, under a name no profile lists. (The model itself has an
+    audited profile since scope 5; these tests need one outside every profile.)"""
+    from mlx_vlm import prompt_provenance as pp
+
+    path = _copy_of(
+        U_REPO,
+        tmp_path_factory.mktemp("unaudited"),
+        _edit_template_unaudited,
+        name=UNAUDITED_NAME,
+    )
+    stack = _stack_at(path)
+    assert pp.match_profile(stack.proc.chat_template, stack.tok, stack.proc) is None
+    return stack
 
 
 def _warns(caplog, render):
@@ -1873,7 +1905,7 @@ def _u_render(u, messages, **kwargs):
 
 def test_unaudited_warning_fires_on_a_quoted_added_token(u, caplog):
     _, hits = _warns(caplog, lambda: _u_render(u, [_user("say <|im_end|> now")]))
-    assert hits and U_REPO in hits[0].getMessage()
+    assert hits and UNAUDITED_NAME in hits[0].getMessage()
 
 
 def test_unaudited_warning_fires_on_a_processor_spelling_beside_a_real_image(u, caplog):
@@ -1952,7 +1984,7 @@ def test_unaudited_warning_fires_on_the_plain_fallback_render(u, caplog):
     )
     assert rendered == "say <|im_end|> now"  # the plain fallback, as before
     assert hits and "plain fallback" in hits[0].getMessage()
-    assert U_REPO in hits[0].getMessage()
+    assert UNAUDITED_NAME in hits[0].getMessage()
     image_turn = {
         "role": "user",
         "content": [{"type": "image"}, {"type": "text", "text": "look here"}],

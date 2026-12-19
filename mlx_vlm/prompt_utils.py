@@ -1412,6 +1412,23 @@ def get_chat_template(
                 "enabled" if template_kwargs["enable_thinking"] else "disabled"
             )
 
+        # Fork (C461 scope 5): an audited profile may hand its template prepared
+        # copies of the messages (a quoted '</think>' / '<think>' in assistant
+        # content stays content: the think-split templates' split,
+        # NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit's history truncation, whose
+        # content goes in as a sentinel and is put back into the render);
+        # ``messages`` itself for V and outside every profile.
+        from .prompt_provenance import prepare_render
+
+        sent = messages
+        messages, restores = prepare_render(
+            messages,
+            template_processor=template_processor,
+            processor=processor,
+            template_kwargs=template_kwargs,
+        )
+        if restores and tokenize:
+            messages, restores = sent, ()  # a sentinel never reaches the tokenizer
         try:
             rendered = template_processor.apply_chat_template(
                 messages,
@@ -1425,8 +1442,27 @@ def get_chat_template(
             # (payload vs template output vs real media placeholders) so a quoted
             # special-token spelling is encoded as text. Unannotated it equals
             # today's render; outside an audited profile it is returned as is.
-            from .prompt_provenance import annotate_render
+            from .prompt_provenance import annotate_prepared_render, annotate_render
 
+            if restores:
+                annotated = annotate_prepared_render(
+                    rendered,
+                    restores=restores,
+                    template_processor=template_processor,
+                    processor=processor,
+                    messages=messages,
+                    template_kwargs=template_kwargs,
+                    add_generation_prompt=add_generation_prompt,
+                )
+                if annotated is not None:
+                    return annotated
+                messages = sent  # rendered as sent (today), annotated as usual
+                rendered = template_processor.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=add_generation_prompt,
+                    **template_kwargs,
+                )
             return annotate_render(
                 rendered,
                 template_processor=template_processor,
