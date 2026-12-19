@@ -19,6 +19,7 @@ import mlx.core as mx
 from fastapi import HTTPException
 
 from .. import apc as _apc
+from .. import apc_serial as _apc_serial  # Fork (M87 s1): hot / warm / cold policy
 from .._generation_stream import (
     _get_generation_stream,  # Fork: same worker stream as generation.
 )
@@ -275,9 +276,32 @@ def _resolve_tq4_mode_from_env(
     return mode
 
 
-def _apply_tq4_attention_from_env(model, mode, *, draft_kind=_TQ4_DRAFT_UNSET):
+def _resolve_tq4_exact_verify_below_from_env(mode, *, draft_kind=_TQ4_DRAFT_UNSET):
+    # Fork (M86 W4): the verify gate T, resolved ONCE at load right after the mode; never re-read.
+    # Absent (the CLI's neutral "off", or unset / "") returns None and imports nothing.
+    raw = os.environ.get("MLX_VLM_TQ4_EXACT_VERIFY_BELOW")
+    if raw in (None, "", "off"):
+        return None
+    from .. import tq4_attention as _t4
+
+    threshold = _t4.resolve_exact_verify_below(raw)
+    _dk = {} if draft_kind is _TQ4_DRAFT_UNSET else {"draft_kind": draft_kind}
+    _t4.require_exact_verify_below(
+        threshold,
+        mode=mode,
+        mtp_verify_ab=os.environ.get("MLX_VLM_MTP_VERIFY_AB", "0") == "1",
+        max_kv_size=get_configured_context_limit(),
+        **_dk,
+    )
+    return threshold
+
+
+def _apply_tq4_attention_from_env(
+    model, mode, *, draft_kind=_TQ4_DRAFT_UNSET, exact_verify_below=None
+):
     # Fork (M72): after the attention policy and the verify scan are stamped.
     # Fork (M77): draft_kind = the configured drafter kind (None / "" = no verify stamp allowed).
+    # Fork (M86 W4): exact_verify_below = the verify gate T (None: the mode as named, unchanged).
     if mode is None:
         return None
     from .. import tq4_attention as _t4
@@ -287,11 +311,21 @@ def _apply_tq4_attention_from_env(model, mode, *, draft_kind=_TQ4_DRAFT_UNSET):
     else:
         _t4.require_policy_stamps(model, draft_kind=draft_kind)
     rng = _t4.check_fp16_range(model)
-    _t4.apply_to_model(model, mode)
+    if exact_verify_below is None:
+        _t4.apply_to_model(model, mode)
+    else:  # Fork (M86 W4)
+        _t4.apply_to_model(
+            model, _t4.Tq4Mode(mode, exact_verify_below=exact_verify_below)
+        )
     hook = getattr(model, "tq4_attention", None)
     result = _t4.self_test_model(model, hook)
+    gate = (
+        ""
+        if exact_verify_below is None
+        else f" exact_verify_below={exact_verify_below}"
+    )  # Fork (M86 W4)
     line = (
-        f"tq4_attention={mode} self-test: {result['cells']} cells in "
+        f"tq4_attention={mode}{gate} self-test: {result['cells']} cells in "
         f"{result['elapsed_s']:.2f}s; R1 max q bound {rng['max_q_bound']:.4g} "
         f"(limit 2^14), max |codebook| {rng['max_codebook']:.4g}"
     )
@@ -731,6 +765,14 @@ class ServerMetricsStore:
         self._decode_time_total_s = 0.0
         self._last_request_at: Optional[float] = None
         self._last_error: Optional[dict] = None
+        # Fork (M87 s1): serial APC memory reports of requests that ended
+        # without a completed envelope (cancelled, failed, refused, zero budget).
+        self._apc_memory_terminal = deque(maxlen=self.history_limit)
+
+    def record_apc_memory(self, record: dict) -> None:
+        """Fork (M87 s1): publish one terminal serial APC memory report."""
+        with self._lock:
+            self._apc_memory_terminal.append(dict(record))
 
     def begin_request(self, *, endpoint: str, model: str, stream: bool):
         with self._lock:
@@ -841,7 +883,11 @@ class ServerMetricsStore:
                 dict(self._last_error) if self._last_error is not None else None
             )
             last_request_at = self._last_request_at
-            return {
+            apc_memory_terminal = [  # Fork (M87 s1)
+                dict(item)
+                for item in list(self._apc_memory_terminal)[-METRICS_RECENT_LIMIT:]
+            ]
+            snapshot = {
                 "latest": latest,
                 "recent": recent,
                 "summary": {
@@ -861,6 +907,28 @@ class ServerMetricsStore:
                     "last_error": last_error,
                 },
             }
+        if apc_memory_terminal:  # Fork (M87 s1): absent off the serial pool
+            snapshot["apc_memory_terminal"] = apc_memory_terminal
+        return snapshot
+
+
+# Fork (M87 s1): fork-only helper.
+def _publish_terminal_apc_memory(request_id, outcome, reason, report) -> None:
+    """Publish a serial request's finalized ``apc_memory`` report in /metrics
+    when the request ends without a completed metrics envelope."""
+    store = getattr(runtime, "metrics", None)
+    record = getattr(store, "record_apc_memory", None)
+    if record is None:
+        return
+    record(
+        {
+            "request_id": request_id,
+            "outcome": outcome,
+            "reason": reason,
+            "timestamp_unix": time.time(),
+            "apc_memory": report,
+        }
+    )
 
 
 def _prompt_eval_time_from_tps(
@@ -932,6 +1000,7 @@ def _build_metrics_envelope(
     sdpa_auto: Optional[int] = None,  # Fork (M57)
     verify_counters: Optional[dict] = None,  # Fork (M58): joint_v1 request counters
     draft_counters: Optional[dict] = None,  # Fork (P426): per-request drafter counters
+    apc_memory: Optional[dict] = None,  # Fork (M87 s1): serial APC memory windows
 ) -> dict:
     token_times = token_times or []
     ttft_s = max(0.0, token_times[0] - request_started_s) if token_times else None
@@ -1000,6 +1069,8 @@ def _build_metrics_envelope(
         envelope.update(verify_counters)
     if draft_counters:  # Fork (P426): absent when no drafter ran (byte-identical)
         envelope.update(draft_counters)
+    if apc_memory is not None:  # Fork (M87 s1): absent off the serial pool
+        envelope["apc_memory"] = apc_memory
     return envelope
 
 
@@ -1315,6 +1386,7 @@ class GenerationMetrics:
     sdpa_forced: Optional[int] = None  # Fork (M57)
     sdpa_auto: Optional[int] = None  # Fork (M57)
     verify_counters: Optional[dict] = None  # Fork (M58)
+    apc_memory: Optional[dict] = None  # Fork (M87 s1): serial APC memory windows
 
     def record_chunk(self, chunk) -> Optional[float]:
         now = getattr(chunk, "emitted_at", None) or time.perf_counter()
@@ -1386,6 +1458,9 @@ class GenerationMetrics:
         _verify = getattr(result, "verify_counters", None)  # Fork (M58)
         if _verify is not None:
             self.verify_counters = dict(_verify)
+        _apc_memory = getattr(result, "apc_memory", None)  # Fork (M87 s1)
+        if _apc_memory is not None:
+            self.apc_memory = _apc_memory
 
 
 @dataclass
@@ -1415,6 +1490,55 @@ class StreamingToken:
     sdpa_auto: Optional[int] = None  # Fork (M57)
     verify_counters: Optional[dict] = None  # Fork (M58): joint_v1 request counters
     prompt_progress: Optional[dict] = None
+    apc_memory: Optional[dict] = None  # Fork (M87 s1): serial APC memory windows
+
+
+class _SerialPoolReset:
+    # Fork (M87 s1): a control item the GPU worker runs between requests.
+    def __init__(self):
+        self.done = Event()
+        self.error: Optional[BaseException] = None
+        self.result: Optional[dict] = None
+
+    def run(self, generator) -> None:
+        try:
+            pool = generator.__dict__.get("serial_pool")
+            if pool is None:
+                self.result = {"status": "declined", "reason": "no_serial_pool"}
+            else:
+                losses = pool.clear("reset") or []
+                self.result = {"status": "cleared", "losses": list(losses)}
+                _apc_serial.print_reset_line("request", self.result)
+        except BaseException as error:  # reported to the waiting HTTP thread
+            self.error = error
+        finally:
+            self.done.set()
+
+
+class _SerialMemoryReport:
+    # Fork (M87 s1): one serial request's ``apc_memory`` report, published once:
+    # on stderr, and in /metrics (the envelope for a completed request, the
+    # terminal record for any other end).
+    def __init__(self, pool, windows, request_id):
+        self.pool = pool
+        self.windows = windows
+        self.request_id = request_id
+        self.report: Optional[dict] = None
+
+    @property
+    def published(self) -> bool:
+        return self.report is not None
+
+    def finish(self, outcome: str = "done", reason: Optional[str] = None):
+        if self.report is not None:
+            return self.report
+        self.windows.finish(outcome, reason)
+        report = self.pool.request_report(self.windows)
+        self.report = report
+        _apc_serial.print_memory_line(self.request_id, report)
+        if outcome != "done":
+            _publish_terminal_apc_memory(self.request_id, outcome, reason, report)
+        return report
 
 
 class _DiffusionBlockEmitter:
@@ -1667,6 +1791,36 @@ class ResponseGenerator:
             else int(prefill_step_size)
         )
 
+    def reset_serial_pool(self, timeout: float = 120.0) -> dict:
+        """Fork (M87 s1): clear every hot slot and warm entry on the GPU thread.
+
+        Returns the worker's result: ``{"status": "cleared", "losses": [...]}``
+        (each chat with reason ``reset``), or ``{"status": "declined",
+        "reason": ...}`` when the worker did not run the reset (stopping or
+        gone; its own teardown then owns the pool, see ``serial_teardown``).
+        """
+        pool = self.__dict__.get("serial_pool")
+        if pool is None:
+            return {"status": "declined", "reason": "no_serial_pool"}
+        thread = getattr(self, "_thread", None)
+        if thread is None or not thread.is_alive() or self._stop:
+            return {"status": "declined", "reason": "worker_stopping"}
+        item = _SerialPoolReset()
+        self.requests.put(item)
+        deadline = time.monotonic() + timeout
+        while not item.done.wait(0.5):
+            if not thread.is_alive():
+                return {
+                    "status": "declined",
+                    "reason": "worker_exited",
+                    "teardown": self.__dict__.get("serial_teardown"),
+                }
+            if time.monotonic() > deadline:
+                raise TimeoutError("serial APC reset did not reach the GPU worker")
+        if item.error is not None:
+            raise item.error
+        return item.result or {"status": "declined", "reason": "not_run"}
+
     def stop_and_join(self, timeout: float = 10.0):
         self._stop = True
         self.requests.put(None)
@@ -1754,6 +1908,9 @@ class ResponseGenerator:
                 draft_kind=configured_draft_kind,  # Fork (M77)
             )
         )
+        tq4_gate = _resolve_tq4_exact_verify_below_from_env(  # Fork (M86 W4)
+            tq4_mode, draft_kind=configured_draft_kind
+        )
         self.attention_policy = _apply_attention_policy_from_env(model)  # Fork (M57)
         # Fork: TQ4 requires the strict verifier stamp before its own self-test.
         if tq4_mode is not None:
@@ -1773,6 +1930,8 @@ class ResponseGenerator:
             if tq4_mode is None or configured_draft_kind == "mtp"
             else {"draft_kind": configured_draft_kind}
         )
+        if tq4_gate is not None:  # Fork (M86 W4)
+            _tq4_dk["exact_verify_below"] = tq4_gate
         self.tq4_attention = _apply_tq4_attention_from_env(  # Fork (M72)
             model, tq4_mode, **_tq4_dk
         )
@@ -1910,11 +2069,138 @@ class ResponseGenerator:
         if os.environ.get("MLX_VLM_SERIAL_TEXT_APC_BEFORE_USER") != "1":
             return False
         manager = self._serial_text_apc()
+        # Fork (M87 s1): under the pool the capture budget, not residency, decides.
+        capture = (
+            _apc_serial.SERIAL_CAPTURE_BUDGET
+            if isinstance(
+                getattr(manager, "serial_pool", None), _apc_serial.SerialSlotPool
+            )
+            else getattr(manager, "_exact_cache_max", 0)
+        )
         return (
             manager is not None
-            and manager._exact_cache_max > 1
+            and capture > 1
             and manager.checkpoint_interval_tokens > 0
         )
+
+    @property
+    def _serial_prefix_state(self):
+        """Fork (M87 s1): the writable serial slot; under the pool, the MRU hot slot."""
+        pool = self.__dict__.get("serial_pool")
+        if pool is not None:
+            state = pool.mru_state()
+            if state is None:
+                # No hot slot: an empty owner, as the single slot reads when cleared.
+                state = self.__dict__.get("_serial_empty_state")
+                if state is None:
+                    state = self.__dict__["_serial_empty_state"] = (
+                        _new_prompt_cache_state()
+                    )
+            return state
+        return self.__dict__.get("_serial_prefix_state_owner")
+
+    @_serial_prefix_state.setter
+    def _serial_prefix_state(self, value):
+        self.__dict__["_serial_prefix_state_owner"] = value
+
+    def _build_serial_pool(self):
+        """Fork (M87 s1): the hot / warm / cold pool for the serial text path."""
+        if not self.serial_prefix_policy():
+            return None
+        manager = self._serial_text_apc()
+        if manager is None:
+            return None
+        inputs = _apc_serial.read_serial_inputs()
+        limit = (
+            int(inputs.limit_gb * (1 << 30))
+            if inputs.limit_gb is not None
+            else int(manager._working_set_bytes or 0)
+        )
+        if limit <= 0:
+            raise _apc_serial.APCSerialFeasibilityError(
+                "apc_memory_limit_gb is unset and the device reports no "
+                "working-set size; set --apc-memory-limit-gb"
+            )
+        _apc_serial.sync_streams()
+        baseline = int(mx.get_active_memory())
+        context = get_configured_context_limit() or 0
+        capacity = max(int(get_kv_prealloc_tokens() or 0), int(context))
+        # One actual floor from the resolved layout and codec (never 0).
+        floor = _apc_serial.measure_floor_bytes(
+            self.model,
+            capacity,
+            **{
+                key: getattr(self, key, None)
+                for key in (
+                    "kv_bits",
+                    "kv_group_size",
+                    "kv_quant_scheme",
+                    "quantized_kv_start",
+                    "kv_key_bits",
+                    "kv_value_bits",
+                    "kv_key_scheme",
+                    "kv_value_scheme",
+                )
+            },
+        )
+        # Scope 5 (C462): each step's workspace bound, from the model config,
+        # the served prefill step and the resolved layout / attention kernels.
+        step = getattr(self, "prefill_step_size", None)
+        workspace = _apc_serial.serial_step_workspace(
+            self.model,
+            capacity,
+            int(step) if step else get_prefill_step_size(),
+            kv_bits=getattr(self, "kv_bits", None),
+            kv_key_bits=getattr(self, "kv_key_bits", None),
+            kv_value_bits=getattr(self, "kv_value_bits", None),
+            kv_quant_scheme=getattr(self, "kv_quant_scheme", None),
+            tq4_mode=getattr(self, "tq4_attention", None),
+            attention_policy=getattr(self, "attention_policy", None),
+        )
+        if workspace is None:
+            # The served path never charges a zero workspace (C462).
+            missing = ", ".join(_apc_serial.missing_text_dimensions(self.model))
+            raise _apc_serial.APCSerialFeasibilityError(
+                "serial APC is requested but the step workspace bound cannot be "
+                f"derived: the model's text config lacks {missing}"
+            )
+        # The MTP drafter's own cache is outside the slot and the floor (C462).
+        draft_model = getattr(self, "draft_model", None)
+        draft_kind = getattr(self, "draft_kind", None)
+        drafter = _apc_serial.serial_drafter_cache(
+            draft_model, draft_kind, workspace.prefill_step
+        )
+        lacking = _apc_serial.missing_drafter_dimensions(draft_model, draft_kind)
+        if lacking:
+            raise _apc_serial.APCSerialFeasibilityError(
+                "serial APC is requested but the MTP drafter's cache bound cannot "
+                f"be derived: the drafter's text config lacks {', '.join(lacking)}"
+            )
+        pool = _apc_serial.SerialSlotPool(
+            manager,
+            max_hot=inputs.max_hot,
+            limit_bytes=limit,
+            state_factory=_new_prompt_cache_state,
+            baseline_bytes=baseline,
+            floor_bytes=floor,
+            workspace=workspace,
+            drafter=drafter,
+        )
+        try:
+            pool.check_feasible()
+        except _apc_serial.APCSerialFeasibilityError:
+            manager.serial_pool = None
+            raise
+        print(
+            f"SABLE_APC serial_pool max_hot={pool.max_hot} limit_bytes={limit} "
+            f"baseline_bytes={baseline} floor_bytes={floor} "
+            f"step_workspace_bytes={pool.load_workspace_bytes} "
+            f"drafter_token_bytes={0 if drafter is None else drafter.token_bytes} "
+            f"warm_budget_bytes={pool.warm_budget}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return pool
 
     def _effective_draft_block_size(self):
         size = getattr(self, "draft_block_size", _DRAFT_BLOCK_SIZE_FROM_ENV)
@@ -2247,6 +2533,23 @@ class ResponseGenerator:
             flush=True,
         )
 
+    def _serial_zero_budget_report(self, request):
+        """Fork (M87 s1): the finalized ``apc_memory`` report of a zero-budget
+        serial reply (one admission window; no slot or entry is touched)."""
+        pool = self.__dict__.get("serial_pool")
+        if pool is None or self._serial_text_apc(request) is None:
+            return None
+        windows = _apc_serial.MemoryWindows(self._request_log_id(request))
+        pool.begin_request(windows)
+        try:
+            windows.begin("admission")
+            windows.finish("done", "zero_budget")
+            report = pool.request_report(windows)
+            _apc_serial.print_memory_line(windows.request_id, report)
+            return report
+        finally:
+            pool.finish_request()
+
     def _process_serial_request(self, request):
         # All live-state inspection and mutation starts here on the GPU owner.
         if request.serial_cancel.is_set():
@@ -2263,20 +2566,46 @@ class ResponseGenerator:
                 file=sys.stderr,
                 flush=True,
             )
-        self._process_cached_request(
-            rqueue=request.rqueue,
-            prompt=request.prompt,
-            images=request.images,
-            args=request.args,
-            prompt_tokens=request.prompt_tokens,
-            prompt_cache_state=(
-                self._serial_prefix_state if manager is not None else None
-            ),
-            session_retention=request.session_retention,
-            is_asymmetric_rendering=request.is_asymmetric_rendering,
-            apc_manager=manager,
-            serial_request=request,
-        )
+        self.__dict__["_serial_memory_report"] = None
+        failure = None
+        try:
+            self._process_cached_request(
+                rqueue=request.rqueue,
+                prompt=request.prompt,
+                images=request.images,
+                args=request.args,
+                prompt_tokens=request.prompt_tokens,
+                prompt_cache_state=(
+                    self._serial_prefix_state if manager is not None else None
+                ),
+                session_retention=request.session_retention,
+                is_asymmetric_rendering=request.is_asymmetric_rendering,
+                apc_manager=manager,
+                serial_request=request,
+            )
+        except BaseException as error:
+            failure = error
+            raise
+        finally:
+            # Fork (M87 s1): the request-lifetime cleanup.  The pool's
+            # begin_request lowers the allocator-cache limit inside
+            # _process_cached_request, before the request setup that precedes
+            # its own publishing finally: a setup failure there still
+            # publishes the request's report (failed + reason), then the limit
+            # is restored (finish_request is a no-op when nothing was lowered).
+            try:
+                report = self.__dict__.pop("_serial_memory_report", None)
+                if report is not None and not report.published:
+                    report.finish(
+                        "failed",
+                        type(failure).__name__ if failure is not None else "setup",
+                    )
+            finally:
+                pool = (
+                    getattr(self, "serial_pool", None) if manager is not None else None
+                )
+                if pool is not None:
+                    pool.finish_request()
 
     def _process_cached_request(
         self,
@@ -2316,6 +2645,8 @@ class ResponseGenerator:
         # in chat_completions_endpoint, plus prompt_cache_state.
         gen_kwargs = args.to_generate_kwargs()
         gen_kwargs["prompt_cache_state"] = prompt_cache_state
+        serial_pool = serial_windows = serial_report = None  # Fork (M87 s1)
+        apc_memory_reported = False
         if apc_manager is not None:
             gen_kwargs["apc_manager"] = apc_manager
         if serial_request is not None:
@@ -2329,6 +2660,22 @@ class ResponseGenerator:
                 gen_kwargs["_serial_context_limit"] = get_configured_context_limit()
             if args.cache_prefix is not None:
                 gen_kwargs["_serial_prefix_limit"] = args.cache_checkpoint_len
+            # Fork (M87 s1): the hot / warm / cold pool owns the writable slots.
+            serial_pool = (
+                getattr(self, "serial_pool", None) if apc_manager is not None else None
+            )
+            if serial_pool is not None:
+                serial_windows = _apc_serial.MemoryWindows(serial_request.request_id)
+                # The pool sets its allocator-cache limit before the first edge.
+                serial_pool.begin_request(serial_windows)
+                serial_report = _SerialMemoryReport(
+                    serial_pool, serial_windows, serial_request.request_id
+                )
+                # Published by the request-lifetime cleanup if setup fails.
+                self.__dict__["_serial_memory_report"] = serial_report
+                serial_windows.begin("admission")
+                gen_kwargs["prompt_cache_state"] = None
+                gen_kwargs["_serial_pool"] = serial_pool
             if serial_request.audio:
                 gen_kwargs["audio"] = serial_request.audio
             if serial_request.videos:
@@ -2473,6 +2820,11 @@ class ResponseGenerator:
                         ):
                             raise
                         stage, required = error.stage, error.required_bytes
+                        if serial_windows is not None:
+                            # Fork (M87 s1): this attempt was refused; a retry
+                            # opens its own admission window.
+                            serial_windows.mark("refused", f"cold_capacity:{stage}")
+                            serial_windows.begin("admission")
                     finally:
                         getattr(stream, "close", lambda: None)()
                         stream = None
@@ -2518,6 +2870,15 @@ class ResponseGenerator:
                     return
                 retry["_serial_cold_retry"] = (stage, required)
 
+        def finish_apc_memory(outcome="done", reason=None):
+            # Fork (M87 s1): mark the open window with the actual outcome, close
+            # it and publish the finalized report once (_SerialMemoryReport).
+            if serial_report is None:
+                return None
+            return serial_report.finish(outcome, reason)
+
+        terminal = {"outcome": None, "reason": None}
+
         # Fork (P369 round-2 F5): hold the stream so every exit closes it NOW; a
         # closed (not exhausted) stream retires the session (see dispatch).
         stream = None
@@ -2537,6 +2898,7 @@ class ResponseGenerator:
                 with self._cancel_lock:
                     if uid in self._cancelled:
                         self._cancelled.discard(uid)
+                        terminal["outcome"] = "cancelled"  # Fork (M87 s1)
                         self._report_serial_cancel(
                             f"{uid:x}", "running", counted_tokens
                         )
@@ -2618,6 +2980,10 @@ class ResponseGenerator:
                 _verify = None  # Fork (M58)
                 if chunk.finish_reason is not None and _verify_snapshot is not None:
                     _verify = _verify_policy.since(_verify_snapshot)
+                _apc_memory = None  # Fork (M87 s1): the slot is parked by now
+                if chunk.finish_reason is not None and not apc_memory_reported:
+                    _apc_memory = finish_apc_memory()
+                    apc_memory_reported = _apc_memory is not None
                 rqueue.put(
                     StreamingToken(
                         sdpa_forced=_sdpa[0],  # Fork (M57)
@@ -2637,6 +3003,7 @@ class ResponseGenerator:
                         draft_n=draft_total,
                         token_count=token_count,
                         emitted_at=time.perf_counter(),
+                        apc_memory=_apc_memory,  # Fork (M87 s1)
                     )
                 )
 
@@ -2665,6 +3032,17 @@ class ResponseGenerator:
                     serial_request.request_id, "running", counted_tokens
                 )
         except Exception as e:
+            # Fork (M87 s1): the actual outcome of the request's open window.
+            refused = isinstance(
+                e,
+                (
+                    cold_apc.APCAdmissionError,
+                    cold_apc.APCColdCapacityError,
+                    cold_apc.APCColdCapacityUnavailable,
+                ),
+            )
+            terminal["outcome"] = "refused" if refused else "failed"
+            terminal["reason"] = type(e).__name__
             logger.error(
                 "Error in cached-request generation (uid=%d): %s",
                 uid,
@@ -2675,7 +3053,19 @@ class ResponseGenerator:
         finally:
             try:
                 getattr(stream, "close", lambda: None)()  # Fork (P369 round-2 F5)
+                if not apc_memory_reported:
+                    # Fork (M87 s1): cancelled, failed or refused requests.
+                    outcome = terminal["outcome"]
+                    if outcome is None:
+                        cancelled = (
+                            serial_request is not None
+                            and serial_request.serial_cancel.is_set()
+                        )
+                        outcome = "cancelled" if cancelled else "done"
+                    finish_apc_memory(outcome, terminal["reason"])
             finally:
+                if serial_pool is not None:
+                    serial_pool.finish_request()
                 # Stop heartbeats before delivering the terminal sentinel.
                 heartbeat_done.set()
                 heartbeat_thread.join(timeout=1.0)
@@ -3220,6 +3610,21 @@ class ResponseGenerator:
                 # The worker can finish after an unload timeout. Release its
                 # model owners before clearing Metal's allocator cache.
                 self.model = self.processor = self.tokenizer = self.draft_model = None
+                pool = self.__dict__.pop("serial_pool", None)  # Fork (M87 s1)
+                if pool is not None:
+                    # The worker owns serial-pool teardown (unload, model swap):
+                    # every slot and entry, on this thread, each loss recorded
+                    # ``reset`` and published.
+                    try:
+                        losses = pool.clear("reset") or []
+                        teardown = {"status": "cleared", "losses": list(losses)}
+                    except Exception as error:
+                        logger.exception("Error clearing the serial APC slot pool")
+                        teardown = {"status": "failed", "reason": type(error).__name__}
+                    self.__dict__["serial_teardown"] = teardown
+                    _apc_serial.print_reset_line("teardown", teardown)
+                    pool.manager.serial_pool = None
+                del pool
                 self._serial_prefix_state = None
                 self.apc_manager = None
                 del manager
@@ -3508,6 +3913,11 @@ class ResponseGenerator:
             self._serial_prefix_state = (
                 _new_prompt_cache_state() if self.serial_prefix_policy() else None
             )
+            # Fork (M87 s1): the eligible serial path runs the slot pool; its
+            # after-load feasibility refusal fails the load.
+            self.serial_pool = self._build_serial_pool()
+            if self.serial_pool is not None:
+                self._serial_prefix_state = None
             self.serial_before_user = False
             if "MLX_VLM_SERIAL_TEXT_APC_BEFORE_USER" in os.environ:
                 self.serial_before_user = self._serial_before_user_configured()
@@ -3589,6 +3999,14 @@ class ResponseGenerator:
                 )
                 if should_stop and not running:
                     break
+                # Fork (M87 s1): GPU-thread control items (serial pool reset).
+                new_items = [
+                    item
+                    for item in new_items
+                    if not (
+                        isinstance(item, _SerialPoolReset) and item.run(self) is None
+                    )
+                ]
 
                 # Drop abandoned requests before doing more work.
                 if groups:
@@ -3646,6 +4064,12 @@ class ResponseGenerator:
                                 prompt_tps=None,  # no prefill ran
                                 token_count=0,
                                 emitted_at=time.perf_counter(),
+                                # Fork (M87 s1): the pool's report, nothing converted.
+                                apc_memory=(
+                                    self._serial_zero_budget_report(request)
+                                    if serial
+                                    else None
+                                ),
                             )
                         )
                         sink.put(None)
@@ -4137,7 +4561,10 @@ class ResponseGenerator:
                     token=tok,
                     logprobs=lp,
                     finish_reason=r.finish_reason,
-                    peak_memory=mx.get_peak_memory() / 1e9 if r.finish_reason else 0,
+                    # Fork (M87 s1): the process high-water accumulator.
+                    peak_memory=(
+                        _apc_serial.process_peak_memory_gb() if r.finish_reason else 0
+                    ),
                     prompt_tps=info.get("prompt_tps"),
                     draft_kind=request_draft_kind,
                     draft_rounds=draft_rounds,

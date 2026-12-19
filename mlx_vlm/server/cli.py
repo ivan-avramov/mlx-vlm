@@ -582,6 +582,27 @@ def main():
             "Maps to the MLX_VLM_SERVER_API_KEY env var."
         ),
     )
+    # Fork (M87 s1): the serial text APC policy's two knobs.
+    parser.add_argument(
+        "--apc-max-hot",
+        type=str,
+        default=None,
+        help=(
+            "Serial text APC: the most writable (hot) chat slots kept at their "
+            "preallocated floor (integer >= 1, default 2). Maps to the "
+            "MLX_VLM_APC_MAX_HOT env var."
+        ),
+    )
+    parser.add_argument(
+        "--apc-memory-limit-gb",
+        type=str,
+        default=None,
+        help=(
+            "Serial text APC: the memory threshold (GB, binary) for weights, hot "
+            "slots, the warm store and the working set. Default: the device's "
+            "recommended working set. Maps to the MLX_VLM_APC_MEMORY_LIMIT_GB env var."
+        ),
+    )
     parser.add_argument(
         "--reload",
         action="store_true",
@@ -731,6 +752,16 @@ def main():
         "the verify scan must be absent (per_query)). off = unchanged. "
         "Env: MLX_VLM_TQ4_ATTENTION.",
     )
+    parser.add_argument(  # Fork (M86 W4)
+        "--tq4-exact-verify-below",
+        type=str,
+        default="off",
+        metavar="T",
+        help="Verify gate for --tq4-attention m72_v1 with --draft-kind mtp: verify blocks whose "
+        "first query length is below T route as m72_exact, the rest as m72_v1. A positive "
+        "integer below --max-kv-size; validated at model load. off = unchanged. "
+        "Env: MLX_VLM_TQ4_EXACT_VERIFY_BELOW (always written).",
+    )
     parser.add_argument(  # Fork (M57)
         "--lazy-prompt-embeddings",
         action="store_true",
@@ -836,6 +867,32 @@ def main():
         GenerationArguments(min_pixels=args.min_pixels, max_pixels=args.max_pixels)
     except ValueError as exc:
         parser.error(str(exc))
+    # Fork (M87 s1): when the serial APC path is requested, malformed serial APC
+    # knobs refuse at load, naming the flag; other serving modes ignore them.
+    from ..apc_serial import (
+        MAX_HOT_ENV,
+        MEMORY_LIMIT_ENV,
+        APCSerialConfigError,
+        parse_max_hot,
+        parse_memory_limit_gb,
+        serial_policy_requested,
+    )
+
+    # A distributed worker runs with APC off (set below).
+    validate_serial = serial_policy_requested() and not getattr(
+        args, "distributed_worker", False
+    )
+    try:
+        if args.apc_max_hot is not None:
+            if validate_serial:
+                parse_max_hot(args.apc_max_hot, "--apc-max-hot")
+            os.environ[MAX_HOT_ENV] = str(args.apc_max_hot).strip()
+        if args.apc_memory_limit_gb is not None:
+            if validate_serial:
+                parse_memory_limit_gb(args.apc_memory_limit_gb, "--apc-memory-limit-gb")
+            os.environ[MEMORY_LIMIT_ENV] = str(args.apc_memory_limit_gb).strip()
+    except APCSerialConfigError as exc:
+        parser.error(str(exc))
     if args.min_pixels is not None:
         os.environ["MLX_VLM_MIN_PIXELS"] = str(args.min_pixels)
     if args.max_pixels is not None:
@@ -891,6 +948,8 @@ def main():
     os.environ["MLX_VLM_MTP_VERIFY_SCAN"] = args.mtp_verify_scan  # Fork (M58)
     os.environ["MLX_VLM_MTP_VERIFY_AB"] = "1" if args.mtp_verify_ab else "0"
     os.environ["MLX_VLM_TQ4_ATTENTION"] = args.tq4_attention  # Fork (M72)
+    # Fork (M86 W4): always written ("off" when absent) so a stale export cannot gate a worker.
+    os.environ["MLX_VLM_TQ4_EXACT_VERIFY_BELOW"] = args.tq4_exact_verify_below
     os.environ["MLX_VLM_LAZY_PROMPT_EMBEDDINGS"] = (
         "1" if args.lazy_prompt_embeddings else "0"
     )

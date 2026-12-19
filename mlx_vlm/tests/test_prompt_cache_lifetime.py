@@ -107,6 +107,7 @@ def _harness(
         "is_diffusion_model": lambda *a: False,
         "GenerationResult": SimpleNamespace,
         "mx": SimpleNamespace(clear_cache=lambda: None, get_peak_memory=lambda: 0),
+        "_process_peak_memory_gb": lambda: 0.0,  # M87 s1: the process high-water
         "make_streaming_detokenizer": lambda *a: SimpleNamespace(
             last_segment="x", add_token=lambda *a, **k: None, finalize=lambda: None
         ),

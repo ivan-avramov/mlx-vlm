@@ -315,6 +315,12 @@ class APCCoordinator:
             return []
         interval = self.manager.checkpoint_interval_tokens
         budget = self.manager._exact_cache_max or (2 if self.manager.disk else 1)
+        from .apc_serial import SERIAL_CAPTURE_BUDGET, SerialSlotPool
+
+        if isinstance(getattr(self.manager, "serial_pool", None), SerialSlotPool):
+            # Fork (M87 s1): bytes bound residency now; the capture schedule
+            # keeps the effective budget it had before the slot pool.
+            budget = SERIAL_CAPTURE_BUDGET
         if interval <= 0 or budget <= 1:
             return [final]
         from .apc import adjust_prefix_to_text_suffix_boundary

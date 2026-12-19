@@ -706,6 +706,13 @@ class APCExactCacheEntry:
     extra_hash: int
     prompt_cache: List[Any]
     serial_root: bool = False
+    # Fork (M87 s1): a parked entry is a compacted hot slot; expansion moves it.
+    parked: bool = False
+    # Fork (M87 s1, C464): the serial pool's chat lineage, whether the entry is
+    # an interior captured at its request's prompt end, and its last use.
+    chat: int = 0
+    prompt_end: bool = False
+    used: int = 0
 
 
 # Fork: a serial probe describes a candidate without holding its tensors.
@@ -715,6 +722,7 @@ class APCExactCandidate:
     version: int
     prefix_len: int
     required_bytes: int
+    parked: bool = False  # Fork (M87 s1): expansion moves a parked entry.
 
 
 @dataclass(frozen=True)
@@ -3306,6 +3314,60 @@ class APCManager:
         )
         self.memory_plan = PrefillMemoryPlan()
         self._prefill_reserve_bytes = 0
+        # Fork (M87 s1): the serial hot / warm policy, attached by the worker.
+        self.serial_pool = None
+        self._serial_limit_bytes: Optional[int] = None
+
+    # Fork (M87 s1): the threshold replaces the APC byte cap and reserve.
+    def attach_serial_pool(self, pool) -> None:
+        import sys
+
+        self.serial_pool = pool
+        self._serial_limit_bytes = int(pool.limit_bytes)
+        self.memory_reserve_bytes = int(pool.reserve_bytes)
+        self.memory_max_bytes = int(pool.warm_budget)
+        # Residency is bounded by bytes only; the capture schedule keeps its
+        # own budget (``apc_serial.SERIAL_CAPTURE_BUDGET``).
+        self._exact_cache_max = sys.maxsize
+
+    def _serial_loss(self, entry, reason="evicted") -> None:
+        pool = self.serial_pool
+        if pool is not None and entry is not None:
+            pool.record_loss(len(entry.token_ids), reason)
+
+    def store_parked(self, token_ids, prompt_cache, *, extra_hash, chat=None) -> bool:
+        """Fork (M87 s1): publish a compacted hot slot as a parked warm entry.
+
+        ``chat`` is the compacted slot's lineage (C464); without one the
+        entry starts a chat of its own."""
+        tokens = tuple(int(t) for t in token_ids)
+        key = _sequence_hash(tokens, extra_hash, self.block_size)
+        pool = self.serial_pool
+        tags = (
+            {}
+            if pool is None
+            else dict(
+                zip(
+                    ("chat", "prompt_end", "used"),
+                    pool.entry_tags(len(tokens), parked=True, chat=chat),
+                )
+            )
+        )
+        with self.lock:
+            existing = self._exact_cache.get(key)
+            if existing is not None and existing.token_ids == tokens:
+                return False
+            if existing is not None:
+                if id(existing) in self._exact_leases:
+                    return False
+                del self._exact_cache[key]
+                self._serial_loss(existing)
+            self._exact_cache[key] = APCExactCacheEntry(
+                tokens, int(extra_hash), list(prompt_cache), parked=True, **tags
+            )
+            self._exact_cache.move_to_end(key)
+            self.stats.exact_stores += 1
+        return True
 
     def _record_disk_writes(self, count: int) -> None:
         with self.lock:
@@ -3412,7 +3474,7 @@ class APCManager:
             )
             if victim is None:
                 return False
-            del self._exact_cache[victim]
+            self._serial_loss(self._exact_cache.pop(victim))  # Fork (M87 s1)
         self._exact_cache[key] = entry
         self._exact_cache.move_to_end(key)
         return True
@@ -3425,22 +3487,36 @@ class APCManager:
         if available is not None:
             # MLX's allocator cache can be released, unlike live model/cache state.
             limits.append(available + mx.get_cache_memory())
+        if self._serial_limit_bytes is not None:
+            # Fork (M87 s1): the serial threshold bounds synchronised active +
+            # allocator-cache bytes (weights and every resident buffer).
+            limits.append(self._serial_limit_bytes - self.serial_pool.resident())
         return (
             min(limits) if limits else self.memory_max_bytes + self.memory_reserve_bytes
         )
 
     def _evict_idle_locked(self) -> Optional[int]:
         """Evict one idle entry in the shared byte-budget eviction order."""
+        # Fork (M87 s1, C462): under the serial pool, by class (oldest first
+        # within a class).
+        pool = getattr(self, "serial_pool", None)
         victim = next(
             (
                 key
-                for key, entry in self._exact_cache.items()
+                for key, entry in (
+                    self._exact_cache.items()
+                    if pool is None
+                    else pool.eviction_order(self._exact_cache.items())
+                )
                 if id(entry) not in self._exact_leases
             ),
             None,
         )
         if victim is not None:
-            released = _cache_nbytes(self._exact_cache.pop(victim).prompt_cache)
+            evicted = self._exact_cache.pop(victim)
+            released = _cache_nbytes(evicted.prompt_cache)
+            self._serial_loss(evicted)  # Fork (M87 s1): a recorded reason
+            del evicted
         else:
             block = self._free_head
             while block is not None and block.block_hash is None:
@@ -3588,7 +3664,9 @@ class APCManager:
                     min(chunk_size, len(tokens) - prefix),
                     restoring=True,
                 )
-                candidates.append(APCExactCandidate(key, id(entry), prefix, required))
+                candidates.append(
+                    APCExactCandidate(key, id(entry), prefix, required, entry.parked)
+                )
         return sorted(
             candidates, key=lambda candidate: candidate.prefix_len, reverse=True
         )
@@ -4075,7 +4153,47 @@ class APCManager:
                     return False
 
         size = self.memory_plan.serial_snapshot_bytes(prompt_cache, len(tokens))
-        if size > self.memory_max_bytes or not self.serial_headroom(2 * size):
+        pool = self.serial_pool
+        # Fork (M87 s1, C462): the copy and its transient, or the copy plus the
+        # rest of the request's prefill (its chunk KV and workspace), whichever
+        # is larger; without the pool, the copy and its transient as before.
+        charge = (
+            2 * size
+            if pool is None
+            else pool.capture_charge(size, prompt_cache, len(tokens))
+        )
+        # Fork (M87 s1, C464): the capture's chat and prompt-end tags and its
+        # place in the drop order: it displaces only entries ranked before it.
+        tags = (
+            {}
+            if pool is None
+            else dict(
+                zip(
+                    ("chat", "prompt_end", "used"),
+                    pool.entry_tags(len(tokens), parked=False),
+                )
+            )
+        )
+        rank = (
+            None
+            if pool is None
+            else pool.interior_rank(
+                tags["chat"], tags["prompt_end"], tags["used"], root=bool(root)
+            )
+        )
+        if (
+            pool is not None
+            and size <= self.memory_max_bytes
+            and not self.serial_headroom(charge)
+            and pool._warm_room_feasible(size, adding=rank)
+        ):
+            # Fork (M87 s1): charge the capture against the threshold and make
+            # room in the admission order before skipping it.  A capture that
+            # cannot fit (larger than the whole warm budget, or beyond what
+            # every eligible entry returns) is skipped without evicting.
+            if pool.ensure_room(charge, adding=rank):
+                pool._warm_room(size, adding=rank)
+        if size > self.memory_max_bytes or not self.serial_headroom(charge):
             with self.lock:
                 self.stats.memory_skips += 1
             return False
@@ -4111,14 +4229,23 @@ class APCManager:
             if existing is not None:
                 victims.append(key)
                 resident -= _cache_nbytes(existing.prompt_cache)
-            for k, entry in self._exact_cache.items():
+            # Fork (M87 s1, C464): drops in the pool's drop order, only of
+            # entries ranked before this capture.
+            ordered = (
+                list(self._exact_cache.items())
+                if pool is None
+                else pool.eviction_order(self._exact_cache.items(), rank)
+            )
+            for k, entry in ordered:
                 if (
                     len(self._exact_cache) - len(victims) < self._exact_cache_max
                     and resident + copied_size <= self.memory_max_bytes
                 ):
                     break
                 if (
-                    k not in protect
+                    # Fork (M87 s1, follow-up 3): under the pool a branch root
+                    # is ranked (the last of class 1), not absolutely kept.
+                    (pool is not None or k not in protect)
                     and k != key
                     and id(entry) not in self._exact_leases
                 ):
@@ -4131,10 +4258,14 @@ class APCManager:
                 self.stats.memory_skips += 1
                 return False
             for victim in victims:
-                del self._exact_cache[victim]
+                gone = self._exact_cache.pop(victim)
+                if victim != key:
+                    self._serial_loss(gone)  # Fork (M87 s1)
             self.stats.evictions += len(victims)
+            # A capture is a root only when no ancestor root survives.
+            protect -= set(victims)
             self._exact_cache[key] = APCExactCacheEntry(
-                tokens, extra_hash, copied, serial_root=root and not protect
+                tokens, extra_hash, copied, serial_root=root and not protect, **tags
             )
             self.stats.exact_stores += 1
         apc_trace(
@@ -4457,6 +4588,9 @@ class APCManager:
             )
             snap["memory_max_bytes"] = self.memory_max_bytes
             snap["prefill_reserve_bytes"] = self._prefill_reserve_bytes
+            if self.serial_pool is not None:
+                # Fork (M87 s1): both resolved knobs and the derived warm budget.
+                snap["serial"] = self.serial_pool.health()
             if self.disk is not None:
                 snap["disk_pending_bytes"] = self.disk.pending_bytes
                 snap["disk_queue_max_bytes"] = self.disk.queue_max_bytes
@@ -5519,12 +5653,19 @@ def self_check_model_apc(
 def from_env(
     model_namespace: Optional[str] = None,
     overrides: Optional[dict] = None,
+    *,
+    kv_scheme: Optional[dict] = None,
 ) -> Optional[APCManager]:
     """Build APC from env or live settings, without mutating the environment.
 
     Override keys are server APC setting names without the ``apc_`` prefix.
     Explicit null selects the built-in/automatic default; omitted keys use env.
     """
+    # Fork (M87 s1): when the serial path is requested, the serial policy knobs
+    # refuse malformed values at load and the capacity inputs they replace
+    # refuse; other serving modes ignore the two knobs.
+    from . import apc_serial
+
     if overrides is not None and "enabled" in overrides:
         enabled = bool(overrides["enabled"])
     else:
@@ -5535,6 +5676,13 @@ def from_env(
         )
     if not enabled:
         return None
+    if apc_serial.serial_path_requested():
+        apc_serial.read_serial_inputs()
+        apc_serial.refuse_serial_capacity_inputs(overrides)
+        logger.info(
+            "Serial APC: batched-only inputs left alone: %s",
+            ", ".join(apc_serial.APC_BATCHED_ONLY_INPUTS),
+        )
 
     def _ov_int(override_key: str, env_name: str, default: int) -> int:
         return int(_setting(overrides, override_key, env_name, default))
@@ -5552,6 +5700,10 @@ def from_env(
     if not disk_enabled:
         disk_path = None
     if disk_path:
+        # Fork (M87 s1): the serial path cannot use the disk tier (any layout),
+        # and a disk entry could hold bytes its namespace does not describe.
+        apc_serial.refuse_disk_for_serial_path()
+        apc_serial.refuse_disk_for_serving(kv_scheme)
         ns = model_namespace or os.environ.get("APC_DISK_NAMESPACE", "default")
         max_gb = float(
             _setting(overrides, "disk_max_gb", "APC_DISK_MAX_GB", DEFAULT_DISK_MAX_GB)

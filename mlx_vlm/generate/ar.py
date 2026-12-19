@@ -19,6 +19,9 @@ from tqdm import tqdm
 from .. import apc as _apc
 from .. import prefill_profile  # Fork (M57): env-gated prefill profiler
 from .._generation_stream import generation_stream_scope, on_generation_stream
+from ..apc_serial import (
+    process_peak_memory_gb as _process_peak_memory_gb,  # Fork (M87 s1): the process high-water accumulator
+)
 from ..kv_quant import from_legacy as kv_quant_from_legacy
 from ..kv_quant import kv_bits_for_model
 from ..models import cache
@@ -286,6 +289,46 @@ def _suffix_structured_fallback(
     return bool(logits_processors)
 
 
+# Fork (M87 s1): the rows one decode / verify step writes on the serial path, so
+# its working set is charged against the APC memory threshold before decode.
+def _serial_decode_rows(draft_model, draft_kind, draft_block_size) -> int:
+    """Rows of KV staged by one decode step (1) or one speculative verify block.
+
+    MTP mirrors ``_buffer_mtp_target_cache``: the verify block (bonus plus the
+    drafted tokens) and the rotating layers' widened buffer, whichever is larger.
+    """
+    if draft_model is None:
+        return 1
+    config = getattr(draft_model, "config", None)
+    configured = int(getattr(config, "block_size", None) or draft_block_size or 1)
+    block = max(configured, int(draft_block_size or configured))
+    if draft_kind == "mtp":
+        return max(block + 1, 32, min(128, block * 8))
+    if draft_kind == "suffix":
+        block = max(block, int(getattr(draft_model, "max_draft", None) or 0))
+    return block + 1
+
+
+# Fork (M87 s1, C462): the tokens one verify block feeds the target, which is
+# what each gated-delta layer's speculative transaction retains states for.
+def _serial_verify_rows(draft_model, draft_kind, draft_block_size) -> int:
+    """Tokens of one speculative verify block (1 without a drafter).
+
+    MTP verifies the bonus plus ``block - 1`` drafts (``draft_block`` returns
+    ``block_size - 1`` tokens; ``_mtp_next_block_size`` never exceeds the
+    larger of the configured and requested totals); other kinds are bounded
+    by ``block + 1``.
+    """
+    if draft_model is None:
+        return 1
+    config = getattr(draft_model, "config", None)
+    configured = int(getattr(config, "block_size", None) or draft_block_size or 1)
+    block = max(configured, int(draft_block_size or configured))
+    if draft_kind == "suffix":
+        block = max(block, int(getattr(draft_model, "max_draft", None) or 0))
+    return block if draft_kind == "mtp" else block + 1
+
+
 @on_generation_stream
 def generate_step(
     input_ids: mx.array,
@@ -413,6 +456,19 @@ def generate_step(
     serial_whole_prefill_check = kwargs.pop("_serial_whole_prefill_check", None)
     whole_prefill_shape = None
     serial_cancelled = kwargs.pop("_serial_decode_cancelled", None)
+    serial_decode_admission = kwargs.pop("_serial_decode_admission", None)  # M87 s1
+    # Fork (M87 s1): called once, just before the first forward that writes the
+    # prompt cache (the lease's first write), and once before the first decode /
+    # verify operation (the ``decode`` window opens there).
+    serial_first_write = kwargs.pop("_serial_first_write", None)
+    serial_decode_begin = kwargs.pop("_serial_decode_begin", None)
+
+    def _mark_first_write():
+        nonlocal serial_first_write
+        if serial_first_write is not None:
+            first_write, serial_first_write = serial_first_write, None
+            first_write()
+
     serial_apc_warm_start = kwargs.pop("_serial_apc_warm_start", False)  # Fork
     serialize_kv_quantization = kwargs.pop("serialize_kv_quantization", False)
     kv_bits = kv_bits_for_model(model, kv_bits)
@@ -873,6 +929,7 @@ def generate_step(
                             is not None
                             or bool(chunk_kwargs.get("return_hidden")),
                         )
+                    _mark_first_write()  # Fork (M87 s1): this forward writes the cache
                     try:  # Fork (M57): handle is cleared even if the call raises
                         chunk_output = model.language_model(
                             inputs=input_ids[:, :n_to_process],
@@ -972,6 +1029,7 @@ def generate_step(
             inputs_embeds = inputs_embeds.materialize()
         if padding_mask is not None:
             kwargs["mask"] = padding_mask
+        _mark_first_write()  # Fork (M87 s1): the prompt step writes the cache
         y, logprobs = _step(input_ids, inputs_embeds=inputs_embeds)
 
         # Fork (M48): prompt-end capture. The cache now holds exactly the prompt
@@ -998,9 +1056,30 @@ def generate_step(
 
     # Speculative decoding (suffix falls back to plain decode under a structured
     # grammar so response_format is honored — see _suffix_structured_fallback).
-    if draft_model is not None and not _suffix_structured_fallback(
+    speculating = draft_model is not None and not _suffix_structured_fallback(
         draft_kind, logits_processors, processors, repetition_penalty=repetition_penalty
-    ):
+    )
+    if serial_decode_begin is not None:
+        # Fork (M87 s1): the prompt step is finished; the first decode / verify
+        # operation (its admission included) belongs to the decode window.
+        mx.eval(y, logprobs)
+        serial_decode_begin()
+    if serial_decode_admission is not None:
+        # Fork (M87 s1): charge the decode / verify working set (MTP verify
+        # blocks included) against the APC threshold before its first step; a
+        # refusal raises before anything past the prompt is allocated.
+        mx.eval(y, logprobs)
+        serial_decode_admission(
+            prompt_cache,
+            _first_kv_offset(prompt_cache),
+            (
+                _serial_decode_rows(draft_model, draft_kind, draft_block_size)
+                if speculating
+                else 1
+            ),
+            max_tokens,  # the resolved generation budget (the drafter's reach)
+        )
+    if speculating:
         last_outputs = speculative_prefill.finish(last_outputs)
         yield from run_speculative_rounds(
             model,
@@ -4208,7 +4287,8 @@ class BatchGenerator:
             else 0
         )
         stats.generation_tokens = self._gen_tokens_counter
-        stats.peak_memory = mx.get_peak_memory() / 1e9
+        # Fork (M87 s1): the process high-water accumulator.
+        stats.peak_memory = _process_peak_memory_gb()
         return stats
 
     @staticmethod
@@ -4717,7 +4797,8 @@ def batch_generate(
         total_stats.generation_tps = (
             total_stats.generation_tokens / total_stats.generation_time
         )
-    total_stats.peak_memory = mx.get_peak_memory() / 1e9
+    # Fork (M87 s1): the process high-water accumulator.
+    total_stats.peak_memory = _process_peak_memory_gb()
 
     if verbose:
         print(f"[batch_generate] Finished processing {len(prompts)} samples")

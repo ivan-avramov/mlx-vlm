@@ -1302,6 +1302,8 @@ class TestServerGenerationLogging:
                 ("_run_impl", "_log_prefill_started"): 1,
                 ("_process_serial_request", "_log_prefill_started"): 1,
                 ("_process_serial_request", "_request_log_id"): 1,
+                # Fork (M87 s1): the zero-budget serial reply names its request in its memory report.
+                ("_serial_zero_budget_report", "_request_log_id"): 1,
             }
         )
         actual = sites(Path(_generation_path()).read_text())

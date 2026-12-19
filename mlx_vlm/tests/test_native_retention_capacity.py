@@ -101,8 +101,24 @@ def tiny_model():
     return model
 
 
+def _clear_turboquant_kernel_caches():
+    # Fork: kernel factories cache None while Metal is patched unavailable.
+    for name, value in vars(tq).items():
+        if "_kernel" in name and hasattr(value, "cache_clear"):
+            value.cache_clear()
+
+
 @contextmanager
 def worker(processor, model_factory, serial, packed, floor):
+    try:
+        with _worker(processor, model_factory, serial, packed, floor) as pair:
+            yield pair
+    finally:
+        _clear_turboquant_kernel_caches()
+
+
+@contextmanager
+def _worker(processor, model_factory, serial, packed, floor):
     with pytest.MonkeyPatch.context() as patch:
         for key, value in {
             "APC_ENABLED": int(serial),
@@ -440,3 +456,14 @@ def exercise(processor, model_factory, serial, packed, floor, control=False):
 def test_canonical_replay_respects_served_context(serial, packed, floor, control):
     with mx.stream(mx.cpu):
         exercise(tokenizer(), tiny_model, serial, packed, floor, control)
+
+
+# Fork: the worker reports Metal unavailable while TurboQuant's lru-cached kernel
+# factories run; a None cached then broke every later TQ4-kernel test in the process.
+@pytest.mark.skipif(not tq._metal_available(), reason="needs Metal")
+def test_packed_worker_leaves_turboquant_kernels_available():
+    tq._fused_mse_decode_2pass_2_kernel.cache_clear()  # cold: the worker must reach it
+    with mx.stream(mx.cpu):
+        exercise(tokenizer(), tiny_model, True, True, 512, False)
+    assert tq._metal_available()
+    assert tq._fused_mse_decode_2pass_2_kernel() is not None
