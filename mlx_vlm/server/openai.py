@@ -78,6 +78,7 @@ from .responses_state import (  # Fork: _CONTENT_MARKERS is fork-only (08723a3f'
     _parse_response_template,
     _partial_tag_start_pos,
     _response_chain_items,
+    _response_function_call_name,
     _response_items_to_chat,
     _response_output_items_from_text,
     _response_tool_registry,
@@ -2056,7 +2057,9 @@ async def responses_endpoint(request: Request):
                                     "id": item_id,
                                     "type": "function_call",
                                     "call_id": call["id"],
-                                    "name": function["name"],
+                                    **_response_function_call_name(
+                                        function["name"], tool_registry
+                                    ),
                                     "arguments": "",
                                 }
                             )
@@ -2298,7 +2301,10 @@ async def responses_endpoint(request: Request):
                                 "type": "function_call",
                                 "call_id": pending["id"],
                                 "status": "incomplete",
-                                **pending["function"],
+                                **_response_function_call_name(
+                                    pending["function"]["name"], tool_registry
+                                ),
+                                "arguments": pending["function"]["arguments"],
                             }
                         )
                     for item in output_items:
@@ -3710,7 +3716,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     elif isinstance(e, ToolCallParseError):
                         error = _tool_call_error(e)
                     else:
-                        error = str(e)
+                        error = {"message": str(e), "type": "server_error"}
                     error_data = json.dumps({"error": error})
                     yield f"data: {error_data}\n\n"
 

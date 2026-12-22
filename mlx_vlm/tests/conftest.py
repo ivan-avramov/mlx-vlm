@@ -115,6 +115,34 @@ def _deterministic_random_state(request):
     yield
 
 
+_SESSION_SETTINGS = (
+    "_session_cache_max",
+    "_chat_id_header",
+    "_cache_anon_sessions",
+    "_session_evict_headroom_frac",
+    "_deltanet_ring_size",
+    "_deltanet_rewind_enabled",
+)
+
+
+@pytest.fixture(autouse=True)
+def _session_settings_end_with_the_test():
+    """Restore the server's process-wide session settings after every test.
+
+    ``cli.main()`` publishes them, so a test that runs the CLI in process switched
+    session caching on for every later test of the same worker. That changes the
+    rendered prompt of multi-turn requests, depending on the suite's order.
+    """
+    import sys
+
+    name = "mlx_vlm.server.session_manager"
+    manager = sys.modules.get(name)
+    saved = {key: getattr(manager, key) for key in _SESSION_SETTINGS if manager}
+    yield
+    for key, value in saved.items():
+        setattr(manager, key, value)
+
+
 # path -> (missing symbol, what porting it actually requires)
 #
 # Empty as of the mlx-lm vendoring: adopting upstream's models/base.py brought
@@ -139,11 +167,15 @@ collect_ignore = [name for name in UNPORTED_UPSTREAM_TESTS if (_HERE / name).exi
 # upstream's fix lands and must then be removed. Each entry has a
 # docs/upstream-bugs.md item.
 KNOWN_UPSTREAM_FAILURES: dict[str, str] = {
-    "tests/test_speculative.py::test_nemotron_mtp_generation_matches_autoregressive"
-    "[0.7-dtype1-video]": (
-        "upstream b8bf04c6 fails it on its own tree with mlx 0.32.4: sampled "
-        "(temperature 0.7) bf16 video verify drifts from plain decode at token 1 "
-        "(docs/upstream-bugs.md item 10)"
+    "tests/test_training_asr.py::test_compile_matches_eager_adapter_updates"
+    "[granite_speech-None]": (
+        "upstream 17b6dd1d (v0.8.5) fails it on its own tree with mlx 0.32.4: the "
+        "compiled ASR training step raises IndexError (docs/upstream-bugs.md item 18)"
+    ),
+    "tests/test_training_asr.py::test_compile_matches_eager_adapter_updates"
+    "[qwen3_asr-None]": (
+        "upstream 17b6dd1d (v0.8.5) fails it on its own tree with mlx 0.32.4: the "
+        "compiled ASR training step raises IndexError (docs/upstream-bugs.md item 18)"
     ),
     "tests/test_models.py::test_model_contract[nemotron_bolt]": (
         "upstream b8bf04c6/e9af3766 fail it on their own trees: nemotron_h_nano_omni "
@@ -164,6 +196,14 @@ KNOWN_UPSTREAM_FAILURES: dict[str, str] = {
 # pattern that stops failing (the divergence was retired, or the pattern is too
 # broad) turns red and must be narrowed or removed.
 FORK_DIVERGENT_UPSTREAM_TESTS: dict[str, str] = {
+    "tests/test_speculative.py::test_nemotron_mtp_generation_matches_autoregressive"
+    "[0-dtype1-image]": (
+        "the fork verifies a Nemotron draft block with the ordinary layers "
+        "(RecurrentStateRollbackMixin); upstream uses kernels that match single-token "
+        "decode exactly. In bf16 the block logits differ by one rounding step, which "
+        "breaks a tie at token 10. float32 is exact. The stack serves Nemotron "
+        "without a drafter (docs/upstream-bugs.md item 10)"
+    ),
     **{
         f"tests/test_sampling_defaults.py::test_python_sampling_defaults[{case}-42-*]": (
             "seeded path: the fork's _PositionedTargetSampler also receives min_p "

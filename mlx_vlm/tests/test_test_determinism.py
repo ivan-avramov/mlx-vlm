@@ -11,6 +11,8 @@ import numpy as np
 import pytest
 from conftest import fixture_seed, seed_for
 
+import mlx_vlm.server  # noqa: F401  Loaded first, as in a full run.
+
 
 def _draws(seed):
     mx.random.seed(seed)
@@ -88,3 +90,19 @@ def test_a_parametrize_scope_override_is_seeded_from_the_effective_scope(
     # this — deterministically, and different from ``want``.
     assert _draws(seed_for(request.node.nodeid))[0] != want
     assert draw == want
+
+
+def _run_cli_configure():
+    from mlx_vlm.server import session_manager
+
+    session_manager.configure(session_cache_max=8, chat_id_header="X-Leaked")
+
+
+@pytest.mark.parametrize("run", [1, 2])
+def test_session_settings_do_not_reach_the_next_test(run):
+    """Tests that run the server CLI publish its session settings process-wide."""
+    from mlx_vlm.server import session_manager
+
+    assert session_manager._session_cache_max == 0
+    assert session_manager._chat_id_header != "X-Leaked"
+    _run_cli_configure()

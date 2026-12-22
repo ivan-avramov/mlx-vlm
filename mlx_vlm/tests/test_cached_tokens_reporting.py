@@ -430,7 +430,7 @@ class TestEveryStreamingTokenSiteIsAccountedFor:
             "_emit_prompt_progress",
             "_emit_responses",
             "_process_cached_request",
-            "_run_impl",  # P369 round-6 F26: the zero-budget short-circuit
+            "_run_batches",  # P369 round-6 F26: the zero-budget short-circuit
             "feed",
         ], [(s.lineno, s.function) for s in sites]
         (progress,) = (
@@ -485,7 +485,7 @@ class TestEveryStreamingTokenSiteIsAccountedFor:
             and isinstance(call.func, ast.Name)
             and call.func.id == "BatchGenerator"
         ]
-        assert [owner for owner, _ in batch_calls] == ["_start_batch_request"]
+        assert [owner for owner, _ in batch_calls] == ["_new_batch"]
         assert {"draft_model", "draft_kind"} <= {
             kw.arg for kw in batch_calls[0][1].keywords
         }
@@ -500,7 +500,8 @@ class TestEveryStreamingTokenSiteIsAccountedFor:
                 and call.func.value.id == "self"
             ]
 
-        worker = self_calls("_run_impl")
+        assert self_calls("_start_batch_request").count("_new_batch") == 1
+        worker = self_calls("_run_batches")
         assert worker.count("_start_batch_request") == 2  # Ordinary and continuation.
         assert worker.count("_step") == worker.count("_step_group") == 1
         assert self_calls("_step_group").count("_step") == 1

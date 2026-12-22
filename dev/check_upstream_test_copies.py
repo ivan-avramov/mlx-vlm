@@ -29,6 +29,7 @@ Rules it keeps, each of them a way an audit of this shape goes quietly green:
 * A run is complete or it is exit 2: collect-only, a deselected test, a collected test
   with no final outcome (`-x`, `--maxfail`) or a copy whose every test was skipped all
   refuse to report.
+* One test may take `TEST_LIMIT_SECONDS`; longer is that test's failure, not a hang.
 * The copies, their bytecode, the plugin and the result file are always removed,
   including on Ctrl-C, SIGTERM and SIGHUP. A tracked file, a symlink or a directory at
   a destination is refused, never written through. One run at a time: a lock in the
@@ -67,17 +68,55 @@ COPIES = (
 COPY_PREFIX = "test_zz_up_"
 PLUGIN_NAME = "upstream_copy_plugin"
 RESULT_ENV = "UPSTREAM_TEST_COPY_RESULT"
+LIMIT_ENV = "UPSTREAM_TEST_COPY_LIMIT"
+# One test's time limit. Upstream's worker tests can wait without end for a thread that
+# exits there and survives here; that is a failure to judge, never a hung gate.
+TEST_LIMIT_SECONDS = 60
 
 # Runs inside the child pytest. Records outcomes as JSON; nothing is parsed from output.
 PLUGIN_SOURCE = """\
 import json
 import os
+import signal
+import sys
 
+import pytest
+
+_limit = float(os.environ["@LIMIT_ENV@"])
+_timed_out = []
+_exit_status = []
 _failed = {}
 _outcomes = {}
 _collect_errors = []
 _deselected = []
 _items = []
+
+
+def _on_limit(signum, frame):
+    # Re-armed: unwinding can block again (a pool's exit joins its thread).
+    signal.setitimer(signal.ITIMER_REAL, 1)
+    _timed_out.append(True)
+    raise TimeoutError(f"no result after {_limit:g} s")
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item):
+    previous = signal.signal(signal.SIGALRM, _on_limit)
+    signal.setitimer(signal.ITIMER_REAL, _limit)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_unconfigure(config):
+    if _timed_out and _exit_status:
+        # The abandoned test's thread would block a normal interpreter exit.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(_exit_status[0])
 
 
 def _message(report):
@@ -122,6 +161,7 @@ def pytest_runtest_logreport(report):
 
 
 def pytest_sessionfinish(session, exitstatus):
+    _exit_status.append(int(exitstatus))
     with open(os.environ["@RESULT_ENV@"], "w", encoding="utf-8") as out:
         json.dump(
             {
@@ -134,7 +174,7 @@ def pytest_sessionfinish(session, exitstatus):
             },
             out,
         )
-""".replace("@RESULT_ENV@", RESULT_ENV)
+""".replace("@RESULT_ENV@", RESULT_ENV).replace("@LIMIT_ENV@", LIMIT_ENV)
 
 
 class CopyRunError(RuntimeError):
@@ -443,6 +483,7 @@ def _execute(
     }
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env[RESULT_ENV] = str(result_file)
+    env[LIMIT_ENV] = str(TEST_LIMIT_SECONDS)
     inherited = env.get("PYTHONPATH")
     env["PYTHONPATH"] = str(plugin_dir) + (os.pathsep + inherited if inherited else "")
     cmd = [

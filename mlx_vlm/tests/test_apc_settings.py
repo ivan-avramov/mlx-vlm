@@ -1,7 +1,8 @@
 """Live APC settings: endpoint validation, reloads, and manager configuration."""
 
 import os
-from threading import Thread
+from queue import Queue
+from threading import Lock, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -307,6 +308,8 @@ def test_generation_worker_closes_disk_after_final_store(tmp_path, fail):
     manager = apc.APCManager(num_blocks=1, disk=disk)
     generator = server.ResponseGenerator.__new__(server.ResponseGenerator)
     generator.apc_manager = manager
+    generator.requests = Queue()
+    generator._admission_lock, generator._load_error = Lock(), None
 
     def finish_request():
         cache = KVCache()

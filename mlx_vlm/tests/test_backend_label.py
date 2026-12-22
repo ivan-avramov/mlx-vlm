@@ -111,6 +111,7 @@ class TestBackendLabelReportsThePathThatRan:
         rg._cancelled = set()
         rg._cancel_lock = Lock()
         rg._stop = False
+        rg._admission_lock = Lock()
         rg._load_error = None
         rg._ready = Event()
         rg.requests = Queue()

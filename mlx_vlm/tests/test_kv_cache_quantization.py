@@ -102,6 +102,10 @@ class MockCache:
         """Support indexing to mimic list behavior."""
         return self.layers[idx]
 
+    def __setitem__(self, idx, layer):
+        """Quantization assigns every entry back."""
+        self.layers[idx] = layer
+
     def __len__(self):
         """Support len() operation."""
         return len(self.layers)

@@ -1413,3 +1413,14 @@ The wide report has 30 attribution leads. Six concern incoming commits; four old
 | `f4a5a67f` | Both reported exports are present; inline comments prevent exact line-content attribution. |
 
 The untested-fork report lists 23 definitions with no literal test mention. This is not a coverage measurement. Indirect tests exercise seed resolution, recurrent rollback, splitter helpers and MTP profiling. Direct proof that `_kv_prealloc_floor` affects APC admission sizing remains limited; APC stays disabled.
+
+## 2026-12-22 sync — reviewed residual leads for v0.8.5 (`17b6dd1d`)
+
+The report names four incoming commits. Each is a reviewed adaptation; no content is missing.
+
+| Commit | Disposition and evidence |
+|---|---|
+| `f0de0e25` | Request ownership, the admission lock, `_close_batch` and the worker-exit message are taken. The missing lines are upstream's single batch loop (the fork has two) and the tests that expect the worker to end after a failed cancellation. The fork copies of `test_worker_exit_notifies_active_peer` and `test_resume_after_peer_discards_failed_engine` assert that every request is answered and that the next one is served. |
+| `a2301acb` | `quantize_uniform` is taken. One line differs: with `serialize_kv_quantization` the fork evaluates each converted layer before the next. |
+| `cdd1c2be` | The error object is taken. The line differs because the fork also maps `APCColdCapacityUnavailable`. |
+| `01f6d830` | The reranker cache-cleanup test is carried in the fork-owned copy. Two lines differ in the module alias (`server_reranking`). |

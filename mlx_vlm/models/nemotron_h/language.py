@@ -3,6 +3,7 @@ from typing import Any, Optional, Tuple  # Fork: captured recurrent state tuple
 import mlx.core as mx
 import mlx.nn as nn
 
+from ...sample_utils import greedy_argmax
 from ..activations import swiglu
 from ..base import (
     LanguageModelOutput,
@@ -861,7 +862,9 @@ class LanguageModel(RecurrentStateRollbackMixin, nn.Module):
         return RecurrentStateRollbackMixin.speculative_logits_from_hidden(self, hidden)
 
     def speculative_argmax_from_hidden(self, hidden: mx.array) -> mx.array:
-        return RecurrentStateRollbackMixin.speculative_argmax_from_hidden(self, hidden)
+        # Match generate_step's tie-breaking when BF16 normalization rounds
+        # distinct logits to the same log probability, including quantized heads.
+        return greedy_argmax(self.speculative_logits_from_hidden(hidden))
 
     def speculative_verify_hidden(self, inputs: mx.array, cache):
         return RecurrentStateRollbackMixin.speculative_verify_hidden(

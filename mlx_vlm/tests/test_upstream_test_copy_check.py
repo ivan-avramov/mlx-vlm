@@ -4,6 +4,7 @@ import importlib.util
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1063,3 +1064,32 @@ def test_s3_prime_creation_signal_with_another_thread_leaves_no_artifacts(
         _assert_clean(root)
     finally:
         signal.signal(signal.SIGINT, previous_sigint)
+
+
+def test_a_test_that_never_ends_is_one_failure_and_the_run_still_finishes(
+    audit, make_repo, monkeypatch
+):
+    """A worker thread our tree keeps alive must not hang the gate: the copy's other
+    tests still report, and the leftover (non-daemon) thread does not hold the exit."""
+    monkeypatch.setattr(audit, "TEST_LIMIT_SECONDS", 2)
+    source = """\
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+
+def test_waits_forever():
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(threading.Event().wait).result()
+
+
+def test_after():
+    pass
+"""
+    root, ref = make_repo({"mlx_vlm/tests/test_server.py": source})
+    start = time.monotonic()
+    failing = _run(audit, root, ref, ["mlx_vlm/tests/test_server.py"])
+    assert time.monotonic() - start < 30
+    assert list(failing) == ["mlx_vlm/tests/test_server.py::test_waits_forever"]
+    assert "2 s" in next(iter(failing.values()))
+    assert failing.counts["mlx_vlm/tests/test_server.py"]["passed"] == 1
+    _assert_clean(root)

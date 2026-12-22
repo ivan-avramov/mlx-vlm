@@ -144,6 +144,8 @@ def _blocked_worker(pool, release):
     host.apc_manager = pool.manager
     host.requests = Queue()
     host._stop = False
+    host._admission_lock = threading.Lock()
+    host._load_error = None
     host._requests_ready = True
     host._serial_prefix_state = None
     host._run_impl = lambda: release.wait(30)
@@ -250,6 +252,8 @@ def _queue_worker(pool):
     host.__dict__["serial_pool"] = pool
     host.requests = Queue()
     host._stop = False
+    host._admission_lock = threading.Lock()
+    host._load_error = None
 
     def worker():
         item = host.requests.get()

@@ -2,13 +2,12 @@
 
 Bugs that live in `Blaizzy/mlx-vlm` itself, not in this fork. Each was found while
 resolving a merge or draining an audit, and each is reproducible against
-`upstream/main` with no fork code involved.
+`upstream/main` with no fork code involved. Item 4 is resolved upstream since v0.8.5.
 
 **This file is bookkeeping, and that is the whole of its purpose.** Its job is to
 stop each of these being re-investigated as a fork problem every time it surfaces in
 an audit, to record which `.symbol-exclusions` entries exist *because* upstream has a
-defect, and to explain the one divergence we carry *because* upstream is wrong
-(item 4). Two consequences, both deliberate:
+defect, and to explain the divergences we carry *because* upstream is wrong. Two consequences, both deliberate:
 
 * **These are not to be filed with upstream.** Engaging upstream's issue tracker is
   out of scope for this fork (decided 2026-08-10). An earlier handoff invented that
@@ -16,8 +15,8 @@ defect, and to explain the one divergence we carry *because* upstream is wrong
   `memory.md` ever proposed it. Don't re-propose it.
 * **Patched here only when something downstream needs it** (rule changed 2026-10-22 by
   the operator, the desktop app decision P600). A local fix to upstream code is a new permanent conflict
-  site, so items 1-3, 5, 10, 11 and 13, which block nothing, stay byte-identical to upstream. Items
-  4, 6, 7, 8 and 12 are deliberate divergences: each carries a `# Fork:` marker, a test, and an
+  site, so items 1-3, 5, 10, 11, 13 and 18, which block nothing, stay byte-identical to upstream. Items
+  6, 7, 8 and 12 are deliberate divergences: each carries a `# Fork:` marker, a test, and an
   entry below saying what upstream does wrong. A fix that a the desktop app candidate or the
   stack needs goes in the same way, as ordinary fork work; it is not avoided as a
   one-off and never patched in a downstream repository.
@@ -167,15 +166,11 @@ ns["maybe_quantize_kv_cache"]([entry], quantized_kv_start=0, kv_group_size=64, k
 # NotImplementedError: RotatingKVCache Quantization NYI
 ```
 
-**This fork already does not have the bug**, and that is the one entry here where our
-divergence is load-bearing rather than incidental: our uniform loop skips
-`RotatingKVCache` with a `continue`. It had no test until 2026-08-10 — see
-`TestUniformKvQuantSkipsRotatingCaches` in `tests/test_dropped_upstream_guards.py`,
-which also pins the premise (that `to_quantized` still raises), so it cannot become
-vacuous if mlx ever implements it.
-
-The fix upstream is one line: the same `isinstance` guard its other two branches
-already use.
+**Resolved upstream in v0.8.5** (`a2301acb`, #2941). Its `quantize_uniform` leaves a
+`RotatingKVCache` in full precision, and walks nested `CacheList` entries. The
+2026-12-22 sync takes upstream's function and retires the fork's own `continue` in the
+uniform loop. `TestUniformKvQuantSkipsRotatingCaches` in
+`tests/test_dropped_upstream_guards.py` still covers the behaviour.
 
 ## 5. Anthropic streaming leaks the stop sequence; non-streaming does not
 
@@ -430,6 +425,14 @@ batched verify block and the singleton decode step under sampling; not investiga
 kept verbatim and marked strict-xfail through `tests/conftest.py`'s
 `KNOWN_UPSTREAM_FAILURES`, so it turns red when upstream fixes it.
 
+**2026-12-22 (sync to v0.8.5, `17b6dd1d`):** this case now passes on both trees, so its
+known-failure entry is removed. The greedy bf16 image case (`[0-dtype1-image]`) passes
+upstream and fails here. Its two best logits at token 10 are one bf16 rounding step
+apart. Plain decode rounds them to a tie when it normalizes, the fork's block verify
+does not, because its layers are not bit-exact with single-token decode in bf16 (the
+upstream verifier's are). Every float32 case is exact. It is a fork divergence, listed in
+`FORK_DIVERGENT_UPSTREAM_TESTS`. The stack serves Nemotron without a drafter.
+
 ## 11. `nemotron_h_nano_omni`'s `output_hidden_states` disagrees with its layers' inputs
 
 `mlx_vlm/tests/test_models.py::test_model_contract[nemotron_bolt]` and
@@ -547,3 +550,17 @@ blind Uniform holdout. Qwen3.5 MoE uses the upstream matmul after the Conv3d
 trial hit memory pressure in the Ornith self-grader. Retire the dense fallback
 when the upstream path passes patch projection and routing checks, the blind
 dense visual holdout, and caller qualification.
+
+## 18. Compiled ASR adapter training raises `IndexError`
+
+`mlx_vlm/tests/test_training_asr.py::test_compile_matches_eager_adapter_updates`,
+parametrizations `[granite_speech-None]` and `[qwen3_asr-None]` (upstream v0.8.5,
+`17b6dd1d`): with `args.compile = True` the training step raises
+`IndexError: unordered_map::at: key not found` in `trainer/common/engine.py`. The eager
+step and the other two parametrizations pass.
+
+Reproduced on upstream's own tree (a worktree at `17b6dd1d`) with mlx 0.32.4 on
+2026-12-22, on every run, so it is not fork code. Cause not investigated.
+
+**Not patched here:** the stack does not train. Both cases are strict-xfail through
+`KNOWN_UPSTREAM_FAILURES` in `tests/conftest.py`.

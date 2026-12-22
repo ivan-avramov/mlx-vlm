@@ -151,10 +151,14 @@ class TestOneBitLoaderWiring:
         delete this import outright if the two call sites were ever lost again.
         """
         import mlx_vlm.utils as utils
+        from mlx_vlm import quant_utils
         from mlx_vlm.quantization import one_bit
 
         assert utils.replace_one_bit_modules is one_bit.replace_one_bit_modules
-        assert utils._quantization_for_path is one_bit._quantization_for_path
+        assert (
+            utils._quantization_for_module_path
+            is quant_utils._quantization_for_module_path
+        )
 
     def test_per_path_quantization_reports_one_bit_layers(self):
         """The predicate keys off this, so a wrong shape silently re-quantizes."""
@@ -1299,7 +1303,7 @@ class TestServerGenerationLogging:
         # prefill after accepting the request, or identifies a queued cancellation.
         expected = sites(upstream) + Counter(
             {
-                ("_run_impl", "_log_prefill_started"): 1,
+                ("_run_batches", "_log_prefill_started"): 1,
                 ("_process_serial_request", "_log_prefill_started"): 1,
                 ("_process_serial_request", "_request_log_id"): 1,
                 # Fork (M87 s1): the zero-budget serial reply names its request in its memory report.
@@ -1908,18 +1912,12 @@ class TestOmniAudioFeaturesComeFromTheProcessor:
 
 
 class TestUniformKvQuantSkipsRotatingCaches:
-    """Not a dropped hunk — the inverse. `a492e47d`'s uniform path, kept on purpose.
+    """Uniform KV quantization leaves a `RotatingKVCache` in full precision.
 
-    `generate/common.py::maybe_quantize_kv_cache`'s final (uniform, non-TurboQuant)
-    loop is the one branch this fork rewrote rather than took, and it had no test.
-    Upstream gates on `hasattr(c, "to_quantized")`. `RotatingKVCache` **has** that
-    method — it raises `NotImplementedError("RotatingKVCache Quantization NYI")` — so
-    upstream raises for any sliding-window model run with `--kv-bits` on a scheme that
-    is neither hybrid nor TurboQuant. Recorded as `docs/upstream-bugs.md` item 4.
-
-    That makes this the shape AGENTS.md warns about in the other direction: a
-    divergence with no coverage reads as unexplained fork drift, and the next reader
-    to "converge" it reintroduces a crash. The guard is the explanation.
+    `RotatingKVCache` has a `to_quantized` that raises `NotImplementedError`, so a
+    plain `hasattr` gate crashes for any sliding-window model run with `--kv-bits`.
+    The fork skipped such entries before upstream did; since v0.8.5 (#2941) upstream's
+    own `quantize_uniform` does, and the fork takes it. `docs/upstream-bugs.md` item 4.
     """
 
     @staticmethod
@@ -1936,7 +1934,7 @@ class TestUniformKvQuantSkipsRotatingCaches:
         """Pins the premise, so this guard cannot silently become vacuous.
 
         If mlx ever implements rotating-cache quantization, `hasattr` stops being the
-        wrong test, the fork's skip becomes dead weight, and this assertion is what
+        wrong test, the skip becomes dead weight, and this assertion is what
         says so instead of the guard passing for the wrong reason.
         """
         from mlx_vlm.models import cache

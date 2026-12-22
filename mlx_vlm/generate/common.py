@@ -373,13 +373,7 @@ def maybe_quantize_kv_cache(
     #     `offset` via getattr, so a cache without one is treated as empty;
     #   * both quantizing loops can mx.eval each layer as it converts
     #     (serialize_kv_quantization), so MLX does not build one fp32 graph across all
-    #     layers and spike multi-GB;
-    #   * the uniform path skips RotatingKVCache. That is not a refinement — upstream
-    #     gates on `hasattr(c, "to_quantized")`, RotatingKVCache HAS that method, and
-    #     it raises NotImplementedError("RotatingKVCache Quantization NYI"). So
-    #     upstream raises for any SWA model run with --kv-bits on a non-TurboQuant
-    #     scheme; see docs/upstream-bugs.md item 4 and the guard in
-    #     tests/test_dropped_upstream_guards.py.
+    #     layers and spike multi-GB.
     if kv_bits is None:
         return
 
@@ -494,20 +488,36 @@ def maybe_quantize_kv_cache(
                 mx.eval(prompt_cache[index].keys, prompt_cache[index].values)
         return
 
-    # Uniform quantization path — replaces upstream mlx_maybe_quantize_kv_cache
-    # to safely skip RotatingKVCache (which raises NotImplementedError) and
-    # support serialized per-layer evaluation.
-    kv_bits_int = int(kv_bits)
-    for index, c in enumerate(prompt_cache):
-        if isinstance(c, cache.RotatingKVCache):
-            continue
-        if not hasattr(c, "to_quantized") or c.offset < quantized_kv_start:
-            continue
-        prompt_cache[index] = c.to_quantized(group_size=kv_group_size, bits=kv_bits_int)
-        if serialize_kv_quantization:
-            keys, values = prompt_cache[index].state
-            if keys is not None:
-                mx.eval(keys, values)
+    def quantize_uniform(entry):
+        # Hybrid models wrap attention and recurrent state in CacheList. Visit
+        # the attention leaves without replacing bounded windows. Model-specific
+        # to_quantized methods remain responsible for their auxiliary state.
+        if isinstance(entry, (cache.RotatingKVCache, cache.BatchRotatingKVCache)):
+            return entry
+        if isinstance(entry, cache.AttentionSinkKVCache) and entry.max_size is not None:
+            return entry
+        if isinstance(entry, cache.CacheList):
+            entry.caches = tuple(quantize_uniform(sub) for sub in entry.caches)
+            return entry
+        if isinstance(entry, list):
+            for i, sub in enumerate(entry):
+                entry[i] = quantize_uniform(sub)
+            return entry
+        if isinstance(entry, tuple):
+            return tuple(quantize_uniform(sub) for sub in entry)
+        if hasattr(entry, "to_quantized") and entry.offset >= quantized_kv_start:
+            entry = entry.to_quantized(
+                group_size=kv_group_size,
+                bits=int(kv_bits),
+            )
+            if serialize_kv_quantization:  # Fork: one layer's graph at a time.
+                keys, values = entry.state
+                if keys is not None:
+                    mx.eval(keys, values)
+        return entry
+
+    for index, layer_cache in enumerate(prompt_cache):
+        prompt_cache[index] = quantize_uniform(layer_cache)
 
 
 def maybe_preallocate_kv_cache(prompt_cache, kv_prealloc_tokens):

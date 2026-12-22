@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 from mlx_vlm.convert import _preserve_existing_deepseek_v4_quantization
+from mlx_vlm.quant_utils import _quantization_path_aliases
 from mlx_vlm.quantization.checkpoint import (  # Fork: moved out of utils by #2437
     _transform_compressed_tensors_weights,
     _transform_modelopt_nvfp4_weights,
@@ -26,7 +27,6 @@ from mlx_vlm.utils import (
     _drop_modules_without_weights,
     _load_safetensors,
     _quantization_for_module_path,
-    _quantization_path_aliases,
     apply_generation_config_defaults,
     estimate_num_image_tokens,
     get_model_and_args,
