@@ -462,6 +462,7 @@ MODEL_CONFIG = {
     "minicpmv4_7": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "minicpm_ocr": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "mistral3": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "mistral5": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "mistral_large4": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "glm4v": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "glm4v_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
@@ -796,6 +797,7 @@ class MessageFormatter:
             "minicpmv4_6",
             "minicpmv4_7",
             "minimax_m3_vl",
+            "muse_glimmer",
             "muse_spark",
             "muse_spark_open",
             "llava_onevision",
@@ -1645,6 +1647,13 @@ def apply_chat_template(
             audio_counts[last_user_idx] = num_audios
 
         for i, p in enumerate(prompt):
+            message_kwargs = kwargs
+            if (
+                model_type == "muse_glimmer"
+                and i != last_user_idx
+                and kwargs.get("video")
+            ):
+                message_kwargs = {**kwargs, "video": None}
             if isinstance(p, str):
                 messages.append(
                     get_message_json(
@@ -1655,7 +1664,7 @@ def apply_chat_template(
                         num_images=image_counts[i],
                         num_audios=audio_counts[i],
                         image_offset=sum(image_counts[:i]),
-                        **kwargs,
+                        **message_kwargs,
                     )
                 )
             elif (role_content := _get_role_content(p)) is not None:
@@ -1679,7 +1688,7 @@ def apply_chat_template(
                         num_images=image_counts[i],
                         num_audios=audio_counts[i],
                         image_offset=sum(image_counts[:i]),
-                        **kwargs,
+                        **message_kwargs,
                     )
                     if isinstance(p, dict) and isinstance(message, dict):
                         # Templates replay earlier reasoning, e.g. with preserve_thinking

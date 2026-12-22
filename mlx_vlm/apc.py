@@ -1854,9 +1854,12 @@ class DiskBlockStore:  # Fork: restore checkpoints through the shared capacity a
             eval_targets.extend([c.keys, c.values])
             return c
 
-        if kind == "kv":
+        if kind in ("kv", "ragged_kv"):
+            cache_type = (
+                lm_cache.RaggedKVCache if kind == "ragged_kv" else lm_cache.KVCache
+            )
             if metadata.get(f"{prefix}_empty", "0") == "1":
-                c = lm_cache.KVCache()
+                c = cache_type()
                 try:
                     c.offset = int(metadata.get(f"{prefix}_offset", "0"))
                 except (TypeError, ValueError):
@@ -1887,7 +1890,7 @@ class DiskBlockStore:  # Fork: restore checkpoints through the shared capacity a
                 min_capacity_tokens=min_capacity_tokens,
                 step=step,
             )
-            c = lm_cache.KVCache()
+            c = cache_type()
             c.keys = k
             c.values = v
             c.offset = off
@@ -2863,9 +2866,11 @@ class DiskBlockStore:  # Fork: restore checkpoints through the shared capacity a
             arrays[f"{prefix}_v"] = c.values
             return True
 
-        if type(c) is lm_cache.KVCache:
+        if type(c) in (lm_cache.KVCache, lm_cache.RaggedKVCache):
             off = int(getattr(c, "offset", 0) or 0)
-            metadata[f"{prefix}_kind"] = "kv"
+            metadata[f"{prefix}_kind"] = (
+                "ragged_kv" if type(c) is lm_cache.RaggedKVCache else "kv"
+            )
             metadata[f"{prefix}_offset"] = str(off)
             metadata[f"{prefix}_step"] = str(
                 int(getattr(c, "step", getattr(type(c), "step", 256)) or 0)

@@ -1111,6 +1111,16 @@ def load_config(model_path: Union[str, Path], **kwargs) -> dict:
         with open(model_path / config_file, encoding="utf-8") as f:
             config = json.load(f)
 
+        if (
+            config_file == "params.json"
+            and config.get("gdp")
+            and config.get("hybrid_layer_pattern")
+            and config.get("vision_encoder")
+        ):
+            from .models.mistral5.config import from_consolidated
+
+            config = from_consolidated(config)
+
         generation_config_file = model_path / "generation_config.json"
         if generation_config_file.exists():
             try:
@@ -1181,7 +1191,18 @@ def load_processor(
 
     # Fork: custom processor modules require the same explicit consent as model_file.
     kwargs.setdefault("trust_remote_code", False)
-    processor = AutoProcessor.from_pretrained(model_path, **kwargs)
+    if (
+        config.get("model_type") == "mistral5"
+        and (Path(model_path) / "tekken.json").is_file()
+        and (Path(model_path) / "params.json").is_file()
+    ):
+        from .models.mistral5.processing_mistral5 import (
+            load_processor as load_mistral5_processor,
+        )
+
+        processor = load_mistral5_processor(model_path, config)
+    else:
+        processor = AutoProcessor.from_pretrained(model_path, **kwargs)
     # Fork: serialize the fast tokenizer behind the processor (or the bare
     # tokenizer AutoProcessor fell back to). The GPU worker tokenizes here
     # (_process_cached_request) while request threads encode too, outside
@@ -1521,10 +1542,14 @@ def resize_image(img, max_size):
 
 
 def process_image(img, resize_shape, image_processor):
-    if isinstance(img, str):
+    # Composite before resizing or padding can discard the alpha channel.
+    composite_alpha = getattr(type(image_processor), "composite_alpha", None)
+    if composite_alpha and isinstance(img, (str, Path, BytesIO)):
+        img = load_image(img, mode="RGBA")
+    elif isinstance(img, str):
         img = load_image(img)
     if hasattr(img, "mode") and img.mode != "RGB":
-        img = img.convert("RGB")
+        img = composite_alpha(img) if composite_alpha else img.convert("RGB")
     if resize_shape is not None:
         if isinstance(image_processor, BaseImageProcessor):
             # warnings (not logging) so repeated calls in a batch dedupe.
@@ -2310,15 +2335,19 @@ def prepare_inputs(
             for prompt in prompts
         ]
 
-        # Find the maximum length for padding
+        # Find the maximum length for padding. Every split adds one image
+        # placeholder token, so keep all text chunks and count them all.
         max_length = max(
-            sum(len(chunk) for chunk in chunks) + 1 for chunks in text_chunks
+            sum(len(chunk) for chunk in chunks) + len(chunks) - 1
+            for chunks in text_chunks
         )
 
         # Pad and create input_ids
         input_ids = []
         for chunks in text_chunks:
-            ids = chunks[0] + [image_token_index] + chunks[1]
+            ids = list(chunks[0])
+            for chunk in chunks[1:]:
+                ids += [image_token_index] + list(chunk)
             padding = [processor.pad_token_id] * (max_length - len(ids))
             input_ids.append(mx.array(ids + padding))
 
@@ -2708,6 +2737,7 @@ def should_add_special_tokens(model_type: str, processor) -> bool:
         "gemma4",
         "gemma4_unified",
         "laguna",
+        "muse_glimmer",
         "nanbeige",
     }
     if model_type not in template_owns_markers:

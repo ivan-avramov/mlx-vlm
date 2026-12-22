@@ -1577,6 +1577,8 @@ def _make_cache(
         if isinstance(c, cache.KVCache):
             if kv_bits is not None and quantize:
                 return _make_quant_cache(left_padding)
+            if isinstance(c, cache.RaggedKVCache):
+                return cache.RaggedBatchKVCache(left_padding)
             return cache.BatchKVCache(left_padding, prealloc_tokens=kv_prealloc_tokens)
         elif isinstance(c, cache.ChunkedKVCache):
             if kv_bits is not None and quantize:

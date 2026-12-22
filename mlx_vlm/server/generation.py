@@ -10,6 +10,7 @@ from collections import deque
 from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar  # Fork (C461): render for the budget scans
 from dataclasses import dataclass, field
+from pathlib import Path
 from queue import Empty as QueueEmpty
 from queue import Queue
 from threading import Event, Lock, Thread
@@ -1816,6 +1817,9 @@ class ResponseGenerator:
         self._cancelled: set = set()
         self._cancel_lock = Lock()
         self._tokenizer_lock = Lock()
+        self._gpu_drained = False
+        if runtime.distributed_worker is not None:
+            runtime.distributed_worker.track_generator(self)
         self._thread = Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -3690,6 +3694,10 @@ class ResponseGenerator:
             with self._admission_lock:
                 self._stop = True
             self._fail_queued_requests()
+            # Never release a loader's CPU producers/arrays while Metal may
+            # still be waiting on them, including the cancelled-init path.
+            if runtime.distributed_worker is not None:
+                self._synchronize_streams()
             wire_context = getattr(self, "_wire_context", None)
             if wire_context is not None:
                 wire_context.__exit__(None, None, None)
@@ -3724,6 +3732,9 @@ class ResponseGenerator:
                 del manager
                 clear_mlx_streams()
                 mx.clear_cache()
+                self._gpu_drained = True
+                if runtime.distributed_worker is not None:
+                    runtime.distributed_worker.generator_drained(self)
 
     def _new_batch(self, args):
         return BatchGenerator(
@@ -3994,26 +4005,60 @@ class ResponseGenerator:
                     stack.enter_context(session.generating())
             self._step(engine, active)
 
+    @staticmethod
+    def _synchronize_streams():
+        mx.synchronize(mx.default_stream(mx.cpu))
+        mx.synchronize(mx.default_stream(mx.default_device()))
+        # Fork: the worker's canonical stream.
+        mx.synchronize(_get_generation_stream())
+
+    def _initialize_distributed(self, worker):
+        # All ranks exchange exactly one result, even if a target failed
+        # before other ranks had a chance to initialize their drafter.
+        error = draft = None
+        try:
+            self._initialize_engine()
+            if self.draft_model_path:
+                draft = {
+                    "snapshot": Path(self.draft_model_path).name,
+                    "kind": self.draft_kind,
+                    "block_size": self._effective_draft_block_size(),
+                }
+            worker.check_loading_cancelled()
+        except Exception as exc:
+            # Retain the loader frames and their arrays until GPU completion.
+            error = exc
+        self._synchronize_streams()
+        worker.finish_loading(error, draft)
+
+    def _initialize_engine(self):
+        # Fork: the serial engine is part of the load, so its refusal fails the load.
+        self._initialize_model()
+        self._serial_prefix_state = (
+            _new_prompt_cache_state() if self.serial_prefix_policy() else None
+        )
+        # Fork (M87 s1): the eligible serial path runs the slot pool; its
+        # after-load feasibility refusal fails the load.
+        self.serial_pool = self._build_serial_pool()
+        if self.serial_pool is not None:
+            self._serial_prefix_state = None
+        self.serial_before_user = False
+        if "MLX_VLM_SERIAL_TEXT_APC_BEFORE_USER" in os.environ:
+            self.serial_before_user = self._serial_before_user_configured()
+            print(
+                f"SABLE_APC serial_before_user={int(self.serial_before_user)}",
+                file=sys.stderr,
+                flush=True,
+            )
+
     def _run_impl(self):
         """Own batch scheduling and publish each decode phase before prefill."""
         try:
-            self._initialize_model()
-            self._serial_prefix_state = (
-                _new_prompt_cache_state() if self.serial_prefix_policy() else None
-            )
-            # Fork (M87 s1): the eligible serial path runs the slot pool; its
-            # after-load feasibility refusal fails the load.
-            self.serial_pool = self._build_serial_pool()
-            if self.serial_pool is not None:
-                self._serial_prefix_state = None
-            self.serial_before_user = False
-            if "MLX_VLM_SERIAL_TEXT_APC_BEFORE_USER" in os.environ:
-                self.serial_before_user = self._serial_before_user_configured()
-                print(
-                    f"SABLE_APC serial_before_user={int(self.serial_before_user)}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+            worker = runtime.distributed_worker
+            if worker is None:
+                self._initialize_engine()
+            else:
+                self._initialize_distributed(worker)
         except ModelLoadCancelled as e:
             # Do not retain loader frames and their partially materialized weights.
             self._load_error = ModelLoadCancelled(str(e))

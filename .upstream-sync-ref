@@ -1,3 +1,3 @@
 # The upstream ref the fork last merged. dev/ci.py audits against it.
 # Bump it in the same commit as every upstream sync (AGENTS.md "Fork & branches").
-17b6dd1de772062a1255798e1d6f811c54fae1bd
+aaa362c09f285bf832a013a4991c9e93d0587f09

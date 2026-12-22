@@ -1424,3 +1424,11 @@ The report names four incoming commits. Each is a reviewed adaptation; no conten
 | `a2301acb` | `quantize_uniform` is taken. One line differs: with `serialize_kv_quantization` the fork evaluates each converted layer before the next. |
 | `cdd1c2be` | The error object is taken. The line differs because the fork also maps `APCColdCapacityUnavailable`. |
 | `01f6d830` | The reranker cache-cleanup test is carried in the fork-owned copy. Two lines differ in the module alias (`server_reranking`). |
+
+## 2026-12-22 sync — reviewed residual leads for v0.8.6 (`17b6dd1d..aaa362c0`)
+
+| Commit | Disposition and evidence |
+|---|---|
+| `68b45bb3`, `07500b6f` | One line each in `utils.py::load_processor`. The fork reads the config once, before the processor, so the Mistral 5 test on `model_type` uses that config. |
+| `a02fed97` | Taken. `_initialize_distributed` calls `_initialize_engine` (the model and the fork's serial engine) and synchronizes the worker's own generation stream. |
+| `860cad5c` | Taken. `requires_uniform_batch_acceptance` is a policy of the caches for Muse Glimmer. Fork callers that pass no cache get the uniform answer, which is the safe one. |
