@@ -33,6 +33,7 @@ from mlx_vlm.models.cache import (
     ChunkedKVCache,
     KVCache,
     PoolingCache,
+    RaggedKVCache,
     RotatingKVCache,
     SimpleKVCache,
     StaticPrefixKVCache,
@@ -96,6 +97,7 @@ def _cache_samples():
         "MiniMaxM3KVCache": MiniMaxM3KVCache(),
         "PoolingCache": PoolingCache(ratio=2),
         "QSAKVCache": QSAKVCache(),
+        "RaggedKVCache": RaggedKVCache(),
         "RingSlidingKVCache": RingSlidingKVCache(window_size=16),
         "RotatingKVCache": RotatingKVCache(max_size=16),
         "SimpleKVCache": SimpleKVCache(),
@@ -195,8 +197,8 @@ def _populated_cache(name: str, token_count: int):
         cache.values = mx.ones(shape) * 2
         cache.offset = token_count
         return cache
-    if name == "KVCache":
-        cache = KVCache()
+    if name in ("KVCache", "RaggedKVCache"):
+        cache = KVCache() if name == "KVCache" else RaggedKVCache()
         cache.keys = mx.ones(shape)
         cache.values = mx.ones(shape) * 2
         cache.offset = token_count

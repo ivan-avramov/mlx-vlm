@@ -8151,6 +8151,117 @@ class TestResponseGenerator:
         assert batches[1].kwargs["greedy_sampling"] is True
         assert not batches[1].inserted
 
+    def test_failed_admission_keeps_other_requests_of_the_same_drain(self, monkeypatch):
+        # One drain holds a finished zero-budget request, one whose embedding
+        # fails, and one not tried yet: each gets exactly one outcome of its own.
+        gen, _ = _worker_setup(monkeypatch)
+        embed = gen._gpu_embed
+
+        def fail_second(raw, *args, **kwargs):
+            if raw["request_id"] == 2:
+                raise RuntimeError("embedding failed")
+            return embed(raw, *args, **kwargs)
+
+        gen._gpu_embed = fail_second
+        done = _enqueue(gen, 1, max_tokens=0)
+        failed = _enqueue(gen, 2, max_tokens=1)
+        waiting = _enqueue(gen, 3, max_tokens=1)
+        with _running(gen):
+            _, tokens = _drain(waiting)
+            _, finished = _drain(done)
+            assert str(failed.get(timeout=1)) == "embedding failed"
+            assert failed.get(timeout=1) is None
+        assert tokens[-1].finish_reason == finished[-1].finish_reason == "length"
+        assert done.empty() and failed.empty() and waiting.empty()
+
+    def test_failed_cancellation_spares_requests_not_admitted_yet(self, monkeypatch):
+        gen, batches = _worker_setup(monkeypatch, steps=2)
+        original_step = gen._step
+        late = []
+
+        def cancel_and_enqueue(engine, active):
+            if engine is not batches[0]:
+                return original_step(engine, active)
+            gen._cancel(next(iter(active)))
+            engine.remove = Mock(side_effect=RuntimeError("cancellation failed"))
+            late.append(_enqueue(gen, 2, max_tokens=2))
+
+        gen._step = cancel_and_enqueue
+        first = _enqueue(gen, 1, max_tokens=2)
+        with _running(gen):
+            assert isinstance(first.get(timeout=1), server.GenerationContext)
+            assert str(first.get(timeout=1)) == "cancellation failed"
+            _, tokens = _drain(late[0])
+        assert tokens[-1].finish_reason == "length"
+
+    @pytest.mark.parametrize("failing", ["suspend", "resume"])
+    def test_failed_continuation_move_does_not_stall_the_worker(
+        self, monkeypatch, failing
+    ):
+        # A disconnect pauses the row; the engine fails to detach or readmit it
+        # and keeps failing on every cleanup call.
+        gen, batches = _worker_setup(monkeypatch, steps=3)
+        session, context = sessions.InferenceSession(), Queue()
+        gen.requests.put(
+            generation.QueuedGenerationRequest(
+                rqueue=context,
+                raw_inputs={"request_id": 1},
+                prompt_tokens=1,
+                args=Args(max_tokens=3),
+                session=session,
+            )
+        )
+        broken = Mock(side_effect=RuntimeError("Metal graph failed"))
+        monkeypatch.setattr(
+            _Batch,
+            "suspend",
+            broken if failing == "suspend" else lambda e, uid: e.active.pop(uid),
+            raising=False,
+        )
+        monkeypatch.setattr(_Batch, "resume", broken, raising=False)
+        monkeypatch.setattr(generation.BatchGenerator, "discard", broken, raising=False)
+        original_step = gen._step
+
+        def step(engine, active):
+            original_step(engine, active)
+            if engine is batches[0] and not session.paused:
+                if failing == "suspend":
+                    engine.remove = broken
+                session.pause(session.lease)
+
+        gen._step = step
+        with _running(gen):
+            assert isinstance(context.get(timeout=1), server.GenerationContext)
+            deadline = time.monotonic() + 2
+            while not session.paused and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if failing == "resume":
+                session.claim()
+            with pytest.raises(ValueError, match="Metal graph failed"):
+                list(session.reader(timeout=2))
+            _, tokens = _drain(_enqueue(gen, 2, max_tokens=3))
+        assert tokens[-1].finish_reason == "length"
+
+    def test_failed_session_does_not_keep_the_failed_engine(self):
+        class Engine:
+            pass
+
+        def fail(engine):
+            raise RuntimeError("[METAL] Insufficient Memory")
+
+        session = sessions.InferenceSession()
+        engine = Engine()
+        released = weakref.ref(engine)
+        try:
+            fail(engine)
+        except RuntimeError as error:
+            session.put(error)
+        del engine
+        gc.collect()
+        assert released() is None
+        with pytest.raises(ValueError, match="Insufficient Memory"):
+            session.check()
+
     def test_worker_exit_answers_queued_requests(self):
         gen = _generator()
         gen._run_impl = MagicMock(side_effect=RuntimeError("worker failed"))

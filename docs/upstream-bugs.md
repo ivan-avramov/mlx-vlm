@@ -564,3 +564,19 @@ Reproduced on upstream's own tree (a worktree at `17b6dd1d`) with mlx 0.32.4 on
 
 **Not patched here:** the stack does not train. Both cases are strict-xfail through
 `KNOWN_UPSTREAM_FAILURES` in `tests/conftest.py`.
+
+## 19. A resumable session keeps its failed engine in memory
+
+`InferenceSession.put` (`server/sessions.py`, upstream v0.8.6, `aaa362c0`) stores the
+exception a failed batch raised. The exception's traceback holds the frames of the step,
+so the engine and its arrays stay alive for as long as the session is resumable, also
+after `_close_batch`. After an out-of-memory error, the retry then has less memory.
+
+**Patched here:** the session stores a new `ValueError` with the same message, which is
+what `check()` raised already. Test:
+`test_failed_session_does_not_keep_the_failed_engine` in `tests/test_server.py`.
+
+In the same code, `_schedule_continuations` lets an exception from `engine.remove` or
+`BatchGenerator.discard` escape. Upstream's worker then ends; the fork's worker caught it
+and retried the same row forever, before it read the request queue. The fork ends that
+row's batch. Test: `test_failed_continuation_move_does_not_stall_the_worker`.

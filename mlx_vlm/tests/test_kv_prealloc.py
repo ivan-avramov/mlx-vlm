@@ -557,3 +557,11 @@ def test_turboquant_shrink_then_refloor_preserves_prefix_bytes():
     # decode token is token 1001) -- compare the shared prefix.
     assert mx.array_equal(ks_after.norms[..., :1000], ks_before.norms).item()
     assert mx.array_equal(ks_after.indices[..., :1000, :], ks_before.indices).item()
+
+
+def test_singleton_prealloc_keeps_the_ragged_cache_type():
+    from mlx_vlm.models.cache import RaggedKVCache
+
+    entries = [RaggedKVCache()]
+    maybe_preallocate_kv_cache(entries, 4096)
+    assert type(entries[0]) is RaggedKVCache

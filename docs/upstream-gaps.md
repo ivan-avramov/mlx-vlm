@@ -1420,7 +1420,7 @@ The report names four incoming commits. Each is a reviewed adaptation; no conten
 
 | Commit | Disposition and evidence |
 |---|---|
-| `f0de0e25` | Request ownership, the admission lock, `_close_batch` and the worker-exit message are taken. The missing lines are upstream's single batch loop (the fork has two) and the tests that expect the worker to end after a failed cancellation. The fork copies of `test_worker_exit_notifies_active_peer` and `test_resume_after_peer_discards_failed_engine` assert that every request is answered and that the next one is served. |
+| `f0de0e25` | Request ownership, the admission lock, `_close_batch` and the worker-exit message are taken. The ordinary loop holds collected requests in `admitting`, so a failure is reported to the request or batch it belongs to. The missing lines are upstream's single batch loop (the fork has two) and the tests that expect the worker to end after a failed cancellation. The fork copies of `test_worker_exit_notifies_active_peer` and `test_resume_after_peer_discards_failed_engine` assert that every request is answered and that the next one is served. |
 | `a2301acb` | `quantize_uniform` is taken. One line differs: with `serialize_kv_quantization` the fork evaluates each converted layer before the next. |
 | `cdd1c2be` | The error object is taken. The line differs because the fork also maps `APCColdCapacityUnavailable`. |
 | `01f6d830` | The reranker cache-cleanup test is carried in the fork-owned copy. Two lines differ in the module alias (`server_reranking`). |

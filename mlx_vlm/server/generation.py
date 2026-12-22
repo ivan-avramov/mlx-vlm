@@ -3908,7 +3908,7 @@ class ResponseGenerator:
 
     def _schedule_continuations(self, groups, suspended, capacity, decisions=None):
         """Detach paused rows; readmit ready checkpoints within the shared limit."""
-        for key, (engine, active) in groups.items():
+        for key, (engine, active) in list(groups.items()):
             for uid, info in list(active.items()):
                 session = info["rqueue"]
                 if not isinstance(session, InferenceSession):
@@ -3931,7 +3931,15 @@ class ResponseGenerator:
                 except Exception as error:
                     session.dispose(str(error))
                     session.distributed_state = "disposed"
-                    engine.remove(uid)
+                    try:
+                        engine.remove(uid)
+                    except Exception as failure:
+                        if decisions is not None:
+                            raise
+                        # Fork: this row would fail again on every pass, before
+                        # the request queue is read. End its batch instead.
+                        self._fail_group(groups, key, failure)
+                        break
                     active.pop(uid, None)
 
         budget = max(
@@ -3991,7 +3999,12 @@ class ResponseGenerator:
             except Exception as error:
                 session.dispose(str(error))
                 session.distributed_state = "disposed"
-                BatchGenerator.discard(checkpoint)
+                try:
+                    BatchGenerator.discard(checkpoint)
+                except Exception:
+                    if decisions is not None:
+                        raise
+                    logger.exception("Error discarding a suspended batch")
             resident -= sizes[session]
             del suspended[session]
 
@@ -4089,11 +4102,12 @@ class ResponseGenerator:
             return
 
         groups, suspended = {}, {}
+        admitting = deque()
         try:
-            self._run_batches(groups, suspended)
+            self._run_batches(groups, suspended, admitting)
         finally:
             self._requests_ready = False  # Fork: request loop ended; cleanup follows.
-            self._release_batches(groups, suspended)
+            self._release_batches(groups, suspended, admitting)
 
     def _release_batches(self, groups, suspended, admitting=(), scheduler=None):
         """End what the request loop still owns; one failure never skips the rest."""
@@ -4136,7 +4150,7 @@ class ResponseGenerator:
             mx.clear_cache()
         active.clear()
 
-    def _run_batches(self, groups, suspended):
+    def _run_batches(self, groups, suspended, admitting):
         # Fork: the ordinary engine keeps existing coalescing and the inline
         # cache route. Only requests with an explicit checkpoint join groups.
         batch_gen = None
@@ -4148,9 +4162,9 @@ class ResponseGenerator:
             self._stop
             and not active
             and not any(group for _, group in groups.values())
+            and not admitting
             and self.requests.empty()
         ):
-            new_items = []
             try:
                 # Poll the request queue — non-blocking when generating, short
                 # blocking wait when idle so we don't spin.
@@ -4164,30 +4178,32 @@ class ResponseGenerator:
                         groups, suspended, continuation_capacity
                     )
                 running = len(active) + sum(len(group) for _, group in groups.values())
-                active_batch = bool(running)
+                active_batch = bool(running or admitting)
                 coalesce_s = (
                     get_speculative_batch_coalesce_s()
                     if not active_batch and self.draft_model is not None
                     else 0.0
                 )
                 capacity = (
-                    None if max_num_seqs is None else max(0, max_num_seqs - running)
+                    None
+                    if max_num_seqs is None
+                    else max(0, max_num_seqs - running - len(admitting))
                 )
                 new_items, should_stop = self._collect_pending_requests(
                     active=active_batch,
                     capacity=capacity,
                     coalesce_s=coalesce_s,
                 )
-                if should_stop and not running:
+                if should_stop and not running and not admitting:
                     break
                 # Fork (M87 s1): GPU-thread control items (serial pool reset).
-                new_items = [
+                admitting.extend(
                     item
                     for item in new_items
                     if not (
                         isinstance(item, _SerialPoolReset) and item.run(self) is None
                     )
-                ]
+                )
 
                 # Drop abandoned requests before doing more work.
                 if groups:
@@ -4201,112 +4217,125 @@ class ResponseGenerator:
                 else:
                     self._apply_cancellations(batch_gen, active)
 
-                if new_items and batch_gen is not None and not active:
+                if admitting and batch_gen is not None and not active:
                     if not batch_gen.has_work:
                         _close_batch(batch_gen)
                         batch_gen = None
 
-                for request in new_items:
-                    rqueue = request.rqueue
-                    raw_inputs = request.raw_inputs
-                    prompt_tokens = request.prompt_tokens
-                    args = request.args
-                    images = request.images
-                    prompt_cache_state = request.prompt_cache_state
-                    serial = getattr(request, "serial_cancel", None) is not None
-                    if serial and (
-                        args.max_tokens is None
-                        or int(args.max_tokens) > 0
-                        or request.serial_cancel.is_set()
-                    ):
-                        self._process_serial_request(request)
-                        continue
-                    if (
-                        prompt_cache_state is None
-                        and args.max_tokens is not None
-                        and int(args.max_tokens) <= 0
-                    ):
-                        # Fork (P369 round-6 F26): a zero budget is answered
-                        # before any embedding / generator construction / prefill,
-                        # and (round-7 F29) before the "Prefill started" line.
-                        if not serial:
-                            rqueue.put(
-                                GenerationContext(
-                                    uid=id(rqueue),
-                                    prompt_tokens=prompt_tokens,
-                                    backend=BACKEND_CONTINUOUS_BATCHING,
+                while admitting:
+                    request = admitting[0]
+                    try:
+                        rqueue = request.rqueue
+                        raw_inputs = request.raw_inputs
+                        prompt_tokens = request.prompt_tokens
+                        args = request.args
+                        images = request.images
+                        prompt_cache_state = request.prompt_cache_state
+                        serial = getattr(request, "serial_cancel", None) is not None
+                        if serial and (
+                            args.max_tokens is None
+                            or int(args.max_tokens) > 0
+                            or request.serial_cancel.is_set()
+                        ):
+                            self._process_serial_request(request)
+                            continue
+                        if (
+                            prompt_cache_state is None
+                            and args.max_tokens is not None
+                            and int(args.max_tokens) <= 0
+                        ):
+                            # Fork (P369 round-6 F26): a zero budget is answered
+                            # before any embedding / generator construction / prefill,
+                            # and (round-7 F29) before the "Prefill started" line.
+                            if not serial:
+                                rqueue.put(
+                                    GenerationContext(
+                                        uid=id(rqueue),
+                                        prompt_tokens=prompt_tokens,
+                                        backend=BACKEND_CONTINUOUS_BATCHING,
+                                    )
+                                )
+                            sink = getattr(request, "session", None) or rqueue
+                            sink.put(
+                                StreamingToken(
+                                    text="",
+                                    token=0,
+                                    logprobs=0.0,
+                                    finish_reason="length",
+                                    cached_tokens=0,  # no prefix reused (nothing ran)
+                                    prompt_tps=None,  # no prefill ran
+                                    token_count=0,
+                                    emitted_at=time.perf_counter(),
+                                    # Fork (M87 s1): the pool's report, nothing converted.
+                                    apc_memory=(
+                                        self._serial_zero_budget_report(request)
+                                        if serial
+                                        else None
+                                    ),
                                 )
                             )
-                        sink = getattr(request, "session", None) or rqueue
-                        sink.put(
-                            StreamingToken(
-                                text="",
-                                token=0,
-                                logprobs=0.0,
-                                finish_reason="length",
-                                cached_tokens=0,  # no prefix reused (nothing ran)
-                                prompt_tps=None,  # no prefill ran
-                                token_count=0,
-                                emitted_at=time.perf_counter(),
-                                # Fork (M87 s1): the pool's report, nothing converted.
-                                apc_memory=(
-                                    self._serial_zero_budget_report(request)
-                                    if serial
-                                    else None
-                                ),
+                            sink.put(None)
+                            continue
+
+                        session = getattr(request, "session", None)
+                        if session is not None:
+                            key = self._batch_key(request)
+                            engine, group = groups.get(key, (None, {}))
+                            try:
+                                engine = self._start_batch_request(
+                                    request, engine, group
+                                )
+                                groups[key] = (engine, group)
+                            except Exception as error:
+                                request.fail(error)
+                            continue
+
+                        # Fork: decide the path label BEFORE logging it. Upstream
+                        # passes the "continuous_batching" literal here because
+                        # upstream has only one path out of this loop; the fork's
+                        # cached-session dispatch below is a second one, and logging
+                        # first would label every serial cached request as batched.
+                        backend_label = (
+                            BACKEND_CACHED_SESSION
+                            if prompt_cache_state is not None
+                            else BACKEND_CONTINUOUS_BATCHING
+                        )
+                        log_state = self._log_prefill_started(
+                            request, backend=backend_label
+                        )
+                        formatted_prompt = request.prompt
+                        # Dispatch cached requests to the dedicated handler. They
+                        # run inline on this daemon thread (the one that owns the
+                        # model) and skip continuous batching — single-chat
+                        # semantics, snapshot rewind, prefix reuse.
+                        if prompt_cache_state is not None:
+                            self._process_cached_request(
+                                rqueue=rqueue,
+                                prompt=formatted_prompt,
+                                images=images,
+                                args=args,
+                                prompt_tokens=prompt_tokens,
+                                prompt_cache_state=prompt_cache_state,
+                                session_retention=request.session_retention,
+                                is_asymmetric_rendering=request.is_asymmetric_rendering,
                             )
-                        )
-                        sink.put(None)
-                        continue
+                            continue
 
-                    session = getattr(request, "session", None)
-                    if session is not None:
-                        key = self._batch_key(request)
-                        engine, group = groups.get(key, (None, {}))
-                        try:
-                            engine = self._start_batch_request(request, engine, group)
-                            groups[key] = (engine, group)
-                        except Exception as error:
+                        batch_gen = self._start_batch_request(
+                            request,
+                            batch_gen,
+                            active,
+                            log_state=log_state,
+                        )
+                    except BaseException as error:
+                        # A row the batch already owns is told with that batch.
+                        if not any(
+                            info["rqueue"] is request.rqueue for info in active.values()
+                        ):
                             request.fail(error)
-                        continue
-
-                    # Fork: decide the path label BEFORE logging it. Upstream
-                    # passes the "continuous_batching" literal here because
-                    # upstream has only one path out of this loop; the fork's
-                    # cached-session dispatch below is a second one, and logging
-                    # first would label every serial cached request as batched.
-                    backend_label = (
-                        BACKEND_CACHED_SESSION
-                        if prompt_cache_state is not None
-                        else BACKEND_CONTINUOUS_BATCHING
-                    )
-                    log_state = self._log_prefill_started(
-                        request, backend=backend_label
-                    )
-                    formatted_prompt = request.prompt
-                    # Dispatch cached requests to the dedicated handler. They
-                    # run inline on this daemon thread (the one that owns the
-                    # model) and skip continuous batching — single-chat
-                    # semantics, snapshot rewind, prefix reuse.
-                    if prompt_cache_state is not None:
-                        self._process_cached_request(
-                            rqueue=rqueue,
-                            prompt=formatted_prompt,
-                            images=images,
-                            args=args,
-                            prompt_tokens=prompt_tokens,
-                            prompt_cache_state=prompt_cache_state,
-                            session_retention=request.session_retention,
-                            is_asymmetric_rendering=request.is_asymmetric_rendering,
-                        )
-                        continue
-
-                    batch_gen = self._start_batch_request(
-                        request,
-                        batch_gen,
-                        active,
-                        log_state=log_state,
-                    )
+                        raise
+                    finally:
+                        admitting.popleft()
 
                 if active and batch_gen is not None:
                     self._step(batch_gen, active)
@@ -4324,13 +4353,8 @@ class ResponseGenerator:
 
             except Exception as e:
                 logger.exception("Error in generation thread")
-                error_queues = {
-                    id(info["rqueue"]): info["rqueue"] for info in active.values()
-                }
-                error_queues.update(
-                    {id(request.rqueue): request.rqueue for request in new_items}
-                )
-                _notify_queues(error_queues.values(), e, None)
+                # Requests still in ``admitting`` are tried on the next pass.
+                _notify_queues((info["rqueue"] for info in active.values()), e, None)
                 active.clear()
                 _close_batch(batch_gen)  # A failed prefill still owns prefix leases.
                 batch_gen = None

@@ -546,7 +546,10 @@ def maybe_preallocate_kv_cache(prompt_cache, kv_prealloc_tokens):
         elif isinstance(entry, cache.QuantizedKVCache):
             prompt_cache[i] = PreallocQuantizedKVCache.from_quantized(entry, floor)
         # Plain KVCache last (PreallocKVCache subclasses it, handled above).
-        elif isinstance(entry, cache.KVCache):
+        # A RaggedKVCache keeps its type: speculative acceptance depends on it.
+        elif isinstance(entry, cache.KVCache) and not isinstance(
+            entry, cache.RaggedKVCache
+        ):
             prompt_cache[i] = PreallocKVCache.from_kvcache(entry, floor)
         # TurboQuantKVCache, RotatingKVCache, ChunkedKVCache, linear-attn, CacheList: untouched.
 

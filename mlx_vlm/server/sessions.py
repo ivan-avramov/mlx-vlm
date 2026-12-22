@@ -166,7 +166,9 @@ class InferenceSession:
             if self.error is not None:
                 return
             if isinstance(token, Exception):
-                self.error = token
+                # Fork: a retained traceback would keep the failed engine's
+                # arrays alive for as long as this session is resumable.
+                self.error = ValueError(str(token))
             elif token is None:
                 self.finished = True
             else:
