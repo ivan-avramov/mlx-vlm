@@ -8212,10 +8212,16 @@ class TestResponseGenerator:
             )
         )
         broken = Mock(side_effect=RuntimeError("Metal graph failed"))
+        detached = Event()
+
+        def detach(engine, uid):
+            detached.set()
+            return engine.active.pop(uid)
+
         monkeypatch.setattr(
             _Batch,
             "suspend",
-            broken if failing == "suspend" else lambda e, uid: e.active.pop(uid),
+            broken if failing == "suspend" else detach,
             raising=False,
         )
         monkeypatch.setattr(_Batch, "resume", broken, raising=False)
@@ -8232,15 +8238,49 @@ class TestResponseGenerator:
         gen._step = step
         with _running(gen):
             assert isinstance(context.get(timeout=1), server.GenerationContext)
-            deadline = time.monotonic() + 2
-            while not session.paused and time.monotonic() < deadline:
-                time.sleep(0.01)
             if failing == "resume":
+                assert detached.wait(timeout=2)
                 session.claim()
             with pytest.raises(ValueError, match="Metal graph failed"):
                 list(session.reader(timeout=2))
             _, tokens = _drain(_enqueue(gen, 2, max_tokens=3))
         assert tokens[-1].finish_reason == "length"
+
+    def test_failed_resume_drops_the_engine_it_was_joining(self):
+        # A merge that fails halfway leaves the peers' rows and caches in doubt.
+        gen = _generator()
+        peer, session = sessions.InferenceSession(), sessions.InferenceSession()
+        engine = NS(
+            resume=Mock(side_effect=RuntimeError("cache merge failed")),
+            remove=Mock(side_effect=RuntimeError("cache merge failed")),
+            close=Mock(),
+        )
+        key = ("settings",)
+        groups = {key: (engine, {1: {"rqueue": peer}})}
+        suspended = {session: (key, object(), 2, {"rqueue": session})}
+        gen._schedule_continuations(groups, suspended, None)
+        assert groups[key] == (None, {}) and not suspended
+        engine.close.assert_called_once_with()
+        for failed in (peer, session):
+            with pytest.raises(ValueError, match="cache merge failed"):
+                failed.check()
+
+    def test_waiting_requests_keep_their_slots_from_resumed_rows(self, monkeypatch):
+        # Capacity 2 with one request still waiting leaves one slot to resume.
+        monkeypatch.setenv("MLX_VLM_MAX_NUM_SEQS", "2")
+        gen = _generator()
+        seen = []
+
+        def schedule(groups, suspended, capacity):
+            seen.append(capacity)
+            gen._stop = True
+            admitting.clear()
+            groups.clear()
+
+        gen._schedule_continuations = schedule
+        admitting = [object()]
+        gen._run_batches({("settings",): (None, {})}, {}, admitting)
+        assert seen == [1]
 
     def test_failed_session_does_not_keep_the_failed_engine(self):
         class Engine:

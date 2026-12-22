@@ -3993,7 +3993,14 @@ class ResponseGenerator:
                     merge_bytes = sizes[session] + cache_nbytes(live_cache)
                     if not manager._make_room(merge_bytes):
                         continue
-                engine.resume(checkpoint)
+                try:
+                    engine.resume(checkpoint)
+                except Exception as failure:
+                    if decisions is None:
+                        # Fork: a merge that failed halfway leaves the peers'
+                        # rows and caches in doubt; never step them again.
+                        self._fail_group(groups, key, failure, drop=True)
+                    raise
                 session.distributed_state = "running"
                 active[uid] = info
             except Exception as error:
@@ -4132,19 +4139,25 @@ class ResponseGenerator:
         for engine, _ in groups.values():
             _close_batch(engine)
 
-    def _fail_group(self, groups, key, error):
-        """Report ``error`` to one group's requests and drop its rows."""
+    def _fail_group(self, groups, key, error, *, drop=False):
+        """Report ``error`` to one group's requests and drop its rows.
+
+        ``drop`` also ends the engine, for a failure that leaves its state in doubt.
+        """
         engine, active = groups[key]
         logger.error("Error in generation batch", exc_info=error)
         _notify_queues((info["rqueue"] for info in active.values()), error, None)
-        try:
-            for uid in list(active):
-                engine.remove(uid)
-        except Exception:
-            # Removal evaluates arrays and can hit the same Metal
-            # out-of-memory error. Drop the engine instead of
-            # letting the error end the worker thread.
-            logger.exception("Error releasing a failed batch")
+        if not drop:
+            try:
+                for uid in list(active):
+                    engine.remove(uid)
+            except Exception:
+                # Removal evaluates arrays and can hit the same Metal
+                # out-of-memory error. Drop the engine instead of
+                # letting the error end the worker thread.
+                logger.exception("Error releasing a failed batch")
+                drop = True
+        if drop:
             _close_batch(engine)
             groups[key] = (None, active)
             mx.clear_cache()
@@ -4172,7 +4185,7 @@ class ResponseGenerator:
                     continuation_capacity = (
                         None
                         if max_num_seqs is None
-                        else max(0, max_num_seqs - len(active))
+                        else max(0, max_num_seqs - len(active) - len(admitting))
                     )
                     self._schedule_continuations(
                         groups, suspended, continuation_capacity
