@@ -95,3 +95,4 @@ mlx_vlm/generate/diffusion.py::generation_stream  # REVIEWED: eager implementati
 mlx_vlm/speculative/dflash.py::generation_stream  # REVIEWED: eager implementation import replaced by the shared lazy worker stream; the compatibility binding remains available from generate.common
 mlx_vlm/speculative/eagle3.py::generation_stream  # REVIEWED: eager implementation import replaced by the shared lazy worker stream; the compatibility binding remains available from generate.common
 mlx_vlm/speculative/mtp.py::generation_stream  # REVIEWED: eager implementation import replaced by the shared lazy worker stream; the compatibility binding remains available from generate.common
+mlx_vlm/server/distributed_schedule.py::os  # REVIEWED: 2026-12-23 (C485) upstream reads MLX_VLM_CONTINUATION_CACHE_BYTES here; the fork reads it once, in generation.get_continuation_cache_bytes, where a malformed value cannot stop the worker

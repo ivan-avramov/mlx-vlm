@@ -419,6 +419,7 @@ class TestExclusionsFileParsing:
             ("mlx_vlm/models/quantized_verifier.py", "native_affine_batch_linear"),
             ("mlx_vlm/server/__init__.py", "_check_configured_context_budget"),
             ("mlx_vlm/server/app.py", "load_processor"),
+            ("mlx_vlm/server/distributed_schedule.py", "os"),
             ("mlx_vlm/server/generation.py", "apply_p_less"),
             ("mlx_vlm/server/generation.py", "apply_top_n_sigma"),
             ("mlx_vlm/server/generation.py", "apply_top_p"),

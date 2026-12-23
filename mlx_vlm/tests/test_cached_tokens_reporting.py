@@ -502,8 +502,10 @@ class TestEveryStreamingTokenSiteIsAccountedFor:
 
         assert self_calls("_start_batch_request").count("_new_batch") == 1
         worker = self_calls("_run_batches")
-        assert worker.count("_start_batch_request") == 2  # Ordinary and continuation.
-        assert worker.count("_step") == worker.count("_step_group") == 1
+        # Fork (C485): ordinary requests and continuations share one way in and one step.
+        assert worker.count("_join_group") == worker.count("_step_group") == 1
+        assert worker.count("_start_batch_request") == worker.count("_step") == 0
+        assert self_calls("_join_group").count("_start_batch_request") == 1
         assert self_calls("_step_group").count("_step") == 1
 
 

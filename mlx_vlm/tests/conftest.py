@@ -249,11 +249,11 @@ KNOWN_UPSTREAM_FAILURES: dict[str, str] = {
 FORK_DIVERGENT_UPSTREAM_TESTS: dict[str, str] = {
     "tests/test_speculative.py::test_nemotron_mtp_generation_matches_autoregressive"
     "[0-dtype1-image]": (
-        "the fork verifies a Nemotron draft block with the ordinary layers "
+        "the fork verifies a nemotron_h draft block with the ordinary layers "
         "(RecurrentStateRollbackMixin); upstream uses kernels that match single-token "
         "decode exactly. In bf16 the block logits differ by one rounding step, which "
-        "breaks a tie at token 10. float32 is exact. The stack serves Nemotron "
-        "without a drafter (docs/upstream-bugs.md item 10)"
+        "breaks a tie at token 10. float32 is exact. The stack serves "
+        "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit without a drafter (docs/upstream-bugs.md item 10)"
     ),
     **{
         f"tests/test_sampling_defaults.py::test_python_sampling_defaults[{case}-42-*]": (

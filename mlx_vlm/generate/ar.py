@@ -3899,13 +3899,37 @@ class BatchGenerator:
                 self._release_prefill_pick(pick)
             raise
 
+    # Fork (C485): the engines beside this one, set by the server for one step. The
+    # server gives each sampling configuration its own engine; together they follow
+    # the prefill, speculation and memory rules of the one engine they replace.
+    peers: Tuple["BatchGenerator", ...] = ()
+
+    def _peer_batches(self) -> List[Any]:
+        """The peers' batches that are decoding."""
+        return [p._generation_batch for p in self.peers if len(p._generation_batch)]
+
+    def _prefill_blocked(self) -> bool:
+        """Whether a running batch or another prompt must finish first."""
+        # Such a decoder keeps state on the drafter or the model between steps.
+        return any(
+            getattr(batch, "is_speculative", False)
+            and not getattr(batch, "can_extend", False)
+            and len(batch) > 0
+            for batch in (self._generation_batch, *self._peer_batches())
+        ) or any(peer._prompt_batch is not None for peer in self.peers)
+
+    def _peer_waits_longer(self) -> bool:
+        """Whether an older prompt waits beside this engine; ids follow arrival."""
+        mine = min(s[0] for s in self._unprocessed_sequences)
+        return any(s[0] < mine for p in self.peers for s in p._unprocessed_sequences)
+
     def _prefill_chunk_size(self, batch_size: int, *, fallback=None) -> Optional[int]:
         budget = (
             self.prefill_step_size if self.prefill_step_size is not None else fallback
         )
         if budget is None:
             return None
-        if len(getattr(self, "_generation_batch", ())):
+        if len(getattr(self, "_generation_batch", ())) or self._peer_batches():
             budget = min(budget, 256)
         return max(1, budget // batch_size)
 
@@ -4374,7 +4398,8 @@ class BatchGenerator:
         # Fork (P369/M2, M5): a plain batch that is decoding (a fallback) cannot
         # be extended by a speculative one; new rows join it plainly.
         batch = self._generation_batch
-        return len(batch) == 0 or getattr(batch, "is_speculative", False)
+        batches = [batch] if len(batch) else self._peer_batches()  # Fork (C485)
+        return all(getattr(batch, "is_speculative", False) for batch in batches)
 
     def _extend_generation_batch(self, gen_batch) -> None:
         if len(self._generation_batch) == 0:
@@ -4443,11 +4468,7 @@ class BatchGenerator:
 
     def _prefill_step(self, *, defer_admission_error=False) -> List[PromptProgress]:
         prompt_responses = []
-        if (
-            getattr(self._generation_batch, "is_speculative", False)
-            and not getattr(self._generation_batch, "can_extend", False)
-            and len(self._generation_batch) > 0
-        ):
+        if self._prefill_blocked():
             return prompt_responses
 
         if len(self._generation_batch) >= self.completion_batch_size:
@@ -4457,7 +4478,14 @@ class BatchGenerator:
             return self._advance_prompt_batch()
 
         num_active = len(self._generation_batch)
-        num_to_add = self.completion_batch_size - num_active
+        # Fork (C485): the peers' rows count, and prompts start in arrival order.
+        num_to_add = (
+            self.completion_batch_size
+            - num_active
+            - sum(map(len, self._peer_batches()))
+        )
+        if self._unprocessed_sequences and self._peer_waits_longer():
+            return prompt_responses
         # Fork: preserve ordinary APC-off scheduling, but admit partial slots
         # for active extendable DSpark and APC's warm/cold cohorts.
         can_extend = num_active > 0 and getattr(
@@ -4468,7 +4496,12 @@ class BatchGenerator:
             # and at least one of them has a prefix hit, build a mixed
             # warm/cold PromptProcessingBatch with right-padded suffixes so
             # warm and cold rows prefill in a single forward pass.
-            active_uids = tuple(getattr(self._generation_batch, "uids", ()))
+            # Fork (C485): a peer's rows hold memory too, so wait for them as well.
+            active_uids = tuple(
+                uid
+                for batch in (self._generation_batch, *self._peer_batches())
+                for uid in getattr(batch, "uids", ())
+            )
             # A failed admission cannot improve just by decoding another token.
             # Retry after a peer completes/is removed, or a new request arrives.
             wait_key = (active_uids, tuple(s[0] for s in self._unprocessed_sequences))

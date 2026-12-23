@@ -198,8 +198,7 @@ class DistributedBatchScheduler:
         from every rank on the same reader lease. Wall clocks and cache budgets
         never independently decide a collective's membership.
         """
-        import os
-
+        from .generation import get_continuation_cache_bytes
         from .sessions import InferenceSession
 
         sessions = {}
@@ -235,9 +234,7 @@ class DistributedBatchScheduler:
             {
                 "phase": "sessions",
                 "rows": rows,
-                "budget": max(
-                    0, int(os.environ.get("MLX_VLM_CONTINUATION_CACHE_BYTES", 1024**3))
-                ),
+                "budget": get_continuation_cache_bytes(),  # Fork (C485)
             }
         )
         if any(state.get("phase") != "sessions" for state in states):

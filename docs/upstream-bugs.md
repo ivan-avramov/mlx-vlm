@@ -431,7 +431,8 @@ upstream and fails here. Its two best logits at token 10 are one bf16 rounding s
 apart. Plain decode rounds them to a tie when it normalizes, the fork's block verify
 does not, because its layers are not bit-exact with single-token decode in bf16 (the
 upstream verifier's are). Every float32 case is exact. It is a fork divergence, listed in
-`FORK_DIVERGENT_UPSTREAM_TESTS`. The stack serves Nemotron without a drafter.
+`FORK_DIVERGENT_UPSTREAM_TESTS`. The stack serves
+`NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` without a drafter.
 
 ## 11. `nemotron_h_nano_omni`'s `output_hidden_states` disagrees with its layers' inputs
 

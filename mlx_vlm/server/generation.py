@@ -92,6 +92,8 @@ logger = logging.getLogger(f"{os.environ.get('MLX_VLM_LOG_NAME', 'mlx_vlm')}.ser
 DEFAULT_SPECULATIVE_BATCH_COALESCE_MS = 5.0
 DEFAULT_LOG_PROGRESS_INTERVAL = 10
 DEFAULT_ENABLE_THINKING = False
+# Fork (C485): upstream repeats this literal at each place that reads the setting.
+DEFAULT_CONTINUATION_CACHE_BYTES = 1024**3
 METRICS_HISTORY_LIMIT = 100
 METRICS_RECENT_LIMIT = 32
 _DRAFT_BLOCK_SIZE_FROM_ENV = object()
@@ -435,6 +437,30 @@ def get_max_num_seqs():
     except ValueError:
         return None
     return n if n > 0 else None
+
+
+@functools.lru_cache(maxsize=None)
+def _parse_continuation_cache_bytes(raw: str) -> int:
+    # Fork (C485): cached, so a value that is not a number warns once, not on every pass.
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logger.warning(
+            "Ignoring MLX_VLM_CONTINUATION_CACHE_BYTES=%r: not a number of bytes. "
+            "Using %d.",
+            raw,
+            DEFAULT_CONTINUATION_CACHE_BYTES,
+        )
+        return DEFAULT_CONTINUATION_CACHE_BYTES
+
+
+def get_continuation_cache_bytes() -> int:
+    """Memory that paused continuations may keep before the oldest is evicted."""
+    return _parse_continuation_cache_bytes(
+        os.environ.get(
+            "MLX_VLM_CONTINUATION_CACHE_BYTES", str(DEFAULT_CONTINUATION_CACHE_BYTES)
+        )
+    )
 
 
 def get_server_max_tokens():
@@ -3806,7 +3832,11 @@ class ResponseGenerator:
             not (s[3] and s[3].get("inputs_embeds") is not None)
             for s in batch_gen.unprocessed_prompts
         ):
-            self._flush(batch_gen, active)
+            try:
+                self._flush(batch_gen, active)
+            except Exception as error:
+                error.shared_batch = True  # Fork (C485): not only this request's.
+                raise
 
         try:
             thinking_budget_criteria = request.thinking_budget_criteria
@@ -3823,6 +3853,9 @@ class ResponseGenerator:
                 seeds=[DEFAULT_SEED if args.seed is None else int(args.seed)],
                 **({"resumable": True} if session is not None else {}),
             )
+            # Fork (C485): known to the request loop from here on, so that no later
+            # failure can leave a row that nobody removes.
+            info = active[uid] = {"rqueue": session or rqueue, **log_state}
             self._next_request_uid = batch_gen.uid_count
         except Exception as e:
             scheduler = getattr(self, "distributed_schedule", None)
@@ -3838,8 +3871,7 @@ class ResponseGenerator:
                 backend=BACKEND_CONTINUOUS_BATCHING,
             )
         )
-        active[uid] = {
-            "rqueue": session or rqueue,
+        info |= {
             "streamer": _ServerTokenStreamer(
                 self.tokenizer,
                 make_streaming_detokenizer(self.processor),
@@ -3852,10 +3884,44 @@ class ResponseGenerator:
                 if self.draft_model is not None
                 else None
             ),
-            **log_state,
         }
-        self._emit_prompt_progress(active[uid], "started", 0, prompt_tokens)
+        self._emit_prompt_progress(info, "started", 0, prompt_tokens)
         return batch_gen
+
+    @staticmethod
+    def _ordinary_key(request):
+        """Group ordinary requests by the settings their batch applies to every row.
+
+        Fork (C485): the seed is not one of them, because each row keeps its own.
+        The prefix keeps them apart from continuations, which can leave a batch.
+        """
+        args = request.args
+        return (
+            "ordinary",
+            *(getattr(args, name) for name in _BATCH_SETTINGS if name != "seed"),
+        )
+
+    def _join_group(self, groups, key, request, log_state):
+        """Start ``request`` in the batch for ``key``; its failure is its own."""
+        # Fork (C485): the groups own a new engine before anything else can fail.
+        engine, active = groups.get(key, (None, {}))
+        if engine is None:
+            engine = self._new_batch(request.args)
+        groups[key] = (engine, active)
+        try:
+            self._start_batch_request(request, engine, active, log_state=log_state)
+        except Exception as error:
+            if getattr(error, "shared_batch", False):
+                self._fail_group(groups, key, error)
+                raise
+            sink = getattr(request, "session", None) or request.rqueue
+            for uid in [u for u, info in active.items() if info["rqueue"] is sink]:
+                del active[uid]
+                try:
+                    engine.remove(uid)
+                except Exception as failure:
+                    self._fail_group(groups, key, failure, drop=True)
+            raise
 
     def _batch_key(self, request):
         """Group explicit continuations by decoder compatibility."""
@@ -3942,9 +4008,7 @@ class ResponseGenerator:
                         break
                     active.pop(uid, None)
 
-        budget = max(
-            0, int(os.environ.get("MLX_VLM_CONTINUATION_CACHE_BYTES", 1024**3))
-        )
+        budget = get_continuation_cache_bytes()  # Fork (C485)
         sizes = {
             session: self._checkpoint_bytes(state[1], state[3])
             for session, state in suspended.items()
@@ -4164,20 +4228,17 @@ class ResponseGenerator:
         active.clear()
 
     def _run_batches(self, groups, suspended, admitting):
-        # Fork: the ordinary engine keeps existing coalescing and the inline
-        # cache route. Only requests with an explicit checkpoint join groups.
-        batch_gen = None
-        # uid -> {rqueue, tokens, gen_kwargs}
-        active: dict = {}
+        # Fork (C485): every request joins the batch of its own settings, or takes
+        # the inline cache route.
         max_num_seqs = get_max_num_seqs()
         self._requests_ready = True  # Fork: ordinary request-loop setup completed.
         while not (
             self._stop
-            and not active
             and not any(group for _, group in groups.values())
             and not admitting
             and self.requests.empty()
         ):
+            failed = False
             try:
                 # Poll the request queue — non-blocking when generating, short
                 # blocking wait when idle so we don't spin.
@@ -4185,12 +4246,12 @@ class ResponseGenerator:
                     continuation_capacity = (
                         None
                         if max_num_seqs is None
-                        else max(0, max_num_seqs - len(active) - len(admitting))
+                        else max(0, max_num_seqs - len(admitting))
                     )
                     self._schedule_continuations(
                         groups, suspended, continuation_capacity
                     )
-                running = len(active) + sum(len(group) for _, group in groups.values())
+                running = sum(len(group) for _, group in groups.values())
                 active_batch = bool(running or admitting)
                 coalesce_s = (
                     get_speculative_batch_coalesce_s()
@@ -4219,21 +4280,22 @@ class ResponseGenerator:
                 )
 
                 # Drop abandoned requests before doing more work.
-                if groups:
-                    cancelled = self._drain_cancellations()
-                    self._apply_cancellations(batch_gen, active, cancelled)
-                    for key, (engine, group) in groups.items():
-                        try:
-                            self._apply_cancellations(engine, group, cancelled)
-                        except Exception as error:
-                            self._fail_group(groups, key, error)
-                else:
-                    self._apply_cancellations(batch_gen, active)
+                cancelled = self._drain_cancellations()
+                for key, (engine, group) in groups.items():
+                    try:
+                        self._apply_cancellations(engine, group, cancelled)
+                    except Exception as error:
+                        failed = True
+                        self._fail_group(groups, key, error)
 
-                if admitting and batch_gen is not None and not active:
-                    if not batch_gen.has_work:
-                        _close_batch(batch_gen)
-                        batch_gen = None
+                # Fork (C485): a finished batch still holds its last prompt cache.
+                # Release it before the next prompt needs the memory.
+                for key, (engine, group) in list(groups.items()):
+                    if not group and not any(
+                        state[0] == key for state in suspended.values()
+                    ):
+                        _close_batch(engine)
+                        del groups[key]
 
                 while admitting:
                     request = admitting[0]
@@ -4290,19 +4352,9 @@ class ResponseGenerator:
                             sink.put(None)
                             continue
 
+                        # A continuation is never served by the inline cache route.
                         session = getattr(request, "session", None)
-                        if session is not None:
-                            key = self._batch_key(request)
-                            engine, group = groups.get(key, (None, {}))
-                            try:
-                                engine = self._start_batch_request(
-                                    request, engine, group
-                                )
-                                groups[key] = (engine, group)
-                            except Exception as error:
-                                request.fail(error)
-                            continue
-
+                        cached = prompt_cache_state is not None and session is None
                         # Fork: decide the path label BEFORE logging it. Upstream
                         # passes the "continuous_batching" literal here because
                         # upstream has only one path out of this loop; the fork's
@@ -4310,7 +4362,7 @@ class ResponseGenerator:
                         # first would label every serial cached request as batched.
                         backend_label = (
                             BACKEND_CACHED_SESSION
-                            if prompt_cache_state is not None
+                            if cached
                             else BACKEND_CONTINUOUS_BATCHING
                         )
                         log_state = self._log_prefill_started(
@@ -4321,7 +4373,7 @@ class ResponseGenerator:
                         # run inline on this daemon thread (the one that owns the
                         # model) and skip continuous batching — single-chat
                         # semantics, snapshot rewind, prefix reuse.
-                        if prompt_cache_state is not None:
+                        if cached:
                             self._process_cached_request(
                                 rqueue=rqueue,
                                 prompt=formatted_prompt,
@@ -4334,48 +4386,56 @@ class ResponseGenerator:
                             )
                             continue
 
-                        batch_gen = self._start_batch_request(
-                            request,
-                            batch_gen,
-                            active,
-                            log_state=log_state,
+                        key = (
+                            self._ordinary_key(request)
+                            if session is None
+                            else self._batch_key(request)
                         )
+                        self._join_group(groups, key, request, log_state)
+                    except Exception as error:
+                        # Fork (C485): no other request shares this failure.
+                        failed = True
+                        logger.exception("Error starting a request")
+                        request.fail(error)
                     except BaseException as error:
-                        # A row the batch already owns is told with that batch.
-                        if not any(
-                            info["rqueue"] is request.rqueue for info in active.values()
-                        ):
-                            request.fail(error)
+                        request.fail(error)
                         raise
                     finally:
                         admitting.popleft()
 
-                if active and batch_gen is not None:
-                    self._step(batch_gen, active)
-
-                for key, (engine, group) in list(groups.items()):
+                # Ordinary batches first: a continuation's prompt never delays them.
+                for key, (engine, group) in sorted(
+                    groups.items(), key=lambda item: item[0][0] != "ordinary"
+                ):
                     if not group:
-                        if not any(state[0] == key for state in suspended.values()):
-                            _close_batch(engine)
-                            del groups[key]
                         continue
+                    # Fork (C485): ordinary batches used to be one batch. They still
+                    # read one prompt at a time and share its other limits.
+                    engine.peers = tuple(
+                        other
+                        for name, (other, rows) in groups.items()
+                        if rows
+                        and other is not engine
+                        and name[0] == key[0] == "ordinary"
+                    )
                     try:
                         self._step_group(engine, group)
                     except Exception as error:
+                        failed = True
                         self._fail_group(groups, key, error)
+                    finally:
+                        engine.peers = ()  # Never keep a finished batch alive.
 
             except Exception as e:
-                logger.exception("Error in generation thread")
                 # Requests still in ``admitting`` are tried on the next pass.
-                _notify_queues((info["rqueue"] for info in active.values()), e, None)
-                active.clear()
-                _close_batch(batch_gen)  # A failed prefill still owns prefix leases.
-                batch_gen = None
+                failed = True
+                logger.exception("Error in generation thread")
+                for key in groups:
+                    self._fail_group(groups, key, e, drop=True)
+
+            if failed:
                 mx.clear_cache()
                 gc.collect()
-
-        if batch_gen is not None:
-            _close_batch(batch_gen)
 
     def _run_distributed(self):
         # Fork: run the synchronized scheduler only for an explicit worker.
