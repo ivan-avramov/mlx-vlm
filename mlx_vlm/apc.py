@@ -230,6 +230,14 @@ def _hash_payload(payload: Any) -> Optional[int]:
     return hash_image_payload(image_ref=payload)
 
 
+def is_array_payload(payload: Any) -> bool:
+    """An array, or a list that holds only arrays (also nested)."""
+    # Fork: (C493) the media identity of a cached chat reads only these.
+    if isinstance(payload, (list, tuple)):
+        return bool(payload) and all(map(is_array_payload, payload))
+    return isinstance(payload, (mx.array, np.ndarray))
+
+
 def model_key_dependencies(model: Any = None, processor: Any = None) -> Tuple[int, ...]:
     """Fold any model/processor-declared APC key dependencies into hashes.
 

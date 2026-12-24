@@ -34,7 +34,8 @@ def test_effective_prefix_and_checkpoint_policy(
     nodes = [
         n
         for n in ast.parse(path.read_text()).body
-        if getattr(n, "name", None) in ("_probe_live_prefix", "stream_generate")
+        if getattr(n, "name", None)
+        in ("_session_media_key", "_probe_live_prefix", "stream_generate")
     ]
     source = ast.Module(
         [ast.ImportFrom("__future__", [ast.alias("annotations")], 0), *nodes], []

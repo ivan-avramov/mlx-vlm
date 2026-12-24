@@ -112,6 +112,7 @@ def _harness(
             last_segment="x", add_token=lambda *a, **k: None, finalize=lambda: None
         ),
         "_apc": SimpleNamespace(
+            is_array_payload=lambda value: False,
             video_timing_key=lambda inputs: tuple(
                 inputs.get("second_per_grid_ts") or ()
             ),
@@ -145,6 +146,7 @@ def _harness(
 
     namespace["cache"] = SimpleNamespace(make_prompt_cache=allocate)
     namespace["generate_step"] = generate_step
+    _definition("dispatch.py", "_session_media_key", namespace)
     _definition("dispatch.py", "_probe_live_prefix", namespace)
     _definition("dispatch.py", "_restore_live_prefix", namespace)
     stream = _definition("dispatch.py", "stream_generate", namespace)

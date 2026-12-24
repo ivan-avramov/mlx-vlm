@@ -832,6 +832,38 @@ def _prime_cached_prefix_rope_state(
     return True
 
 
+def _session_media_key(pixel_values, inputs, references) -> Optional[int]:
+    """The content of a request's images, audio and video, or None without any."""
+    # Fork: (C493) placeholder ids do not tell two images of one size apart. With
+    # media in the request every array counts, whatever its name: an unknown one
+    # can then only cost reuse. Other values can print an address, which changes.
+    # These arrays describe the text; most of them grow with every turn.
+    text = """input_ids attention_mask attention_mask_4d cross_attention_mask
+        images_seq_mask inputs_embeds mm_token_type_ids position_ids rope_deltas
+        second_per_grid_ts token_type_ids""".split()
+    arrays = {
+        name: value
+        for name, value in inputs.items()
+        if name not in text and _apc.is_array_payload(value)
+    }
+    if pixel_values is not None:
+        arrays["pixel_values"] = pixel_values
+    references = {
+        name: value
+        for name, value in references.items()
+        if value is not None and not (isinstance(value, (list, tuple)) and not value)
+    }
+    # Sizes, positions and masks alone describe a cached prefix; no new media.
+    kinds = ("image", "audio", "video", "pixel", "feature", "input_values", "sound")
+    metadata = """_thw _hw _hws _sizes _position_ids _idx _mask _masks""".split()
+    if not references and not any(
+        any(kind in name for kind in kinds) and not name.endswith(tuple(metadata))
+        for name in arrays
+    ):
+        return None
+    return _apc.semantic_extra_hash(media=arrays or references)
+
+
 def _probe_live_prefix(state, tokens, *, video_timing, maximum, suffix_is_text_only):
     # Fork: Inspect the available rewind before restoring or trimming any layer.
     if state is None or state.cache is None:
@@ -1403,6 +1435,7 @@ def stream_generate(
         return
 
     vision_time = 0.0
+    supplied_features = kwargs.get("cached_image_features")
     if pixel_values is not None:
         vision_start = time.perf_counter()
         # Vision feature caching: reuse cached image features across turns
@@ -1735,6 +1768,20 @@ def stream_generate(
             prompt_cache_state.clear()
         prompt_cache_state = None
     else:
+        # Fork: (C493) a request without media can continue a chat that has some.
+        media_key = None
+        if prompt_cache_state is not None:
+            media_inputs = dict(kwargs)
+            if kwargs.get("cached_image_features") is not supplied_features:
+                # Made from these pixels, and added to some turns only.
+                media_inputs.pop("cached_image_features", None)
+            media_key = _session_media_key(
+                pixel_values,
+                media_inputs,
+                {"image": image, "audio": audio, "video": video},
+            )
+            if media_key is not None and media_key != prompt_cache_state.media_key:
+                prompt_cache_state.clear()
         prefix_len, snapshot, _ = _probe_live_prefix(
             prompt_cache_state,
             full_input_ids_list,
@@ -1752,6 +1799,8 @@ def stream_generate(
         del snapshot
         if prompt_cache_state is not None and not reused_prefix_len:
             prompt_cache_state.clear()
+        if media_key is not None:
+            prompt_cache_state.media_key = media_key
 
         if apc_coordinator is not None and not reused_prefix_len:
             plan = apc_coordinator.lookup(

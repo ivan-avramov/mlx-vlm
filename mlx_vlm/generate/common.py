@@ -792,6 +792,8 @@ class PromptCacheState:
         self.cache: Optional[List[Any]] = None
         self.token_ids: Optional[List[int]] = None
         self.video_timing: tuple[float, ...] = ()
+        # Fork (C493): the content of the images, audio and video in the cache.
+        self.media_key: Optional[int] = None
         self.serial_apc_hash: Optional[int] = None
         self.rewind_enabled = rewind_enabled
         self.is_asymmetric_rendering: bool = False
@@ -808,6 +810,7 @@ class PromptCacheState:
         self.cache = None
         self.token_ids = None
         self.video_timing = ()
+        self.media_key = None
         self.serial_apc_hash = None
         if self.snapshot_ring is not None:
             self.snapshot_ring.clear()
