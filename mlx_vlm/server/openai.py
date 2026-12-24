@@ -260,7 +260,9 @@ def _message_has_effective_input(message: Any) -> bool:
     )
 
 
-def _ensure_effective_input(messages, *, images=None, audio=None):
+def _ensure_effective_input(messages, *, images=None, audio=None, videos=None):
+    if any(videos or []):  # Fork: (C495) a clip alone is a message.
+        return
     if any(image for image in (images or [])) or any(item for item in (audio or [])):
         return
     if any(_message_has_effective_input(message) for message in messages or []):
@@ -2891,6 +2893,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
             assistant_thinking_stripped_view(processed_messages),
             images=images,
             audio=audio,
+            videos=videos,
         )
 
         processed_messages, tools, tool_choice = _prepare_chat_tool_choice(

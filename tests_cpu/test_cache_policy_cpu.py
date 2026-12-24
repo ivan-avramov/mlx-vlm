@@ -35,7 +35,13 @@ def test_effective_prefix_and_checkpoint_policy(
         n
         for n in ast.parse(path.read_text()).body
         if getattr(n, "name", None)
-        in ("_session_media_key", "_probe_live_prefix", "stream_generate")
+        in (
+            "_sound_and_video_inputs",
+            "_has_unmarked_media",
+            "_session_media_key",
+            "_probe_live_prefix",
+            "stream_generate",
+        )
     ]
     source = ast.Module(
         [ast.ImportFrom("__future__", [ast.alias("annotations")], 0), *nodes], []
@@ -59,6 +65,7 @@ def test_effective_prefix_and_checkpoint_policy(
         hash_image_payload=lambda **kw: 0,
         semantic_extra_hash=lambda **kw: 17,
         video_timing_key=lambda _: (),
+        is_array_payload=lambda value: False,
     )
 
     class AtDecoder(Exception):

@@ -2720,6 +2720,8 @@ class ResponseGenerator:
         is_asymmetric_rendering: Optional[bool] = None,  # Fork (P369 round-6 F23)
         apc_manager: Optional["_apc.APCManager"] = None,
         serial_request: Optional[QueuedGenerationRequest] = None,
+        audio: Optional[List] = None,  # Fork (C495)
+        videos: Optional[List] = None,  # Fork (C495)
     ) -> None:
         """Run one inline decoder on the GPU-owning thread.
 
@@ -2777,10 +2779,11 @@ class ResponseGenerator:
                 serial_windows.begin("admission")
                 gen_kwargs["prompt_cache_state"] = None
                 gen_kwargs["_serial_pool"] = serial_pool
-            if serial_request.audio:
-                gen_kwargs["audio"] = serial_request.audio
-            if serial_request.videos:
-                gen_kwargs["video"] = serial_request.videos
+            audio, videos = serial_request.audio, serial_request.videos
+        if audio:
+            gen_kwargs["audio"] = audio
+        if videos:
+            gen_kwargs["video"] = videos
         if session_retention is not None:
             gen_kwargs["session_retention"] = session_retention  # Fork (M48)
             gen_kwargs["_session_retention_context_limit"] = (
@@ -4336,16 +4339,24 @@ class ResponseGenerator:
                         # model) and skip continuous batching — single-chat
                         # semantics, snapshot rewind, prefix reuse.
                         if cached:
-                            self._process_cached_request(
-                                rqueue=rqueue,
-                                prompt=formatted_prompt,
-                                images=images,
-                                args=args,
-                                prompt_tokens=prompt_tokens,
-                                prompt_cache_state=prompt_cache_state,
-                                session_retention=request.session_retention,
-                                is_asymmetric_rendering=request.is_asymmetric_rendering,
-                            )
+                            try:
+                                self._process_cached_request(
+                                    rqueue=rqueue,
+                                    prompt=formatted_prompt,
+                                    images=images,
+                                    audio=request.audio,
+                                    videos=request.videos,
+                                    args=args,
+                                    prompt_tokens=prompt_tokens,
+                                    prompt_cache_state=prompt_cache_state,
+                                    session_retention=request.session_retention,
+                                    is_asymmetric_rendering=request.is_asymmetric_rendering,
+                                )
+                            finally:
+                                # Fork: (C495) batched text keeps the adapter it has.
+                                restore = getattr(self.model, "set_modality", None)
+                                if request.audio and restore is not None:
+                                    restore(has_image=True)
                             continue
 
                         key = (

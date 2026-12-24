@@ -6,6 +6,8 @@ https://huggingface.co/nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16/blob/m
 """
 
 import math
+from contextlib import contextmanager  # Fork: (C495)
+from threading import local  # Fork: (C495)
 from typing import Optional, Union
 
 import mlx.core as mx
@@ -28,7 +30,18 @@ class NemotronHNanoOmniImageProcessor(BaseImageProcessorFast):
     """Dynamic-resolution image processor matching NVIDIA's reference and vLLM's tiler."""
 
     model_input_names = ["pixel_values"]
-    _is_video_mode: bool = False
+    # Fork: (C495) one thread can read a clip while another reads a picture, so
+    # the mode belongs to the thread. (Upstream: one flag on the processor.)
+    _video_mode = local()
+    _is_video_mode: bool = property(lambda self: getattr(self._video_mode, "on", False))
+
+    @contextmanager
+    def video_mode(self):
+        self._video_mode.on = True
+        try:
+            yield
+        finally:
+            self._video_mode.on = False
 
     def __init__(
         self,

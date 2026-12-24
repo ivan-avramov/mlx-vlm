@@ -5913,8 +5913,15 @@ def test_chat_completions_endpoint_forwards_native_video_content(client):
 
     assert response.status_code == 200
     assert mock_template.call_args.kwargs["video"] == ["clip.mp4"]
+    # Fork: (C495) the message keeps a marker, so the clip stays on its turn.
     assert mock_template.call_args.args[2] == [
-        {"role": "user", "content": "Describe this video."}
+        {
+            "role": "user",
+            "content": [
+                {"type": "video"},
+                {"type": "text", "text": "Describe this video."},
+            ],
+        }
     ]
     assert mock_generate.call_args.kwargs["video"] == ["clip.mp4"]
     mock_sample.assert_not_called()

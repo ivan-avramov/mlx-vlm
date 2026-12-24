@@ -147,6 +147,8 @@ def _harness(
     namespace["cache"] = SimpleNamespace(make_prompt_cache=allocate)
     namespace["generate_step"] = generate_step
     _definition("dispatch.py", "_session_media_key", namespace)
+    _definition("dispatch.py", "_sound_and_video_inputs", namespace)
+    _definition("dispatch.py", "_has_unmarked_media", namespace)
     _definition("dispatch.py", "_probe_live_prefix", namespace)
     _definition("dispatch.py", "_restore_live_prefix", namespace)
     stream = _definition("dispatch.py", "stream_generate", namespace)

@@ -31,7 +31,13 @@ def _with_tool_choice_instruction(messages, instruction: str):
         messages[0]["content"] = f"{content}\n\n{instruction}".strip()
     user_instruction_added = False
     for message in reversed(messages):
-        if message.get("role") == "user" and isinstance(message.get("content"), str):
+        content = message.get("content")
+        if message.get("role") == "user" and isinstance(content, list):
+            # Fork: (C495) a turn with media is a list; it is the newest one too.
+            message["content"] = [*content, {"type": "text", "text": instruction}]
+            user_instruction_added = True
+            break
+        if message.get("role") == "user" and isinstance(content, str):
             message["content"] = f"{message['content']}\n\n{instruction}".strip()
             user_instruction_added = True
             break

@@ -562,6 +562,12 @@ def multimodal_token_ids_from_config(config: Any) -> set[int]:
         "image_token_index",
         "video_token_id",
         "video_token_index",
+        # Fork: (C495) sound has placeholders too; one model says "context".
+        "video_context_token_id",
+        "audio_token_id",
+        "audio_token_index",
+        "audio_out_token_id",
+        "sound_context_token_id",
     ):
         token_id = getattr(config, attr, None)
         if token_id is not None:

@@ -832,6 +832,39 @@ def _prime_cached_prefix_rope_state(
     return True
 
 
+def _sound_and_video_inputs(inputs) -> Tuple[List[str], List[str]]:
+    """The names of a request's prepared sound and video inputs."""
+    # Fork: (C495) the models give these inputs many names.
+    sounds = "audio sound speech input_features input_values feature_attention_mask"
+    arrays = [name for name, value in inputs.items() if _apc.is_array_payload(value)]
+    return (
+        [name for name in arrays if any(kind in name for kind in sounds.split())],
+        [n for n in arrays if "video" in n and ("pixel" in n or "features" in n)],
+    )
+
+
+def _has_unmarked_media(config, inputs, audio, video) -> bool:
+    """Whether the request has sound or video that its token ids do not show."""
+    # Fork: (C495) some configs name no placeholder. Nothing then tells where the
+    # media is, so no part of the prompt can be taken for text.
+    sounds, videos = _sound_and_video_inputs(inputs)
+
+    def named(*attributes):
+        return any(getattr(config, name, None) is not None for name in attributes)
+
+    return bool(
+        (audio or sounds)
+        and not named("audio_token_id", "audio_token_index", "sound_context_token_id")
+    ) or bool(
+        (video or videos)
+        and (
+            not named("video_token_id", "video_token_index", "video_context_token_id")
+            # A pruned clip takes fewer cache rows than it has token ids.
+            or getattr(config, "video_pruning_rate", None)
+        )
+    )
+
+
 def _session_media_key(pixel_values, inputs, references) -> Optional[int]:
     """The content of a request's images, audio and video, or None without any."""
     # Fork: (C493) placeholder ids do not tell two images of one size apart. With
@@ -1491,8 +1524,20 @@ def stream_generate(
     )
     apc_safe_prefix_lookup_min = max(0, apc_safe_prefix_min - 1)
 
+    # Fork: (C495) what a reused prefix needs to know about sound and video.
+    sounds, videos = _sound_and_video_inputs(kwargs)
+    if (prompt_cache_state is not None or apc_manager is not None) and hasattr(
+        model, "set_modality"
+    ):
+        # This model picks its adapter by the media and keeps it for the next chat.
+        # A suffix has no media, so pick here; without sound it is the loaded one.
+        model.set_modality(
+            has_image=pixel_values is not None or not sounds, has_audio=bool(sounds)
+        )
+    unmarked_media = _has_unmarked_media(model.config, kwargs, audio, video)
+
     def _apc_suffix_is_text_only(prefix_len: int) -> bool:
-        return _apc.prefix_leaves_text_only_suffix(
+        return not unmarked_media and _apc.prefix_leaves_text_only_suffix(
             full_input_ids_list,
             prefix_len,
             multimodal_token_ids,
@@ -1522,6 +1567,8 @@ def stream_generate(
     if apc_manager is not None:
         image_hash = _apc.hash_image_payload(pixel_values=pixel_values, image_ref=image)
         audio_features = kwargs.get("input_features")
+        if set(sounds) - {"input_features"}:  # Fork: (C495) most have other names.
+            audio_features = [kwargs[name] for name in sounds]
         video_features = kwargs.get("pixel_values_videos")
         apc_extra_hash = _apc.semantic_extra_hash(
             tenant=apc_tenant,
@@ -1565,6 +1612,9 @@ def stream_generate(
         pixel_values = None
         kwargs.pop("cached_image_features", None)
         kwargs.pop("pixel_values_videos", None)
+        # Fork: (C495) the prefix holds the sound; a model can refuse it again.
+        for name in sounds + videos:
+            kwargs.pop(name, None)
         kwargs["prompt_cache"] = kv_cache
 
     maximum = (

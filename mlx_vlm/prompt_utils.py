@@ -608,6 +608,10 @@ def _get_role_content(item: Any) -> Union[tuple[str, Any], None]:
     return None
 
 
+_VIDEO_PARTS = ("video", "video_url", "input_video")  # Fork: (C495)
+_AUDIO_PARTS = ("audio", "input_audio")  # Fork: (C495)
+
+
 def _content_media_count(content: Any, media_types: tuple[str, ...]) -> int:
     if not isinstance(content, list):
         return 0
@@ -633,7 +637,14 @@ def normalize_image_content(content: Any) -> Union[str, List[Dict[str, Any]]]:
             text = item.get("text") or item.get("content", "")
             if text:
                 parts.append({"type": "text", "text": text})
-    if any(part["type"] == "image" for part in parts):
+        # Fork: (C495) video and audio keep their turn as images do.
+        elif kind in _VIDEO_PARTS:
+            video = item.get("video") or item.get("video_url")
+            if video.get("url") if isinstance(video, dict) else video:
+                parts.append({"type": "video"})
+        elif kind in _AUDIO_PARTS:
+            parts.append({"type": "audio"})
+    if any(part["type"] != "text" for part in parts):
         return parts
     return " ".join(part["text"] for part in parts).strip()
 
@@ -1058,7 +1069,10 @@ class MessageFormatter:
             content = f"{prefix}{content}" if image_first else f"{content}{prefix}"
 
         if role == "user" and not skip_audio_token and num_audios > 0:
-            audio_prefix = "".join([f"<|audio_{i+1}|>" for i in range(num_audios)])
+            audio_offset = kwargs.get("audio_offset", 0)  # Fork: (C495)
+            audio_prefix = "".join(
+                [f"<|audio_{audio_offset+i+1}|>" for i in range(num_audios)]
+            )
             content = f"{audio_prefix}{content}"
 
         return {"role": role, "content": content}
@@ -1080,6 +1094,7 @@ class MessageFormatter:
         numbering runs across the whole conversation.
         """
         offset = kwargs.get("image_offset", 0)
+        audio_offset = kwargs.get("audio_offset", 0)  # Fork: (C495)
         explicit_images = _content_media_count(
             prompt, ("image", "image_url", "input_image")
         )
@@ -1106,7 +1121,9 @@ class MessageFormatter:
                 )
             if not skip_audio_token and num_audios > 0:
                 prefix_parts.append(
-                    "".join([f"<|audio_{i+1}|>" for i in range(num_audios)])
+                    "".join(
+                        [f"<|audio_{audio_offset+i+1}|>" for i in range(num_audios)]
+                    )
                 )
             if prefix_parts:
                 content = f"{''.join(prefix_parts)}{content}"
@@ -1618,6 +1635,10 @@ def apply_chat_template(
         # last user message for backward compatibility.
         last_user_idx = -1
         explicit_image_counts = [0] * len(prompt)
+        # Fork: (C495) upstream gives every message every video, and the last user
+        # message every sound; a chat's second turn then has too many or moved ones.
+        explicit_video_counts = [0] * len(prompt)
+        explicit_audio_counts = [0] * len(prompt)
         for i, p in enumerate(prompt):
             if isinstance(p, str):
                 last_user_idx = i
@@ -1633,6 +1654,13 @@ def apply_chat_template(
                     explicit_image_counts[i] = _content_media_count(
                         content, ("image", "image_url", "input_image")
                     )
+                if role == "user":
+                    explicit_video_counts[i] = _content_media_count(
+                        content, _VIDEO_PARTS
+                    )
+                    explicit_audio_counts[i] = _content_media_count(
+                        content, _AUDIO_PARTS
+                    )
 
         def _allocate_media_counts(explicit_counts, total_count):
             remaining = max(total_count - sum(explicit_counts), 0)
@@ -1642,18 +1670,26 @@ def apply_chat_template(
             return allocated
 
         image_counts = _allocate_media_counts(explicit_image_counts, num_images)
-        audio_counts = [0] * len(prompt)
-        if last_user_idx >= 0:
-            audio_counts[last_user_idx] = num_audios
+        for i, count in enumerate(explicit_audio_counts):
+            # A marker without its sound must not add a placeholder.
+            known = sum(explicit_audio_counts[:i])
+            explicit_audio_counts[i] = min(count, num_audios - known)
+        audio_counts = _allocate_media_counts(explicit_audio_counts, num_audios)
+        videos = kwargs.get("video") or []
+        videos = list(videos) if isinstance(videos, (list, tuple)) else [videos]
+        video_counts = _allocate_media_counts(explicit_video_counts, len(videos))
+        fps = kwargs.get("fps")
+        if videos and isinstance(fps, list) and len(fps) != len(videos):
+            raise ValueError(f"Got {len(fps)} fps values for {len(videos)} videos.")
 
         for i, p in enumerate(prompt):
-            message_kwargs = kwargs
-            if (
-                model_type == "muse_glimmer"
-                and i != last_user_idx
-                and kwargs.get("video")
-            ):
-                message_kwargs = {**kwargs, "video": None}
+            message_kwargs = {**kwargs, "audio_offset": sum(audio_counts[:i])}
+            if videos:
+                first = sum(video_counts[:i])
+                own = slice(first, first + video_counts[i])
+                message_kwargs["video"] = videos[own] or None
+                if isinstance(fps, list):
+                    message_kwargs["fps"] = fps[own]
             if isinstance(p, str):
                 messages.append(
                     get_message_json(
