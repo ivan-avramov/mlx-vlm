@@ -51,7 +51,7 @@ and update this table in the merge commit when a number moves.
 | `.fork-marker-allowlist` | **3** | fork-owned test copies pinned by blob (`test_generate.py`, `test_server.py`, `test_speculative.py`; C104) |
 | `.dead-helper-exclusions` | **2** | upstream-called helpers unreachable here |
 | `.body-divergence-exclusions` | **45** | misalignments claimed deliberate, each reviewed |
-| `.registry-exclusions` | **34** | API replacements, re-exports and retired fields, all reviewed |
+| `.registry-exclusions` | **35** | API replacements, re-exports and retired fields, all reviewed |
 | `.call-argument-exclusions` | **30** | calls passing fewer args, reviewed (`[**]` / `[arity]` tagged) |
 | `.upstream-test-copy-failures` | **200** | upstream's copies of the C104 test files: failures that are fork divergence or upstream bugs (including four mixed-thinking cases that expose reopened reasoning in upstream content) |
 

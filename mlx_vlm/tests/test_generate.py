@@ -2553,6 +2553,9 @@ class TestSamplerArgs:
             top_k=40,
             min_p=0.05,
             seed=7,
+            top_n_sigma=0.0,
+            p_less=False,
+            typical_p=1.0,
         )
 
 

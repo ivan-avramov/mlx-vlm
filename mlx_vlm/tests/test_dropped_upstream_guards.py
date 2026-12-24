@@ -531,8 +531,9 @@ class TestSamplerModesReachTheSampler:
       all. It has `**kwargs`, so `to_generate_kwargs()` handed them over and they
       were swallowed — the dead-parameter tell, with no error anywhere.
     * `ResponseGenerator._make_sampler` returned a `_PositionedTargetSampler`
-      whenever `temperature > 0`. That class cannot express any of the three, so
-      every server request with one set sampled as if it were unset.
+      whenever `temperature > 0`. That class could not express any of the three
+      then, so every server request with one set sampled as if it were unset. It
+      can now, and a request's seed also counts with them.
 
     These guards pin the *selection* logic, which is what was missing, rather than
     the sampler maths, which was always present.
@@ -565,43 +566,17 @@ class TestSamplerModesReachTheSampler:
         for name in ("top_n_sigma", "p_less", "typical_p"):
             assert name in params, f"generate_step swallows {name} into **kwargs"
 
-    def test_positioned_sampler_guard_rejects_each_mode(self):
-        """The seeded fast path must not claim a request it cannot honour.
+    @pytest.mark.parametrize(
+        "mode", [{"top_n_sigma": 0.5}, {"p_less": True}, {"typical_p": 0.3}]
+    )
+    def test_server_sampler_honours_each_mode(self, mode):
+        """The seeded sampler must apply the mode, not only accept it."""
+        import mlx.core as mx
 
-        `_PositionedTargetSampler` takes temperature/top_p/seed only, so if the
-        guard does not test these three, setting one is silently ignored.
-        """
-        import inspect
-
-        from mlx_vlm.generate import ar
-
-        source = inspect.getsource(ar.generate_step)
-        guard = source.split("if sampler is None:", 1)[1].split("else:", 1)[0]
-        assert "top_n_sigma == DEFAULT_TOP_N_SIGMA" in guard
-        assert "not p_less" in guard
-        assert "typical_p == 1.0" in guard
-
-    def test_server_sampler_honours_top_n_sigma(self):
-        from mlx_vlm.generate.ar import _PositionedTargetSampler as ArPositioned
-        from mlx_vlm.server.generation import _PositionedTargetSampler
-
-        sampler = self._sampler_for(top_n_sigma=1.5)
-        assert not isinstance(sampler, (_PositionedTargetSampler, ArPositioned)), (
-            "top_n_sigma must route through make_sampler; the position-keyed "
-            "sampler cannot express it"
-        )
-
-    def test_server_sampler_honours_p_less(self):
-        from mlx_vlm.server.generation import _PositionedTargetSampler
-
-        sampler = self._sampler_for(p_less=True)
-        assert not isinstance(sampler, _PositionedTargetSampler)
-
-    def test_server_sampler_honours_typical_p(self):
-        from mlx_vlm.server.generation import _PositionedTargetSampler
-
-        sampler = self._sampler_for(typical_p=0.9)
-        assert not isinstance(sampler, _PositionedTargetSampler)
+        logprobs = mx.log(mx.array([[0.5, 0.3, 0.15, 0.05]]))
+        kept = self._sampler_for(seed=7, **mode)._filter(logprobs) > -float("inf")
+        assert 0 < int(kept.sum()) < 4
+        assert bool((self._sampler_for(seed=7)._filter(logprobs) == logprobs).all())
 
     def test_server_sampler_keeps_the_seeded_path_when_no_mode_is_set(self):
         """The fast path must still be chosen by default.

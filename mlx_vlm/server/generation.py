@@ -66,7 +66,7 @@ from ..prompt_utils import (  # Fork: fork-only, the THINKING_FORMATS registry (
 from ..sample_utils import (
     apply_top_k as apply_top_k,  # Fork: explicit compatibility re-export.
 )
-from ..sample_utils import clamp_temperature, make_logits_processors, make_sampler
+from ..sample_utils import clamp_temperature, make_logits_processors
 from ..sample_utils import (
     top_p_sampling as top_p_sampling,  # Fork: explicit compatibility re-export.
 )
@@ -551,6 +551,7 @@ def get_log_progress_interval():
 # serving paths distributionally identical by construction. The names stay
 # bound in this module for existing importers and the dropped-upstream guard.
 from ..generate.ar import (  # noqa: E402  Fork (C26): see de-duplication note above
+    _is_backend_error,
     _position_keys,
     _position_seed,
     _PositionedTargetSampler,
@@ -3387,60 +3388,17 @@ class ResponseGenerator:
     def _make_sampler(self, args: GenerationArguments) -> Optional[Callable]:
         if args.temperature == 0:
             return None
-        if runtime.distributed_worker is not None:
-            # Every rank draws from identical row/position keys, including
-            # special filters which otherwise use process-global RNG state.
-            return _PositionedTargetSampler(
-                temperature=args.temperature,
-                top_p=args.top_p,
-                top_k=args.top_k,
-                min_p=args.min_p,
-                seed=args.seed,
-                top_n_sigma=args.top_n_sigma,
-                p_less=args.p_less,
-                typical_p=args.typical_p,
-            )
-        # top-nσ, p-less and typical-p cannot be expressed by the position-keyed
-        # sampler, so they have to go through make_sampler. Without these three
-        # branches the mode is silently dropped: `to_generate_kwargs()` emits it,
-        # `generate_step` swallows it into **kwargs, and nothing reads it
-        # (36331ea7 / 67ca1f05 / b739dfa4).
-        #
-        # Fork: upstream's branches pass only temp + top_p + the mode, which
-        # silently drops top_k/min_p when one of these is set. This fork's
-        # _PositionedTargetSampler supports top_k/min_p everywhere else, so
-        # dropping them only here would be inconsistent with the rest of the fork;
-        # make_sampler applies the same filter chain, so they are passed through.
-        if args.top_n_sigma > 0:
-            return make_sampler(
-                temp=args.temperature,
-                top_p=args.top_p,
-                min_p=args.min_p,
-                top_k=args.top_k,
-                top_n_sigma=args.top_n_sigma,
-            )
-        if args.p_less:
-            return make_sampler(
-                temp=args.temperature,
-                top_p=args.top_p,
-                min_p=args.min_p,
-                top_k=args.top_k,
-                p_less=True,
-            )
-        if args.typical_p < 1.0:
-            return make_sampler(
-                temp=args.temperature,
-                top_p=args.top_p,
-                min_p=args.min_p,
-                top_k=args.top_k,
-                typical_p=args.typical_p,
-            )
+        # Fork: one sampler for every filter, so that a request's seed always counts and
+        # every rank of a distributed worker draws from the same row/position keys.
         return _PositionedTargetSampler(
             temperature=args.temperature,
             top_p=args.top_p,
             top_k=args.top_k,
             min_p=args.min_p,
             seed=args.seed,
+            top_n_sigma=args.top_n_sigma,
+            p_less=args.p_less,
+            typical_p=args.typical_p,
         )
 
     def _make_logits_processors(
@@ -3763,7 +3721,7 @@ class ResponseGenerator:
                     runtime.distributed_worker.generator_drained(self)
 
     def _new_batch(self, args):
-        return BatchGenerator(
+        engine = BatchGenerator(
             self.model.language_model,
             self.processor,
             stop_tokens=self.stop_tokens,
@@ -3789,6 +3747,9 @@ class ResponseGenerator:
             greedy_sampling=args.temperature == 0,
             prefill_step_size=self._effective_prefill_step_size(),
         )
+        # Fork: unrelated requests share this engine. Distributed ranks fail together.
+        engine.isolate_row_errors = runtime.distributed_worker is None
+        return engine
 
     def _start_batch_request(self, request, batch_gen, active, *, log_state=None):
         rqueue = request.rqueue
@@ -4242,7 +4203,8 @@ class ResponseGenerator:
             try:
                 # Poll the request queue — non-blocking when generating, short
                 # blocking wait when idle so we don't spin.
-                if groups:
+                # Fork (C485): the rows of an ordinary batch cannot pause.
+                if suspended or any(key[0] != "ordinary" for key in groups):
                     continuation_capacity = (
                         None
                         if max_num_seqs is None
@@ -4723,16 +4685,14 @@ class ResponseGenerator:
         try:
             if phased:
                 responses = decode_step()
-                self._emit_responses(responses, active)
+                self._publish(responses, active, batch_gen)
                 prompt_responses = prefill_step()
             else:
                 prompt_responses, responses = batch_gen.next(**(gen_kwargs or {}))
         except _apc.APCAdmissionError as error:
             if error.uid not in active:
                 raise
-            batch_gen.remove(error.uid)
-            info = active.pop(error.uid)
-            _notify_queues([info["rqueue"]], error, None)
+            self._end_request(batch_gen, active, error.uid, error)
             return
         self._log_prefill_progress(batch_gen, active)
         for prompt_response in prompt_responses:
@@ -4745,7 +4705,7 @@ class ResponseGenerator:
                 # prompt embedding tensor in every paused continuation.
                 info["gen_kwargs"] = None
         if not phased:
-            self._emit_responses(responses, active)
+            self._publish(responses, active, batch_gen)
         if not responses:
             # Prefill chunk produced no decode tokens yet. Emit one KeepAlive
             # per active rqueue so the cached-path iterator's queue-get timer
@@ -4761,6 +4721,27 @@ class ResponseGenerator:
                         pass
             return
 
+    @staticmethod
+    def _end_request(engine, active, uid, error):
+        """End one request with ``error``; the other rows of its batch continue."""
+        engine.remove(uid)
+        _notify_queues([active.pop(uid)["rqueue"]], error, None)
+
+    def _publish(self, responses, active, engine):
+        # Fork: fork-only helper. The rows of a batch belong to unrelated requests, so a
+        # failure in one row's grammar, sampling penalties or text ends that row only.
+        if getattr(self, "distributed_schedule", None) is not None:
+            self._emit_responses(responses, active)  # Ranks never end a row alone.
+            return
+        for response in responses:
+            try:
+                self._emit_responses([response], active)
+            except Exception as error:
+                if _is_backend_error(error):
+                    raise
+                logger.error("Error in one request of a batch", exc_info=error)
+                self._end_request(engine, active, response.uid, error)
+
     def _emit_responses(self, responses, active):
         scheduler = getattr(self, "distributed_schedule", None)
         if scheduler is not None:
@@ -4768,6 +4749,9 @@ class ResponseGenerator:
         for r in responses:
             if r.uid not in active:
                 continue
+
+            if getattr(r, "error", None) is not None:  # Fork: see _publish.
+                raise r.error
 
             info = active[r.uid]
             rqueue = info["rqueue"]

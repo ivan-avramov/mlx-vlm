@@ -159,8 +159,7 @@ def test_overlapping_requests_with_other_settings_keep_their_own(worker, first, 
     assert len(engines) == 2
     for engine, settings in zip(engines, (first, second)):
         assert is_greedy(engine) == (settings["temperature"] == 0)
-        if "typical_p" not in settings:  # That filter's sampler is a plain function.
-            assert temperature(engine) == settings["temperature"]
+        assert temperature(engine) == settings["temperature"]
         assert engine.kwargs["greedy_sampling"] == (settings["temperature"] == 0)
         assert engine.kwargs["compute_logprobs"] == settings.get("logprobs", False)
         assert len(engine.rows) == 1 and engine.closed
@@ -588,6 +587,47 @@ def test_the_decode_limit_counts_every_batch():
     engine._unprocessed_sequences = [(9, [1], 1, None, None, None, None)]
     engine.completion_batch_size = 2
     assert engine._prefill_step() == [] and engine._unprocessed_sequences
+
+
+def test_a_prompt_that_waits_for_memory_does_not_let_younger_ones_pass(monkeypatch):
+    """The oldest prompt here does not fit yet. The younger ones may start only if they
+    are older than the prompt that waits beside this engine."""
+    asked = []
+
+    def admit(engine, sequences):
+        asked.append([s[0] for s in sequences])
+        return [], None
+
+    monkeypatch.setattr(ar.BatchGenerator, "_admit_prefill", admit)
+
+    def prompts(*uids):
+        return [(uid, [1], 1, None, None, None, None) for uid in uids]
+
+    peer = engine_with(Decoding(False))
+    engine = engine_with(peers=(peer,))
+    engine.completion_batch_size = engine.prefill_batch_size = 8
+    engine._unprocessed_sequences = prompts(3, 4, 6, 7)
+    peer._unprocessed_sequences = prompts(5)
+    assert engine._prefill_step() == [] and asked == [[3, 4]]
+    engine._unprocessed_sequences += prompts(8)  # More of the steady flow.
+    assert engine._prefill_step() == [] and asked == [[3, 4]]
+    peer._unprocessed_sequences = []
+    assert engine._prefill_step() == [] and asked[1:] == [[3, 4, 6, 7, 8]]
+
+
+def test_ordinary_batches_are_not_searched_for_paused_rows(worker, monkeypatch):
+    gen, _ = worker
+    calls = []
+    schedule = gen._schedule_continuations
+    gen._schedule_continuations = lambda *args: (calls.append(1), schedule(*args))[1]
+    queue = enqueue(gen, 1, temperature=0.0)
+    with running(gen):
+        assert drain(queue) == (3, None)
+        assert not calls
+        session = sessions.InferenceSession()
+        enqueue(gen, 2, temperature=0.0, session=session)
+        assert len(list(session.reader(timeout=5))) == 3
+    assert calls
 
 
 @pytest.mark.parametrize("order", [("session", "ordinary"), ("ordinary", "session")])

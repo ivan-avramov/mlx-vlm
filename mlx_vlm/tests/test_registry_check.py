@@ -425,6 +425,7 @@ class TestExclusionsFileParsing:
             ("mlx_vlm/server/generation.py", "apply_top_p"),
             ("mlx_vlm/server/generation.py", "apply_typical_p"),
             ("mlx_vlm/server/generation.py", "generation_stream"),
+            ("mlx_vlm/server/generation.py", "make_sampler"),
             ("mlx_vlm/speculative/dflash.py", "generation_stream"),
             ("mlx_vlm/speculative/eagle3.py", "generation_stream"),
             ("mlx_vlm/speculative/mtp.py", "generation_stream"),

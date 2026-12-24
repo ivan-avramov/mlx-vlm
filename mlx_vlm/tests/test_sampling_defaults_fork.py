@@ -60,7 +60,14 @@ def test_seeded_sampling_defaults_reach_the_fork_sampler(sampling_case, entrypoi
                     chunk.token for chunk in result if chunk.finish_reason is None
                 ]
     if expected["temperature"] > 0:
-        positioned.assert_called_once_with(**expected, seed=seed, min_p=0.0)
+        positioned.assert_called_once_with(
+            **expected,
+            seed=seed,
+            min_p=0.0,
+            top_n_sigma=0.0,
+            p_less=False,
+            typical_p=1.0,
+        )
         sampler.assert_not_called()
     else:
         actual = sampler.call_args.kwargs

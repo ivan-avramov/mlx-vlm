@@ -85,6 +85,7 @@ mlx_vlm/server/generation.py::apply_p_less  # REVIEWED: C26: the shared position
 mlx_vlm/server/generation.py::apply_top_n_sigma  # REVIEWED: C26: the shared positioned sampler in generate/ar.py imports and applies this filter.
 mlx_vlm/server/generation.py::apply_top_p  # REVIEWED: C26: the shared positioned sampler in generate/ar.py imports and applies this filter.
 mlx_vlm/server/generation.py::apply_typical_p  # REVIEWED: C26: the shared positioned sampler in generate/ar.py imports and applies this filter.
+mlx_vlm/server/generation.py::make_sampler  # REVIEWED: C492: the shared positioned sampler supports every filter of a request, so no server request uses the unseeded make_sampler.
 mlx_vlm/server/generation.py::generation_stream  # REVIEWED: The fork resolves the default MLX stream on the worker thread instead of importing a stream binding.
 
 mlx_vlm/models/quantized_verifier.py::native_affine_batch_linear  # REVIEWED: c0980db2 imported it for automatic dispatch; the fork retains independent dispatch and the explicit models.quantized entry point

@@ -182,13 +182,13 @@ class _PositionedTargetSampler:
         self.seed = 0 if seed is None else int(seed)
 
     def _apply_filters(self, logprobs: mx.array) -> mx.array:
-        # Match the standard server's mode precedence for optional filters.
+        # Fork: apply every filter that is set, in the order of make_sampler.
         if self.top_n_sigma > 0.0:
-            return apply_top_n_sigma(logprobs, self.top_n_sigma)
+            logprobs = apply_top_n_sigma(logprobs, self.top_n_sigma)
         if self.p_less:
-            return apply_p_less(logprobs, self.temperature)
+            logprobs = apply_p_less(logprobs, self.temperature)
         if 0.0 < self.typical_p < 1.0:
-            return apply_typical_p(logprobs, self.typical_p)
+            logprobs = apply_typical_p(logprobs, self.typical_p)
         return logprobs
 
     def _filter(self, logprobs: mx.array) -> mx.array:
@@ -523,22 +523,18 @@ def generate_step(
     if sampler is None:
         # Fork (C26): the guard once also required min_p/top_k at defaults —
         # with every deployed profile setting top_k: 20 the seeded branch was
-        # unreachable and request seeds were silently dropped. The sampler now
-        # carries the full top_p/min_p/top_k chain; only the knobs it still
-        # lacks (top_n_sigma, p_less, typical_p) force the unseeded fallback.
-        if (
-            seed is not None
-            and temperature > 0
-            and top_n_sigma == DEFAULT_TOP_N_SIGMA
-            and not p_less
-            and typical_p == 1.0
-        ):
+        # unreachable and request seeds were silently dropped. The sampler
+        # carries every filter of make_sampler that a request can set.
+        if seed is not None and temperature > 0:
             sampler = _PositionedTargetSampler(
                 temperature=temperature,
                 top_p=top_p,
                 seed=seed,
                 top_k=top_k,
                 min_p=min_p,
+                top_n_sigma=top_n_sigma,
+                p_less=p_less,
+                typical_p=typical_p,
             )
         else:
             sampler = _generate_module_override("make_sampler", make_sampler)(
@@ -1793,6 +1789,56 @@ def _record_speculation_fallback(reason: str, draft_kind) -> None:
         )
 
 
+def _is_backend_error(error: Exception) -> bool:
+    # Fork: fork-only helper. MLX reports a failed evaluation where the next one is
+    # made, so it can surface in one row's processor and still concern every row. Its
+    # runtime errors start with the operation, such as "[METAL]" or "[conv]".
+    return isinstance(error, MemoryError) or (
+        isinstance(error, RuntimeError) and str(error).startswith("[")
+    )
+
+
+def _process_rows(logits, logits_processors, apply, *, isolate):
+    # Fork: fork-only helper; one row's failure must not end its whole batch.
+    """Apply each row's processors to its logits.
+
+    Returns the rows and, with ``isolate``, the error of each row that failed, by row
+    index. Another row's logits stand in for a failed row's, so that its dtype does not
+    change the batch; the caller must not publish a token sampled from them.
+    """
+    rows, errors = [], {}
+    for i in range(logits.shape[0]):
+        plain = row = logits[i : i + 1]
+        try:
+            for processor in logits_processors[i] or []:
+                row = apply(i, processor, row)
+            if row.shape != plain.shape:
+                raise ValueError(
+                    f"A logits processor returned shape {row.shape}, not {plain.shape}"
+                )
+        except Exception as error:
+            if not isolate or _is_backend_error(error):
+                raise
+            errors[i] = error
+        rows.append(row)
+    if errors:
+        good = next((row for i, row in enumerate(rows) if i not in errors), None)
+        for i in errors:
+            rows[i] = logits[i : i + 1] if good is None else good
+    return rows, errors
+
+
+class _RowMask:
+    """One row's token mask, for a model's fused decode."""
+
+    # Fork: fork-only helper, see GenerationBatch._row_masks.
+    def __init__(self, mask):
+        self.mask = mask
+
+    def prepare_next_token_mask(self, last_token):
+        return self.mask()
+
+
 def _sample_batch_tokens(
     logits, sampler, *, greedy, compute_logprobs, top_logprobs_k, positions, seeds=None
 ):
@@ -1827,6 +1873,10 @@ class GenerationBatch:
         token_logprob: float
         finish_reason: Optional[str]
         top_logprobs: Optional[List[Tuple[int, float]]] = None
+        error: Optional[Exception] = None  # Fork: with finish_reason "error".
+
+    # Fork: a row's error ends that row (True) or the whole batch, see BatchGenerator.
+    isolate_row_errors = False
 
     def __init__(
         self,
@@ -1866,6 +1916,8 @@ class GenerationBatch:
         # callers); an entry of ``None`` within a supplied list means "no
         # override for this row" and falls back to the sampler's own seed.
         self.seeds = list(seeds) if seeds is not None else None
+        # Fork: rows whose next token is not valid, by uid.
+        self._row_errors: Dict[int, Exception] = {}
 
         self._current_tokens = None
         self._current_lps = None
@@ -1920,7 +1972,7 @@ class GenerationBatch:
                 self.logits_processors
             ):
                 return None
-            decode_kwargs["logits_processors"] = self.logits_processors
+            decode_kwargs["logits_processors"] = self._row_masks(inputs)
         sampled = fused_greedy_decode(
             inputs[:, None],
             cache=self.prompt_cache,
@@ -1931,6 +1983,36 @@ class GenerationBatch:
         if sampled.ndim == 2 and sampled.shape[1] == 1:
             sampled = sampled[:, 0]
         return sampled
+
+    def _row_masks(self, inputs: mx.array) -> List[List[_RowMask]]:
+        # Fork: fork-only helper. A row whose grammar fails ends alone. The masks are
+        # made when the model asks for the first one: a model that declines a fused
+        # step must not have advanced any grammar.
+        masks = []
+
+        def make():
+            for uid, processors, token in zip(
+                self.uids, self.logits_processors, inputs.tolist()
+            ):
+                try:
+                    masks.append(processors[0].prepare_next_token_mask(token))
+                except Exception as error:
+                    if not self.isolate_row_errors or _is_backend_error(error):
+                        raise
+                    self._row_errors[uid] = error
+                    masks.append(None)
+            if any(m is None for m in masks):  # The token of a failed row is not used.
+                shape = next((m.shape for m in masks if m is not None), (1, 1))
+                masks[:] = [
+                    mx.full(shape, -1, mx.int32) if m is None else m for m in masks
+                ]
+
+        def mask(i):
+            if not masks:
+                make()
+            return masks[i]
+
+        return [[_RowMask(functools.partial(mask, i))] for i in range(len(self.uids))]
 
     def _step(self):
         """Perform one generation step with double buffering."""
@@ -1964,21 +2046,19 @@ class GenerationBatch:
             for i, token in enumerate(last_tokens):
                 self.token_context[i].append(token)
 
-            processed_logits = []
-            for i in range(logits.shape[0]):
-                sample_logits = logits[i : i + 1]
-                processors = self.logits_processors[i] or []
-                for processor in processors:
-                    if hasattr(processor, "process_last_token"):
-                        sample_logits = processor.process_last_token(
-                            last_tokens[i], sample_logits
-                        )
-                    else:
-                        sample_logits = processor(
-                            mx.array(self.token_context[i]), sample_logits
-                        )
-                processed_logits.append(sample_logits)
+            def apply(i, processor, row):
+                if hasattr(processor, "process_last_token"):
+                    return processor.process_last_token(last_tokens[i], row)
+                return processor(mx.array(self.token_context[i]), row)
+
+            processed_logits, errors = _process_rows(
+                logits,
+                self.logits_processors,
+                apply,
+                isolate=self.isolate_row_errors,
+            )
             logits = mx.concatenate(processed_logits, axis=0)
+            self._row_errors.update((self.uids[i], e) for i, e in errors.items())
 
         sampled, logprobs = _sample_batch_tokens(
             logits,
@@ -2084,6 +2164,7 @@ class GenerationBatch:
         row.prompt_cache = caches
         # Fork: the detached row keeps its own positioned sampling seed.
         row.seeds = None if self.seeds is None else [self.seeds[index]]
+        row._row_errors = {u: e for u, e in self._row_errors.items() if u == uid}
         for name in (
             "uids",
             "max_tokens",
@@ -2150,6 +2231,8 @@ class GenerationBatch:
             self.seeds = self_seeds + other_seeds
 
         self.uids.extend(other.uids)
+        self._row_errors.update(other._row_errors)  # Fork: see next().
+        self.isolate_row_errors |= other.isolate_row_errors
         self.prompt_cache = _extend_cache(self.prompt_cache, other.prompt_cache)
         self.max_tokens.extend(other.max_tokens)
         self._num_tokens.extend(other._num_tokens)
@@ -2212,6 +2295,8 @@ class GenerationBatch:
             ]
         if self.seeds is not None:
             self.seeds = [self.seeds[idx] for idx in keep]
+        # Fork: an error holds its frames, so it leaves with its row.
+        self._row_errors = {u: e for u, e in self._row_errors.items() if u in self.uids}
 
         if not keep:
             self.prompt_cache.clear()
@@ -2243,10 +2328,24 @@ class GenerationBatch:
             if self._rope_deltas is not None:
                 self._rope_deltas = self._rope_deltas[keep_arr]
 
+    def _end_failed_rows(self) -> List[Response]:
+        # Fork: fork-only helper, for rows that failed at the end of their prompt.
+        failed = [
+            self.Response(uid, None, 0.0, "error", error=self._row_errors[uid])
+            for uid in self.uids
+            if uid in self._row_errors
+        ]
+        if failed:
+            self.filter(
+                [i for i, uid in enumerate(self.uids) if uid not in self._row_errors]
+            )
+        return failed
+
     def next(self) -> List[Response]:
         """Generate the next batch of tokens."""
+        failed = self._end_failed_rows()  # Fork
         if not self.uids:
-            return []
+            return failed
 
         tokens, lp_list, top_idx_list, top_lp_list = self._step()
 
@@ -2270,7 +2369,10 @@ class GenerationBatch:
             elif self._num_tokens[i] >= self.max_tokens[i]:
                 finish_reason = "length"
 
-            if finish_reason is None:
+            # Fork: a row fails while the token after this one is prepared. This one
+            # is valid, and a row that ends with it did not fail.
+            error = self._row_errors.get(self.uids[i])
+            if finish_reason is None and error is None:
                 keep.append(i)
 
             top_lp = None
@@ -2286,6 +2388,10 @@ class GenerationBatch:
                     top_logprobs=top_lp,
                 )
             )
+            if finish_reason is None and error is not None:
+                responses.append(
+                    self.Response(self.uids[i], None, 0.0, "error", error=error)
+                )
 
         has_forced_next_tokens = any(token is not None for token in forced_next_tokens)
         if has_forced_next_tokens:
@@ -2304,7 +2410,7 @@ class GenerationBatch:
         if len(keep) < len(self.uids):
             self.filter(keep)
 
-        return responses
+        return failed + responses
 
     @classmethod
     def empty(
@@ -2333,6 +2439,7 @@ class GenerationBatch:
         batch.logits_processors = []
         batch.thinking_budget_criteria = []
         batch.seeds = None
+        batch._row_errors = {}
         batch._current_tokens = None
         batch._current_lps = None
         batch._next_tokens = None
@@ -2733,6 +2840,8 @@ class PromptProcessingBatch:
     """
 
     # Fork: carry per-request seeds and the full-cap cache floor through prefill.
+
+    isolate_row_errors = False  # Fork: see BatchGenerator.
 
     def __init__(
         self,
@@ -3338,16 +3447,16 @@ class PromptProcessingBatch:
             self._finished_prompt_logits.clear()
         else:
             logits = logits[:, -1, :]
+        isolate, row_errors = self.isolate_row_errors, {}  # Fork: see _process_rows.
         if self.logits_processors and any(self.logits_processors):
-            processed_logits = []
-            for i in range(logits.shape[0]):
-                sample_logits = logits[i : i + 1]
-                processors = self.logits_processors[i] or []
-                for processor in processors:
-                    sample_logits = processor(
-                        mx.array(self._token_context[i]), sample_logits
-                    )
-                processed_logits.append(sample_logits)
+            processed_logits, row_errors = _process_rows(
+                logits,
+                self.logits_processors,
+                lambda i, processor, row: processor(
+                    mx.array(self._token_context[i]), row
+                ),
+                isolate=isolate,
+            )
             logits = mx.concatenate(processed_logits, axis=0)
 
         # Fork: per-request seed overrides apply on the exact plain path.
@@ -3429,6 +3538,8 @@ class PromptProcessingBatch:
                 thinking_budget_criteria=list(self.thinking_budget_criteria),
                 seeds=(None if self.seeds is None else list(self.seeds)),
             )
+            gen_batch._row_errors = {self.uids[i]: e for i, e in row_errors.items()}
+            gen_batch.isolate_row_errors = isolate
         gen_batch.compute_logprobs = compute_logprobs
 
         if compute_logprobs and isinstance(gen_batch, GenerationBatch):
@@ -3918,10 +4029,22 @@ class BatchGenerator:
             for batch in (self._generation_batch, *self._peer_batches())
         ) or any(peer._prompt_batch is not None for peer in self.peers)
 
-    def _peer_waits_longer(self) -> bool:
-        """Whether an older prompt waits beside this engine; ids follow arrival."""
-        mine = min(s[0] for s in self._unprocessed_sequences)
-        return any(s[0] < mine for p in self.peers for s in p._unprocessed_sequences)
+    # Fork: an error in one row's logits processors ends that row, with a response that
+    # carries it. A server sets this; other callers get the exception. Distributed ranks
+    # must not set it: a rank that drops a row alone would step another batch shape.
+    isolate_row_errors = False
+
+    def _prompts_in_turn(self) -> List[tuple]:
+        """The waiting prompts older than every prompt that waits beside this engine.
+
+        Ids follow arrival. A younger prompt stays, also when the oldest one here waits
+        for memory: a steady flow of short prompts must not hold back a peer's.
+        """
+        waiting = self._unprocessed_sequences
+        first = min(
+            (s[0] for p in self.peers for s in p._unprocessed_sequences), default=None
+        )
+        return waiting if first is None else [s for s in waiting if s[0] < first]
 
     def _prefill_chunk_size(self, batch_size: int, *, fallback=None) -> Optional[int]:
         budget = (
@@ -4419,6 +4542,7 @@ class BatchGenerator:
         if needs_processing:
             batch.prompt_step()
         else:
+            batch.isolate_row_errors = self.isolate_row_errors  # Fork
             gen_batch = batch.generate(
                 self.sampler,
                 self.tokenizer.stopping_criteria,
@@ -4442,7 +4566,10 @@ class BatchGenerator:
         generation_responses = []
         if len(self._generation_batch) > 0:
             generation_responses = self._generation_batch.next()
-            self._gen_tokens_counter += len(generation_responses)
+            # Fork: a response with an error carries no token.
+            self._gen_tokens_counter += sum(
+                getattr(r, "error", None) is None for r in generation_responses
+            )
             self._steps_counter += 1
             if (
                 self._cache_eval_interval > 0
@@ -4484,14 +4611,13 @@ class BatchGenerator:
             - num_active
             - sum(map(len, self._peer_batches()))
         )
-        if self._unprocessed_sequences and self._peer_waits_longer():
-            return prompt_responses
+        waiting = self._prompts_in_turn() if num_to_add > 0 else []
         # Fork: preserve ordinary APC-off scheduling, but admit partial slots
         # for active extendable DSpark and APC's warm/cold cohorts.
         can_extend = num_active > 0 and getattr(
             self._generation_batch, "can_extend", False
         )
-        if self._unprocessed_sequences and num_to_add > 0:
+        if waiting:
             # Take up to prefill_batch_size pending sequences. If APC is on
             # and at least one of them has a prefix hit, build a mixed
             # warm/cold PromptProcessingBatch with right-padded suffixes so
@@ -4504,16 +4630,14 @@ class BatchGenerator:
             )
             # A failed admission cannot improve just by decoding another token.
             # Retry after a peer completes/is removed, or a new request arrives.
-            wait_key = (active_uids, tuple(s[0] for s in self._unprocessed_sequences))
+            wait_key = (active_uids, tuple(s[0] for s in waiting))
             if active_uids and getattr(self, "_prefill_wait_key", None) == wait_key:
                 return prompt_responses
-            n = min(
-                self.prefill_batch_size, num_to_add, len(self._unprocessed_sequences)
-            )
+            n = min(self.prefill_batch_size, num_to_add, len(waiting))
             if self.prefill_step_size is not None:
                 # Every admitted row needs budget for at least one token.
                 n = min(n, self._prefill_chunk_size(1))
-            sequences = self._unprocessed_sequences[:n]
+            sequences = waiting[:n]
             if can_extend:
                 # Fork: a budgeted or plain-fallback row cannot merge into
                 # the live DSpark state. Leave it queued without overtaking it.
@@ -4536,7 +4660,7 @@ class BatchGenerator:
                 self._prefill_wait_key = wait_key
                 if active_uids or defer_admission_error:
                     return prompt_responses
-                uid = self._unprocessed_sequences[0][0]
+                uid = waiting[0][0]
                 raise _apc.APCAdmissionError(
                     "The request cannot fit the APC prefill memory budget even alone. "
                     "Reduce the context length or memory reserve.",
