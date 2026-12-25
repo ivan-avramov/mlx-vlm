@@ -2039,7 +2039,21 @@ def stream_generate(
         exact_checkpoint = None
         if apc_coordinator is not None and apc_coordinator.is_checkpoint:
             checkpoint_options = {}
-            if (
+            pool_anchor = None
+            if serial_pool is not None:
+                # Fork (M87 s2, scope 1): under the pool the before-user anchor
+                # is a point on every turn, warm and cold, whatever the
+                # template's rendering; MLX_VLM_SERIAL_TEXT_APC_BEFORE_USER
+                # means nothing here.  The legacy route's own anchor lookup.
+                pool_anchor = snapshot_at_offset
+                if pool_anchor is None and isinstance(prompt, str):
+                    try:
+                        pool_anchor = _compute_anchor_before_latest_user_offset(
+                            prompt, tokenizer
+                        )
+                    except (TypeError, ValueError, RuntimeError, OverflowError):
+                        pool_anchor = None
+            elif (
                 serial_apc
                 and serial_before_user
                 and isinstance(prompt, str)
@@ -2075,22 +2089,44 @@ def stream_generate(
                 checkpoints = [
                     n for n in checkpoints if n >= apc_manager.exact_cache_min_tokens
                 ]
-            exact_checkpoint_lengths = [
-                n - reused_prefix_len for n in checkpoints if n > reused_prefix_len
-            ]
+            # Fork (M87 s2): under the pool a capture is a rewind point on the
+            # leased record, of every kind its boundary was scheduled as.
+            point_kinds: Dict[int, set] = {}
+            if serial_pool is not None and checkpoints:
+                final = max(checkpoints)
+                if (
+                    pool_anchor is not None
+                    and apc_manager.exact_cache_min_tokens <= pool_anchor < final
+                ):
+                    checkpoints = sorted(set(checkpoints) | {pool_anchor})
+                    point_kinds.setdefault(pool_anchor, set()).add("anchor")
+                point_kinds.setdefault(
+                    serial_pool.divergence(full_input_ids_list, apc_extra_hash), set()
+                ).add("divergence")
+                point_kinds.setdefault(final, set()).add("prompt_end")
+                # Scope 1: a capture adds no cut to the prefill.  Only the
+                # prompt end (the guarded final position, where the chunk loop
+                # ends anyway) is a cut; every other point is taken at the
+                # last stop the prefill makes at or before its place -- the
+                # anchor lands exactly where the legacy route cuts for it.
+                exact_checkpoint_lengths = (
+                    [final - reused_prefix_len] if final > reused_prefix_len else []
+                )
+                kwargs["_serial_optional_checkpoints"] = [
+                    n - reused_prefix_len
+                    for n in checkpoints
+                    if reused_prefix_len < n < final
+                ]
+            else:
+                exact_checkpoint_lengths = [
+                    n - reused_prefix_len for n in checkpoints if n > reused_prefix_len
+                ]
             if exact_checkpoint_lengths:
                 exact_checkpoint_len = exact_checkpoint_lengths[-1]
-            # Fork (M87 s2): under the pool a capture is a rewind point on the
-            # leased record, of the kind its boundary was scheduled as.
-            point_kinds = {}
-            if serial_pool is not None and checkpoints:
-                point_kinds[
-                    serial_pool.divergence(full_input_ids_list, apc_extra_hash)
-                ] = "divergence"
-                point_kinds[checkpoint_options.get("stable_prefix_len", 0)] = "anchor"
-                point_kinds[max(checkpoints)] = "prompt_end"
 
-            def exact_checkpoint(prefix_len: int, prompt_cache: List[Any]) -> None:
+            def exact_checkpoint(
+                prefix_len: int, prompt_cache: List[Any], targets=None
+            ) -> None:
                 boundary = reused_prefix_len + prefix_len
                 if serial_apc and (
                     (serial_cancelled is not None and serial_cancelled())
@@ -2098,8 +2134,12 @@ def stream_generate(
                 ):
                     return
                 if serial_pool is not None:
+                    # ``targets``: the scheduled places this stop stands for.
+                    kinds = set()
+                    for target in {prefix_len, *(targets or ())}:
+                        kinds |= point_kinds.get(reused_prefix_len + target, set())
                     stored = serial_pool.capture(
-                        boundary, prompt_cache, point_kinds.get(boundary, "interval")
+                        boundary, prompt_cache, kinds or {"interval"}
                     )
                 else:
                     options = (

@@ -335,7 +335,7 @@ def test_a_cancel_after_the_first_write_leaves_the_latest_prompt_end(route):
     record = _chat(pool, chat)
     assert record.tokens == tuple(prompt)  # never part of the answer
     assert _at(record.layers) == ([len(prompt)] * 2, len(prompt))
-    assert ("abnormal_exit" not in {reason for _, reason in _losses(pool)})
+    assert "abnormal_exit" not in {reason for _, reason in _losses(pool)}
 
 
 def test_slot_shortage_and_memory_shortage_at_once():

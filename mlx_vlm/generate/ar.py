@@ -484,6 +484,9 @@ def generate_step(
     # Fork (M87 s2): ``(offset, cache, kind)``: the retention boundary's state
     # becomes a rewind point of the serial record where it is captured.
     serial_point_capture = kwargs.pop("_serial_point_capture", None)
+    # Fork (M87 s2, scope 1): optional checkpoint targets that add no cut: each
+    # is taken at the last stop the prefill makes at or before it.
+    serial_optional_checkpoints = kwargs.pop("_serial_optional_checkpoints", None)
 
     def _capture_prompt_end_point(offset):
         if serial_point_capture is not None:
@@ -845,6 +848,12 @@ def generate_step(
             and 0 < n < inputs_embeds.shape[1]
             and _can_split_prefill(image_spans, n)
         )
+        # Fork (M87 s2): optional targets in prompt order; none splits a chunk.
+        optional_lengths = sorted(
+            int(n)
+            for n in (serial_optional_checkpoints or ())
+            if prompt_cache_checkpoint is not None and 0 < n < inputs_embeds.shape[1]
+        )
         # Fork: only the final guarded checkpoint may split a warm serial
         # prefill. Optional targets use boundaries the model already reaches.
         checkpoint_cut_index = -1 if serial_apc_warm_start else 0
@@ -952,6 +961,19 @@ def generate_step(
                         n_to_process = _adjust_chunk_for_snapshot_landing(
                             cumulative_offset, n_to_process, retain_target, retain_done
                         )
+                    # Fork (M87 s2): targets this chunk passes without stopping
+                    # are taken here, at the last stop at or before them.
+                    passed = [
+                        n
+                        for n in optional_lengths
+                        if n < processed_tokens + n_to_process
+                    ]
+                    if passed:
+                        del optional_lengths[: len(passed)]
+                        if cumulative_offset > 0:
+                            prompt_cache_checkpoint(
+                                processed_tokens, prompt_cache, passed
+                            )
                     chunk_kwargs = {
                         **kwargs,
                         **speculative_prefill.kwargs,
@@ -1009,6 +1031,12 @@ def generate_step(
                     if checkpoint_lengths and processed_tokens == checkpoint_lengths[0]:
                         prompt_cache_checkpoint(processed_tokens, prompt_cache)
                         checkpoint_lengths.pop(0)
+                    if optional_lengths and optional_lengths[0] == processed_tokens:
+                        # Fork (M87 s2): a stop exactly at an optional target.
+                        prompt_cache_checkpoint(
+                            processed_tokens, prompt_cache, optional_lengths[:1]
+                        )
+                        optional_lengths.pop(0)
 
                     # Asymmetric-anchor snapshot decision per chunk boundary.
                     #   - "capture_and_finalize": exact target landed, capture

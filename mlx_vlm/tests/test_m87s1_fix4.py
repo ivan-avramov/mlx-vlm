@@ -214,7 +214,8 @@ def test_unload_whose_join_times_out_leaves_teardown_to_the_worker(
     assert _losses(pool) == [(16, "reset")]
     assert host.serial_teardown == {
         "status": "cleared",
-        "losses": [{"chat_boundary": 16, "reason": "reset"}],
+        # M87 s2 (scope 1, "Report"): reset losses carry the record's chat_id.
+        "losses": [{"chat_boundary": 16, "reason": "reset", "chat_id": None}],
     }
     err = capfd.readouterr().err
     assert "SABLE_APC reset=teardown" in err and '"reason":"reset"' in err

@@ -534,9 +534,9 @@ def test_every_reason_code_is_produced():
         recorded = []
         original = serial.SerialSlotPool.record_loss
 
-        def spy(self, boundary, reason, recorded=recorded):
+        def spy(self, boundary, reason, chat_id=None, recorded=recorded):
             recorded.append(reason)
-            return original(self, boundary, reason)
+            return original(self, boundary, reason, chat_id)
 
         serial.SerialSlotPool.record_loss = spy
         try:
@@ -555,7 +555,10 @@ def test_losses_reach_the_request_windows():
     pool._drop(_parked(pool, BASE[:32]), "evicted")
     windows.close()
     report = pool.request_report(windows)
-    assert report["losses"] == [{"chat_boundary": 32, "reason": "evicted"}]
+    # M87 s2 (scope 1, "Report"): each loss carries the chat_id of its record.
+    assert report["losses"] == [
+        {"chat_boundary": 32, "reason": "evicted", "chat_id": None}
+    ]
     assert set(report) == {
         "windows",
         "window_count",  # C465
@@ -566,6 +569,7 @@ def test_losses_reach_the_request_windows():
         "duplicate_bytes",
         "record_count",  # M87 s2
         "kv_backings",  # M87 s2
+        "records",  # M87 s2
         "limit_bytes",
         "losses",
     }

@@ -305,7 +305,10 @@ def test_a_cold_prefill_keeps_a_parked_entry_until_a_capture_needs_its_room():
     assert _warm(pool) == {(D[0], 1500): True}  # still kept mid-prefill
     charge = pool.capture_charge(POINT, cache, 1024)
     assert not pool.fits(charge)  # this capture is what needs D's room
-    assert pool.capture(1024, cache, "interval")
+    # M87 s2 fix 1 (scope 1: "Interval and divergence points are optional: one
+    # that would cost a record is skipped"): only an always-kept point (here
+    # the retention boundary's prompt end) may be paid for with D.
+    assert pool.capture(1024, cache, "prompt_end")
     assert _losses(pool) == [(1500, "evicted")]
     assert _warm(pool) == {} and list(pool.lease.slot.points) == [1024]
 
@@ -419,7 +422,9 @@ def test_a_capture_inside_a_prefill_charges_the_prefill_that_follows_it():
     workspace = _Workspace(prefill=100_000)
     pool, reader, tokens, cache, size, rest = _in_prefill(workspace, droppable=True)
     assert pool.capture_charge(size, cache, 1024) == size + rest
-    assert pool.capture(1024, cache, "interval")
+    # M87 s2 fix 1 (scope 1): an optional point costs no record, so the
+    # always-kept prompt end is what is paid for with D here.
+    assert pool.capture(1024, cache, "prompt_end")
     assert _losses(pool) == [(1500, "evicted")]  # room made before the copy
     # After the copy, the rest of the prefill still fits under the limit.
     assert reader() + rest + pool.reserve_bytes <= pool.limit_bytes

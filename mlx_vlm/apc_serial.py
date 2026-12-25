@@ -504,10 +504,15 @@ class MemoryWindows:
         if self._open is not None:
             self._close_open(self._edge())
 
-    def record_loss(self, boundary: int, reason: str) -> None:
+    def record_loss(
+        self, boundary: int, reason: str, chat_id: Optional[str] = None
+    ) -> None:
         if reason not in REASON_CODES:
             raise ValueError(f"unknown loss reason {reason!r}")
-        self.losses.append({"chat_boundary": int(boundary), "reason": reason})
+        # Stage 2 (scope 1, "Report"): each loss names the record it is about.
+        self.losses.append(
+            {"chat_boundary": int(boundary), "reason": reason, "chat_id": chat_id}
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1225,6 +1230,9 @@ RETAINED_POINTS = 3
 POINT_KINDS = ("retained", "anchor", "prompt_end", "divergence", "interval")
 #: The kinds a turn that did not finish may end at (scope 1).
 _END_KINDS = frozenset(("prompt_end", "retained"))
+#: Optional points (scope 1): taken where the prefill stops anyway, and only
+#: when room is there without dropping a record.
+_OPTIONAL_KINDS = frozenset(("interval", "divergence"))
 
 
 def cache_leaves(cache: Any, path: str = ""):
@@ -1328,9 +1336,11 @@ class RewindPoint:
     used: int = 0
 
 
-def capture_point(layers: Any, boundary: int, kind: str) -> RewindPoint:
-    """Capture the rewind point of ``layers`` at ``boundary`` (their offset)."""
-    if kind not in POINT_KINDS:
+def capture_point(layers: Any, boundary: int, kind) -> RewindPoint:
+    """Capture the rewind point of ``layers`` at ``boundary`` (their offset);
+    ``kind`` is one kind or several."""
+    kinds = frozenset((kind,) if isinstance(kind, str) else kind)
+    if not kinds or not kinds <= set(POINT_KINDS):
         raise ValueError(f"unknown rewind point kind {kind!r}")
     states, types = {}, {}
     for path, leaf in cache_leaves(layers):
@@ -1344,7 +1354,7 @@ def capture_point(layers: Any, boundary: int, kind: str) -> RewindPoint:
     if arrays:
         mx.eval(arrays)
     return RewindPoint(
-        int(boundary), states, types, sum(int(a.nbytes) for a in arrays), {kind}
+        int(boundary), states, types, sum(int(a.nbytes) for a in arrays), kinds
     )
 
 
@@ -1476,6 +1486,19 @@ class ChatRecord:
     superseded: bool = False
     root: bool = False
     roots: set = field(default_factory=set)
+    #: The whole old record kept on an edit (scope 2), until a request
+    #: continues it.
+    branch: bool = False
+
+    @property
+    def kind(self) -> str:
+        """The report's kind (scope 1): ``root``, ``branch`` (an old branch or
+        a superseded record) or ``chat`` (a chat's current record)."""
+        if self.root:
+            return "root"
+        if self.branch or self.superseded:
+            return "branch"
+        return "chat"
 
     @property
     def hot(self) -> bool:
@@ -1511,6 +1534,22 @@ class ChatRecord:
         boundary when it has none."""
         ends = [b for b, p in self.points.items() if p.kinds & _END_KINDS]
         return max(ends, default=self.boundary)
+
+
+def kv_backings(records: Sequence[ChatRecord]) -> int:
+    """How many of ``records`` have KV buffers of their own.  Counted by the
+    buffers, so two records that share one, in whatever lists, are one."""
+    seen, count = set(), 0
+    for record in records:
+        buffers = {
+            id(array)
+            for _, leaf in cache_leaves(record.layers)
+            for name in ("keys", "values")
+            for array in _tree_arrays(getattr(leaf, name, None))
+        }
+        count += seen.isdisjoint(buffers)
+        seen |= buffers
+    return count
 
 
 @dataclass
@@ -1714,12 +1753,15 @@ class SerialSlotPool:
         self._tick += 1
         return self._tick
 
-    def record_loss(self, boundary: int, reason: str) -> None:
-        entry = {"chat_boundary": int(boundary), "reason": reason}
+    def record_loss(
+        self, boundary: int, reason: str, chat_id: Optional[str] = None
+    ) -> dict:
+        entry = {"chat_boundary": int(boundary), "reason": reason, "chat_id": chat_id}
         self.log.append(entry)
         del self.log[:-256]
         if self.windows is not None:
-            self.windows.record_loss(boundary, reason)
+            self.windows.record_loss(boundary, reason, chat_id)
+        return dict(entry)
 
     def _cancelled(self) -> bool:
         check = self._cancel_check
@@ -1772,7 +1814,12 @@ class SerialSlotPool:
             "warm_interior_bytes": sum(points.values()),
             "duplicate_bytes": 0,
             "record_count": len(held),
-            "kv_backings": len({id(r.layers) for r in held}),
+            "kv_backings": kv_backings(held),
+            # Scope 1, "Report": what the pool holds after the request.
+            "records": [
+                {"chat_id": r.chat_id, "kind": r.kind, "tokens": r.boundary}
+                for r in held
+            ],
             "limit_bytes": self.limit_bytes,
         }
 
@@ -1833,9 +1880,9 @@ class SerialSlotPool:
     def _drop(self, record: ChatRecord, reason: str, *, charge: int = 0) -> None:
         """Drop a whole record (its points with it), leaving its root behind."""
         self._leave_root(record, charge=charge)
-        boundary = record.boundary
+        boundary, chat_id = record.boundary, record.chat_id
         self._forget(record)
-        self.record_loss(boundary, reason)
+        self.record_loss(boundary, reason, chat_id)
         mx.clear_cache()
 
     def _compact_plan(self, record: ChatRecord):
@@ -1890,7 +1937,7 @@ class SerialSlotPool:
         if compacted is None:
             if release:
                 self._forget(record)
-                self.record_loss(boundary, "conversion_failed")
+                self.record_loss(boundary, "conversion_failed", record.chat_id)
             return False if release else None
         if release:
             record.compact = compacted
@@ -1902,6 +1949,7 @@ class SerialSlotPool:
             points=dict(record.points),
             roots=set(record.roots),
             last_used=record.last_used,  # a compaction does not renew recency
+            branch=True,
         )
         self.records.append(branch)
         return branch
@@ -2121,15 +2169,22 @@ class SerialSlotPool:
         if self.lease is not None:
             self.lease.unfinished = True
 
-    def capture(self, boundary: int, prompt_cache: Any, kind: str) -> bool:
+    def capture(self, boundary: int, prompt_cache: Any, kind) -> bool:
         """Scope 1: a capture is a rewind point on the leased record.
 
-        Points at one boundary are one point (its kinds merge).  A point's
-        copy is charged against the threshold first (``capture_charge``);
-        one that cannot be admitted is skipped.
+        ``kind`` is one kind or several (a boundary scheduled as divergence,
+        anchor and prompt end at once is one point of all three).  Points at
+        one boundary are one point (its kinds merge).  A point's copy is
+        charged against the threshold first (``capture_charge``); one that
+        cannot be admitted is skipped.  An optional point (only ``interval``
+        and ``divergence`` kinds) never costs a record: room without drops,
+        else it is skipped.
         """
         from . import apc as _apc
 
+        kinds = frozenset((kind,) if isinstance(kind, str) else kind)
+        if not kinds or not kinds <= set(POINT_KINDS):
+            raise ValueError(f"unknown rewind point kind {kind!r}")
         lease = self.lease
         if lease is None or lease.slot is None or self._cancelled():
             return False
@@ -2139,7 +2194,7 @@ class SerialSlotPool:
         lease.cache = prompt_cache
         existing = record.points.get(boundary)
         if existing is not None:
-            record.points[boundary] = replace(existing, kinds=existing.kinds | {kind})
+            record.points[boundary] = replace(existing, kinds=existing.kinds | kinds)
             return True
         if not cuttable(prompt_cache):
             return False
@@ -2149,10 +2204,11 @@ class SerialSlotPool:
             if not _trimmable(leaf)
         )
         if size and not self.make_room(
-            self.capture_charge(size, prompt_cache, boundary)
+            self.capture_charge(size, prompt_cache, boundary),
+            drops=not kinds <= _OPTIONAL_KINDS,
         ):
             return False
-        record.points[boundary] = capture_point(prompt_cache, boundary, kind)
+        record.points[boundary] = capture_point(prompt_cache, boundary, kinds)
         return True
 
     def end_request(self, completed: bool) -> None:
@@ -2215,7 +2271,7 @@ class SerialSlotPool:
         self._forget(record)
         if lease.origin > 0:
             # The chat's own record was moved to the request and is gone.
-            self.record_loss(lease.origin, "abnormal_exit")
+            self.record_loss(lease.origin, "abnormal_exit", record.chat_id)
         if held:
             # A cold attempt's allocator cache funds its own replay; keep it.
             mx.clear_cache()
@@ -2231,13 +2287,14 @@ class SerialSlotPool:
         record.roots = {r for r in record.roots if r <= boundary}
         record.points = kept_points(record.points, boundary, record.roots)
         record.extra_hash = lease.extra_hash
-        record.superseded = False
+        record.superseded = record.branch = False
         if record not in self.records:
             self.records.append(record)
         if lease.branch is not None:
             # The whole old record stays as a chat of its own (scope 2).
             lease.branch.chat_id = None
             lease.branch.superseded = False
+            lease.branch.branch = True
         if lease.chat_id is not None:
             record.chat_id = lease.chat_id
             for other in self.records:
@@ -2331,8 +2388,7 @@ class SerialSlotPool:
         losses: List[dict] = []
         for record in list(self.records):
             if record.layers is not None:
-                self.record_loss(record.boundary, reason)
-                losses.append({"chat_boundary": record.boundary, "reason": reason})
+                losses.append(self.record_loss(record.boundary, reason, record.chat_id))
             self._forget(record)
         self.records.clear()
         self.manager.clear()
@@ -2586,7 +2642,7 @@ class _Route:
         except Exception as error:
             logger.warning("Serial APC cut to %d failed: %s", boundary, error)
             pool._forget(record)
-            pool.record_loss(record.boundary, "conversion_failed")
+            pool.record_loss(record.boundary, "conversion_failed", record.chat_id)
             return False
         record.points = {b: p for b, p in record.points.items() if b <= boundary}
         record.roots = {r for r in record.roots if r <= boundary}
@@ -2645,7 +2701,7 @@ class _Route:
                 return None
             record.state.token_ids = list(self.tokens[:boundary])
             if not kept:
-                pool.record_loss(retained, "rewound")
+                pool.record_loss(retained, "rewound", record.chat_id)
         record.last_used = pool._next_tick()
         self.report("live", boundary, len(record.state.cache))
         return record.state.cache, boundary
@@ -2709,14 +2765,14 @@ class _Route:
         del layers
         if restored is None:
             pool._forget(record)
-            pool.record_loss(retained, "conversion_failed")
+            pool.record_loss(retained, "conversion_failed", record.chat_id)
             return None
         record.state = pool._new_state()
         if boundary < retained:
             if not self._cut_to(record, restored, boundary):
                 return None
             if rewound:
-                pool.record_loss(retained, "rewound")
+                pool.record_loss(retained, "rewound", record.chat_id)
         record.label = tuple(int(t) for t in self.tokens[:boundary])
         with pool.manager.lock:
             pool.manager.stats.exact_hits += 1
