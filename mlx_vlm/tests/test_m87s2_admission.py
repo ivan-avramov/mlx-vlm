@@ -23,11 +23,13 @@ from types import SimpleNamespace as NS
 
 import httpx
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
 
 from mlx_vlm import apc
 from mlx_vlm import apc_admission as admission
 from mlx_vlm import apc_serial as serial
+from mlx_vlm.models.base import ensure_fused_sdpa
 from mlx_vlm.server import generation, sessions
 from mlx_vlm.server.generation import GenerationArguments as Args
 from mlx_vlm.server.generation import GenerationContext, KeepAlive
@@ -93,7 +95,7 @@ def test_a_batch_request_with_a_full_pool_fits_waits_or_is_refused():
     only holder it is refused, and nothing is dropped or compacted for it."""
     pool, ledger, _ = _ledger()
     charge = ledger.charge_for(prompt_tokens=8, max_tokens=8, key="k")
-    assert charge.nbytes == admission.ROW_TRANSIENT * pool.floor_bytes
+    assert charge.nbytes == pool.floor_bytes  # a lone row: one row
     pool.limit_bytes = pool.resident() + charge.nbytes - 1  # one byte short
     windows = serial.MemoryWindows("cmpl-1")
     assert ledger.decide(charge, windows) == "admit"
@@ -128,28 +130,50 @@ def test_a_batch_request_with_a_full_pool_fits_waits_or_is_refused():
 
 def test_the_serial_checks_count_what_running_rows_can_still_add():
     """``fits`` and ``make_room`` count each group's charges less what its
-    engine holds; a row wider than the floor widens the rows beside it, and
-    that is charged to it; a row that ended gives all of its charge back."""
-    pool, ledger, _ = _ledger(())
+    engine holds; a lone row is charged one row, a joiner its row and the
+    join's copy, a row wider than the floor the group after the join twice
+    (the widening of the first included); a row that ended gives all of its
+    charge back."""
+    pool, ledger, _ = _ledger(("a",))
+    for record in list(pool.records):
+        pool._drop(record, "evicted")
+    floor = pool.floor_bytes
+    assert floor > 0
+    pool.workspace = NS(capacity=256, load_bytes=lambda: 0)
+    pool.prefill_workspace = pool.step_workspace = lambda *a, **k: 0
     first = ledger.charge_for(prompt_tokens=8, max_tokens=8, key="k")
+    assert first.nbytes == floor  # alone: one row
     pool.limit_bytes = 1 << 40
     assert ledger.decide(first, None) == "admit"
     assert pool.pending() == first.nbytes  # nothing allocated yet
     assert pool._saved_cache_limit is not None  # the reserve is in force
-    row = mx.zeros((pool.floor_bytes // 4,), mx.float32)
+    row = mx.zeros((floor // 4,), mx.float32)
     ledger.groups["k"] = (_Group(row), {7: (info := {})})
     first.bind(7, info)
-    assert pool.pending() == first.nbytes - row.nbytes
-    assert not pool.fits(pool.limit_bytes - pool.resident() - row.nbytes + 1)
-    # A row twice the capacity: its rows and the widening of the first.
-    pool.workspace = NS(capacity=256, load_bytes=lambda: 0)
-    pool.prefill_workspace = pool.step_workspace = lambda *a, **k: 0
+    assert pool.pending() == 0  # it holds all of its charge
+    # A second row joins (capacity 256: a merged row of 16 tokens is one
+    # floor, grown by a step two): the join's peak is the first's floor, its
+    # own, the padded copy, the merged cache and two grown copies of it,
+    # F + F + F + 2F + 2 * 2 * 2F = 13F; the first is raised to a merged
+    # row's need (3 * 2F), and the joiner pays the rest (7F).
+    second = ledger.charge_for(prompt_tokens=8, max_tokens=8, key="k")
+    assert [(peer, amount) for peer, amount in second.raises] == [(first, 5 * floor)]
+    assert (second.kv, second.nbytes, second.alone) == (7 * floor, 12 * floor, floor)
+    # A row twice the capacity (512 tokens: two floors, grown three): the peak
+    # F + 2F + 2F + 2 * 2F + 2 * 2 * 3F = 21F, the first raised to 9F.
     wide = ledger.charge_for(prompt_tokens=8, max_tokens=504, key="k")
-    widen = ledger.row_bytes(512) - ledger.row_bytes(16)
-    assert wide.nbytes == admission.ROW_TRANSIENT * (2 * pool.floor_bytes + widen)
-    # The row ends: the charge goes, the cache limit is restored.
+    assert ledger.row_bytes(512) == 2 * floor
+    assert (wide.kv, wide.nbytes) == (12 * floor, 20 * floor)
+    assert wide.alone == 9 * floor  # alone it leaves the floor: a merged row
+    pool.limit_bytes = pool.resident() + 12 * floor
+    assert ledger.decide(second, None) == "admit"
+    # The raise is the first's own now: it outlives the joiner.
+    assert (first.kv, first.nbytes, second.nbytes) == (6 * floor,) * 2 + (7 * floor,)
+    assert pool.pending() == 12 * floor
+    assert not pool.fits(1) and pool.fits(0)
+    # The rows end: the charges go, the cache limit is restored.
     ledger.groups["k"][1].clear()
-    assert ledger.settle() == [first]
+    assert set(ledger.settle()) == {first, second}
     assert pool.pending() == 0 and pool._saved_cache_limit is None
 
 
@@ -265,7 +289,8 @@ class _Host:
         self.pool = _pool(max_hot=3)
         _idle_chats(self.pool, chats)
         self.row = self.pool.floor_bytes
-        self.charge = admission.ROW_TRANSIENT * self.row
+        # A lone row's charge: one row (the fake engine has no workspace).
+        self.charge = self.row
         self.base = 1 << 20
         self.engines, self.parked, self.hooks = [], [], []
         self.steps, self.log, self.over = {}, [], []
@@ -394,10 +419,19 @@ class _Running:
         assert not self.thread.is_alive()
 
 
-def drain(queue, *, timeout=5):
-    """(tokens, error, keep-alives, context uid) of one finished request."""
+def drain(queue, *, timeout=5, limit=30):
+    """(tokens, error, keep-alives, context uid) of one finished request.
+
+    ``timeout`` bounds each item; ``limit`` the whole request, so a waiter
+    kept alive by heartbeats but never served fails instead of hanging."""
     tokens, error, beats, uid = 0, None, 0, None
-    while (item := queue.get(timeout=timeout)) is not None:
+    deadline = time.monotonic() + limit
+    while True:
+        left = deadline - time.monotonic()
+        assert left > 0, "the request did not end within its time limit"
+        item = queue.get(timeout=min(timeout, left))
+        if item is None:
+            break
         if isinstance(item, BaseException):
             error = item
         elif isinstance(item, KeepAlive):
@@ -481,8 +515,9 @@ def test_the_failure_trace(host, capsys):
         held = host.parked[0].prompt_cache[0]
         # The idle chat and the paused row are resident; a charge cannot fit
         # beside the paused row even with the chat gone.
-        host.limit(host.resident() - host.base + host.charge // 4)
-        assert host.charge > host.charge // 4 + _chat(host.pool, "a").nbytes()
+        idle = _chat(host.pool, "a").nbytes()
+        host.limit(host.resident() - host.base - idle + host.charge // 4)
+        assert host.charge > host.charge // 4  # short even with the chat gone
         before, log = _state(host.pool), list(host.pool.log)
         refused = host.batch(2, tokens=3)
         tokens, error, _, _ = drain(refused)
@@ -701,8 +736,12 @@ def test_a_paused_continuation_resumes_like_new_work_after_the_pool_filled(host)
         assert not host.ledger.charges and session in host.ledger.paused
         assert drain(host.chat(2))[:2] == (1, None)  # fills the pool
         fill = _chat(host.pool, "f")
+        assert fill.hot
         saving = host.pool.floor_bytes - host.pool._compact_plan(fill)[0]
-        host.limit(host.resident() - host.base + host.charge - saving // 2)
+        # The checkpoint is resident: the resume adds its decode workspace
+        # only (here one row's worth), and room is made for that.
+        host.pool.step_workspace = lambda *a, **k: host.row
+        host.limit(host.resident() - host.base + host.row - saving // 2)
         lease = session.claim()
         assert len(list(session.reader(2, lease, timeout=5))) == 4
     assert not fill.hot or fill not in host.pool.records  # room was made
@@ -813,17 +852,134 @@ def test_the_capacity_refusal_maps_like_the_chat_endpoints(monkeypatch):
     assert (seen["/v1/messages", False], seen["/v1/messages", True]) == overloaded
 
 
+def _array_bytes(obj, seen=None, depth=0):
+    """Every array an object holds, each buffer once (a paused checkpoint)."""
+    seen = set() if seen is None else seen
+    if id(obj) in seen or depth > 10:
+        return 0
+    seen.add(id(obj))
+    if isinstance(obj, mx.array):
+        return int(obj.nbytes)
+    if isinstance(obj, (list, tuple)):
+        return sum(_array_bytes(x, seen, depth + 1) for x in obj)
+    if isinstance(obj, dict):
+        return sum(_array_bytes(x, seen, depth + 1) for x in obj.values())
+    if hasattr(obj, "__dict__") and not isinstance(obj, type) and not callable(obj):
+        return _array_bytes(vars(obj), seen, depth + 1)
+    return 0
+
+
+class _Meter:
+    """The allocator's true peak per ledger interval, against what the ledger
+    holds in it.
+
+    An interval runs between two edges of the ledger (a decision, a settle, a
+    release, a row's suspend or resume), so the charges in force are constant
+    inside it.  Its bound is those charges, what resumed rows brought into
+    their group, and the paused checkpoints resident beside them; its peak is
+    the highest active memory above the base (the active memory before the
+    first decision) seen in it.  Every peak reset anyone makes (the memory
+    windows reset at each edge) is folded in first, so none is lost.
+    """
+
+    def __init__(self, worker, patch, active):
+        self.ledger, self.active = worker.worker_admission, active
+        self.base, self.peak, self.rows, self.paused = None, 0, [], {}
+        self.decisions = []
+        self._reset = mx.reset_peak_memory
+        led = self.ledger
+        decide, settle, release = led.decide, led.settle, led.release
+
+        def reset():
+            self._fold()
+            self._reset()
+
+        def on_decide(charge, windows=None):
+            if self.base is None:
+                mx.synchronize()
+                self.base, self.peak = active(), 0
+                self._reset()
+            self.close("decide")
+            out = decide(charge, windows)
+            self.decisions.append((out, charge.nbytes, charge.alone))
+            return out
+
+        def on_settle():
+            self.close("settle")
+            return settle()
+
+        def on_release(charge):
+            self.close("release")
+            return release(charge)
+
+        engine = generation.BatchGenerator
+        suspend, resume = engine.suspend, engine.resume
+
+        def on_suspend(this, uid):
+            self.close("suspend")
+            checkpoint = suspend(this, uid)
+            self.paused[id(checkpoint)] = _array_bytes(checkpoint)
+            return checkpoint
+
+        def on_resume(this, checkpoint):
+            self.close("resume")
+            self.paused.pop(id(checkpoint), None)
+            return resume(this, checkpoint)
+
+        patch.setattr(mx, "reset_peak_memory", reset)
+        patch.setattr(engine, "suspend", on_suspend)
+        patch.setattr(engine, "resume", on_resume)
+        led.decide, led.settle, led.release = on_decide, on_settle, on_release
+
+    def _fold(self):
+        self.peak = max(self.peak, int(mx.get_peak_memory()), int(self.active()))
+
+    def close(self, edge):
+        if self.base is None:
+            return
+        self._fold()
+        bound = (
+            sum(
+                c.nbytes + (c.holds if c.uid is not None else 0)
+                for c in self.ledger.charges
+            )
+            + sum(self.paused.values())
+            + sum(e[1] for e in self.ledger.lingering)
+        )
+        rows = len(self.ledger.charges)
+        self.rows.append((edge, self.peak - self.base, bound, rows))
+        self.peak = 0
+        self._reset()
+
+    def check(self, floor, *, tight):
+        """Every interval's peak within its bound, and one interval within
+        ``tight`` of it (so a bound smaller by that much would fail)."""
+        rows = [r for r in self.rows if r[2] > 0]
+        over = [r for r in rows if r[1] > r[2]]
+        assert not over, (over[:3], floor)
+        slack = min(bound - peak for _, peak, bound, _ in rows)
+        assert slack < tight, (slack, tight, floor)
+        return slack
+
+    def joined_slack(self):
+        """The least slack of an interval in which rows were joined."""
+        return min(b - p for _, p, b, n in self.rows if n > 1)
+
+
 def test_rows_run_within_their_charges_and_report_under_their_ids(monkeypatch, capsys):
     """Two completions requests that join one batch, on the real engine with
     the real allocator: each prints one memory line under the id its response
     carries, its windows contiguous from ``admission`` to ``retire``, and the
-    rows' true peak above the first admission stays within their charges."""
+    rows' true peak stays within the charges in force at every step, close
+    enough that a charge too small by half would fail."""
     monkeypatch.setenv("MLX_VLM_APC_MAX_HOT", "3")
     active, cached = mx.get_active_memory, mx.get_cache_memory
     charges = []
     with _tiny_worker(True) as (worker, patch):
         patch.setattr(mx, "get_active_memory", active)
         patch.setattr(mx, "get_cache_memory", cached)
+        meter = _Meter(worker, patch, active)
+        floor = worker.worker_admission.pool.floor_bytes
         decide = worker.worker_admission.decide
 
         def spy(charge, windows=None):
@@ -868,6 +1024,200 @@ def test_rows_run_within_their_charges_and_report_under_their_ids(monkeypatch, c
         peak = max(peak, *(w["peak"] for w in windows))
         assert {"records", "kv_backings", "losses"} <= set(lines[rid])
     assert len(charges) == 2 and 0 < peak - start <= sum(charges)
+    # Halving every charge would put some interval's peak above its bound.
+    worst = max(peak / bound for _, peak, bound, _ in meter.rows if bound)
+    assert worst > 0.5, meter.rows
+    meter.check(floor, tight=float("inf"))
+
+
+#: Each scenario's own time limit (seconds): a stuck request fails, not hangs.
+_SCENARIO_SECONDS = 90
+#: The tiny tokenizer's special tokens: never sampled, so rows end by length.
+_NO_STOP = {i: -1e9 for i in range(6)}
+
+
+class _Client:
+    """One request on the real worker, read on its own thread."""
+
+    def __init__(self, worker, name, budget, finished, session=None, pause_at=None):
+        import threading
+
+        self.name, self.budget, self.tokens, self.session = name, budget, 0, session
+        self.error, self.paused = None, Event()
+        self.pause_at = pause_at
+        args = Args(max_tokens=budget, temperature=0, logit_bias=dict(_NO_STOP))
+        _, self.reader = worker.generate(
+            "word11 word12 word13 word14 word15 word16 word17 word18",
+            None,
+            None,
+            args,
+            session=session,
+        )
+
+        def read():
+            try:
+                for _ in self.reader:
+                    self.tokens += 1
+                    if self.pause_at is not None and self.tokens >= self.pause_at:
+                        self.pause_at = None
+                        self.session.pause(self.session.lease)
+                        self.paused.set()
+                        return
+                finished.append(name)
+            except Exception as error:  # reported by the test
+                self.error = error
+
+        self.thread = threading.Thread(target=read, daemon=True)
+        self.thread.start()
+
+    def resume(self, finished):
+        import threading
+
+        lease = self.session.claim()
+        self.reader = self.session.reader(self.tokens, lease, timeout=30)
+
+        def read():
+            try:
+                for _ in self.reader:
+                    self.tokens += 1
+                finished.append(self.name)
+            except Exception as error:
+                self.error = error
+
+        self.thread = threading.Thread(target=read, daemon=True)
+        self.thread.start()
+
+
+def _until(predicate, deadline):
+    while not predicate():
+        assert time.monotonic() < deadline, "the scenario ran out of time"
+        time.sleep(0.001)
+
+
+def _long_worker(monkeypatch, capacity=4096):
+    from mlx_vlm.tests import test_native_retention_capacity as retention
+
+    monkeypatch.setenv("MLX_VLM_APC_MAX_HOT", "3")
+    monkeypatch.setattr(retention, "LIMIT", capacity)  # the context limit too
+    return retention.worker(
+        retention.tokenizer(), retention.tiny_model, True, False, capacity
+    )
+
+
+# Per scenario: the floor (tokens); (budget, the first row's tokens when it
+# starts) per row; the order the rows end in (by length); and whether the
+# step of a join must be within a floor of its charges.  The first row's
+# width (8 + budget) is a whole number of steps, so the two-row joins carry no
+# rounding, and their floor (8192) makes the rows' fixed workspace charge
+# (about 180 KB each on the tiny model) small beside a floor (about 1 MB).
+# With three rows the padded copy is charged as if the group were the
+# shorter side, which here it is not, so only safety is asserted.
+_JOINS = {
+    # B joins A close to the floor and leaves first; A runs on merged.
+    "two, the joiner leaves first": (
+        8192,
+        [(7672, None), (40, 7600)],
+        ["B", "A"],
+        True,
+    ),
+    # A leaves first; B runs on alone, merged, close to the floor.
+    "two, the first leaves first": (
+        8192,
+        [(7672, None), (500, 7630)],
+        ["A", "B"],
+        True,
+    ),
+    # C joins A and B and leaves first, then A, then B.
+    "three, the last joiner leaves first": (
+        4096,
+        [(3832, None), (400, 3600), (100, 3650)],
+        ["C", "A", "B"],
+        False,
+    ),
+    # B and C join; A, C, B leave.
+    "three, the first leaves first": (
+        4096,
+        [(3832, None), (700, 3450), (450, 3550)],
+        ["A", "C", "B"],
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("scenario", list(_JOINS))
+def test_rows_joined_at_different_times_stay_within_their_charges(
+    monkeypatch, scenario
+):
+    """Item 2 on the real engine and allocator: two and three rows of the
+    tiny model joined at different times and leaving in different orders,
+    each decoding close to its floor (8192 tokens for two rows, 4096 for
+    three) so KV dominates.  At every step of the ledger the true peak is
+    within the charges in force; in the two-row scenarios one step is within
+    a floor of them, so a charge smaller by one floor fails."""
+    capacity, rows, order, tight = _JOINS[scenario]
+    active, cached = mx.get_active_memory, mx.get_cache_memory
+    finished, clients = [], []
+    deadline = time.monotonic() + _SCENARIO_SECONDS
+    with _long_worker(monkeypatch, capacity) as (worker, patch):
+        patch.setattr(mx, "get_active_memory", active)
+        patch.setattr(mx, "get_cache_memory", cached)
+        pool = worker.worker_admission.pool
+        pool.limit_bytes = 1 << 40
+        meter = _Meter(worker, patch, active)
+        floor = pool.floor_bytes
+        for name, (budget, start) in zip("ABC", rows):
+            if start is not None:
+                _until(lambda: clients[0].tokens >= start, deadline)
+            clients.append(_Client(worker, name, budget, finished))
+        for client in clients:
+            client.thread.join(max(0.1, deadline - time.monotonic()))
+            assert not client.thread.is_alive(), f"{client.name} did not end"
+            assert client.error is None and client.tokens == client.budget
+    assert finished == order
+    assert [d[0] for d in meter.decisions] == ["admit"] * len(rows)
+    meter.check(floor, tight=floor)
+    if tight:  # a joiner charged one floor less would fail
+        assert meter.joined_slack() < floor, (meter.joined_slack(), floor)
+
+
+@pytest.mark.parametrize("joins", [False, True])
+def test_a_resumed_continuation_stays_within_what_it_is_charged(monkeypatch, joins):
+    """Item 3 on the real engine and allocator: a continuation pauses early
+    (its checkpoint is resident), and resumes alone or into a row running
+    close to the floor; it is charged what it adds, not the checkpoint, and
+    at every step of the ledger the true peak is within the charges and the
+    checkpoints held."""
+    active, cached = mx.get_active_memory, mx.get_cache_memory
+    finished = []
+    deadline = time.monotonic() + _SCENARIO_SECONDS
+    with _long_worker(monkeypatch) as (worker, patch):
+        patch.setattr(mx, "get_active_memory", active)
+        patch.setattr(mx, "get_cache_memory", cached)
+        pool = worker.worker_admission.pool
+        pool.limit_bytes = 1 << 40
+        meter = _Meter(worker, patch, active)
+        floor = pool.floor_bytes
+        session = sessions.InferenceSession()
+        session.owner = worker
+        paused = _Client(worker, "A", 2000, finished, session=session, pause_at=120)
+        _until(paused.paused.is_set, deadline)
+        _until(lambda: worker.worker_admission.paused, deadline)
+        assert not worker.worker_admission.charges
+        other = None
+        if joins:
+            other = _Client(worker, "B", 3900, finished)
+            _until(lambda: other.tokens >= 3000, deadline)
+        paused.resume(finished)
+        for client in (paused, other):
+            if client is None:
+                continue
+            client.thread.join(max(0.1, deadline - time.monotonic()))
+            assert not client.thread.is_alive(), f"{client.name} did not end"
+            assert client.error is None and client.tokens == client.budget
+    resumed = meter.decisions[-1] if not joins else meter.decisions[2]
+    assert resumed[0] == "admit"
+    meter.check(floor, tight=float("inf"))
+    assert finished == (["B", "A"] if joins else ["A"])
 
 
 def test_without_the_serial_policy_nothing_changes(monkeypatch, capsys):
@@ -932,3 +1282,100 @@ def test_the_tower_charge_bounds_the_allocators_peak():
     assert admission.media_bytes(blind, {"pixel_values": pixels}) == (
         admission.UNBOUNDED_TOWER_FACTOR * pixels.nbytes + (4 << 20)
     )
+
+
+# The served picture tower (width 1152, 27 layers, 16 heads of 72, bf16,
+# MLP 4304): the allocator's peak above active (GB) per patch count, measured
+# with the tower's 0.92 GB of weights resident before.
+_SERVED_PEAKS = {
+    256: 0.28,
+    1024: 0.92,
+    4096: 0.98,
+    8160: 1.03,
+    16000: 1.15,
+    32640: 2.05,
+    65536: 4.12,
+}
+
+
+class _FusedAttention(nn.Module):
+    """A tower attention that calls the fused kernel (as the served one)."""
+
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(4, 4)
+
+    def __call__(self, q, k, v):
+        return ensure_fused_sdpa(q, k, v, 1.0)
+
+
+class _DirectAttention(_FusedAttention):
+    def __call__(self, q, k, v):
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=1.0)
+
+
+class _ManualAttention(_FusedAttention):
+    def __call__(self, q, k, v):
+        return mx.softmax(q @ k.swapaxes(-1, -2), axis=-1) @ v
+
+
+class _Tower(nn.Module):
+    def __init__(self, attention):
+        super().__init__()
+        self.attn = attention()
+
+
+def _served(attention=_FusedAttention, dtype=mx.bfloat16):
+    tower = _Tower(attention)
+    tower.set_dtype(dtype)
+    vision = NS(
+        hidden_size=1152,
+        depth=27,
+        num_heads=16,
+        head_dim=72,
+        intermediate_size=4304,
+        patch_size=14,
+    )
+    return NS(config=NS(vision_config=vision, text_config=NS()), vision_tower=tower)
+
+
+def _picture(model, n):
+    pixels = mx.zeros((n, 3 * 14 * 14), mx.bfloat16)
+    inputs = {"pixel_values": pixels, "image_grid_thw": mx.array([[1, 1, n]])}
+    return admission.media_bytes(model, inputs)
+
+
+def test_the_tower_charge_follows_the_served_towers_measured_peak(monkeypatch):
+    """Item 1: a tower that calls the fused kernel is not charged the score
+    matrix; its activations count in its own dtype, with the work in flight
+    (about 1 GB, never more than all its layers' work).  On the served
+    tower's measured peaks the charge is never below the peak, and at most
+    3.5 times it from 1024 patches on (in GB and in GiB alike)."""
+    monkeypatch.setattr(admission, "_fused_device", lambda: True)
+    model = _served()
+    for n, peak in _SERVED_PEAKS.items():
+        charge = _picture(model, n)
+        assert charge >= peak * 2**30, (n, charge)
+        if n >= 1024:
+            assert charge <= 3.5 * peak * 1e9, (n, charge)
+    # A tiny picture never reaches the in-flight constant.
+    assert _picture(model, 16) < 64 << 20
+
+
+def test_a_tower_that_holds_the_score_matrix_is_charged_it(monkeypatch):
+    """Item 1: the score term stays for a tower whose attention is not fused:
+    one that computes its softmax itself, one that calls the kernel directly
+    at a head dimension it does not take (72), any tower on the CPU (the
+    kernel falls back there), and a model whose tower module cannot be read
+    (counted in fp32, the safe side)."""
+    n = 16000
+    scores = 2 * 16 * n * n * 2  # scores and probabilities, bf16
+    monkeypatch.setattr(admission, "_fused_device", lambda: True)
+    fused = _picture(_served(), n)
+    assert _picture(_served(_ManualAttention), n) >= fused + scores
+    assert _picture(_served(_DirectAttention), n) >= fused + scores
+    monkeypatch.setattr(admission, "_fused_device", lambda: False)
+    assert _picture(_served(), n) >= fused + scores
+    blind = _served()
+    del blind.vision_tower
+    assert _picture(blind, n) >= fused + 2 * scores  # the scores in fp32

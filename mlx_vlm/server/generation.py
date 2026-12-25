@@ -4248,11 +4248,15 @@ class ResponseGenerator:
                     groups[key] = (engine, active)
                 held = None if admission is None else admission.paused.get(session)
                 if held is not None:
-                    # Fork (M87 s2, scope 7): like new work, never past a waiter.
+                    # Fork (M87 s2, scope 7): like new work, never past a waiter;
+                    # charged what it adds, not the checkpoint it holds.
                     if self.__dict__.get("_admission_waiting"):
                         continue
                     charge = admission.charge_for(
-                        prompt_tokens=held.charge.width, max_tokens=0, key=key
+                        prompt_tokens=held.charge.width,
+                        max_tokens=0,
+                        key=key,
+                        holds=sizes[session],
                     )
                     charge.owner = held
                     decision = admission.decide(charge, held.windows)
@@ -4437,6 +4441,7 @@ class ResponseGenerator:
             for held in admission.paused.values():
                 held.retire("failed", "stopped")
             admission.paused.clear()
+            admission.clear()  # what left rows still counted
 
     def _fail_group(self, groups, key, error, *, drop=False):
         """Report ``error`` to one group's requests and drop its rows.
@@ -4698,6 +4703,8 @@ class ResponseGenerator:
                     )
                     try:
                         self._step_group(engine, group)
+                        if admission is not None:  # Fork (M87 s2): lingering KV
+                            admission.stepped(key)
                     except Exception as error:
                         failed = True
                         self._fail_group(groups, key, error)

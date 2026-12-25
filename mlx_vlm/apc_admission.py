@@ -15,20 +15,32 @@ ledger both routes ask:
 All methods run on the GPU thread.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
 import mlx.core as mx
 
-#: A batch row's KV is resident twice at the moments the engine rebuilds its
-#: batch cache: joining a row concatenates (the merged cache and both inputs
-#: live at once), a row that ends is filtered out by a copy, and a cache
-#: without a full floor grows by concatenation.  Each copy is at most the
-#: rows' steady size, so twice the steady size bounds them.
+#: Copies of a cache that has left its floor (merged by a join, grown past the
+#: floor, restored from a checkpoint) a decode step holds beside it, measured
+#: on the engine: the cache grown by a step (concatenation) and the step's
+#: copy of it.  A lone row that stays in its floor holds one row (a join with
+#: an empty batch, its decode and ``filter([])`` copy nothing); whoever joins
+#: rows pays for the join's peak (``WorkerAdmission._join_peak``) and raises
+#: its peers to ``ROW_COPIES`` rows each, which also covers a later filter's
+#: copy of the survivors.
 ROW_TRANSIENT = 2
+ROW_COPIES = 1 + ROW_TRANSIENT
 
-#: Bytes per activation: every tower activation is counted as fp32 (the served
-#: towers run in fp16 / bf16).
+#: The KV cache's allocation step (tokens).
+_STEP = 256
+
+#: Steps of its group a left row's KV stays counted for (``lingering``): the
+#: first evaluates the filter's copy; a pass that only prefills a newcomer
+#: may not, so one more.
+_LINGER_STEPS = 2
+
+#: Bytes per text activation (the prompt embeddings); also a tower's when the
+#: dtype it computes in cannot be read (the safe side).
 _ACTIVATION = 4
 
 #: A medium whose tower config names no width or depth: charged this many times
@@ -36,11 +48,25 @@ _ACTIVATION = 4
 UNBOUNDED_TOWER_FACTOR = 64
 
 #: Copies of the input array a tower's patch embedding holds at once (a cast
-#: and a reshape for the convolution).
+#: and a reshape for the convolution), in the tower's dtype.
 _INPUT_COPIES = 2
 
 #: Allocation rounding and small temporaries of a tower call.
 _TOWER_SLACK = 4 << 20
+
+#: The work MLX evaluates at once in a tower call: the lazy graph holds
+#: several layers' intermediates together.  Measured flat near 0.9 GB on a
+#: 27-layer, width-1152 tower from 1024 to 8160 patches; never charged above
+#: what every layer's intermediates together can be (``_tower_bytes``).
+_IN_FLIGHT = 1 << 30
+
+#: Head dimensions MLX's fused attention kernel takes (``ensure_fused_sdpa``
+#: pads up to the next one; a direct call outside them falls back to the
+#: unfused path, which holds the score matrix).
+_FUSED_HEAD_DIMS = (64, 80, 128)
+
+_TOWER_ATTRS = ("vision_tower", "vision_model", "visual", "vision_encoder")
+_AUDIO_ATTRS = ("audio_tower", "audio_model", "audio_encoder", "audio")
 
 _VISION_ARRAYS = ("pixel_values", "pixel_values_videos")
 _GRIDS = {"pixel_values": "image_grid_thw", "pixel_values_videos": "video_grid_thw"}
@@ -74,27 +100,125 @@ def _items(array: Any, grid: Any, patch: int) -> Optional[List[int]]:
     return None
 
 
-def _tower_bytes(tower: Any, items: List[int], out_width: int) -> int:
-    """An upper bound of one tower call over ``items`` (patches per medium).
+_TOWER_FACTS: dict = {}
 
-    Every layer's output is kept (a tower may keep any of them for feature
-    selection), one layer is in flight (its projections and MLP), each medium
-    attends within itself (scores and probabilities), and the merged output
-    lands in a text-width copy.
+
+def _sources(module: Any) -> str:
+    """The source of every class a module tree is built from (its own
+    attention included); "" where it cannot be read."""
+    import inspect
+
+    classes = set()
+    try:
+        modules = module.modules()
+    except Exception:
+        return ""
+    for sub in modules:
+        for cls in type(sub).__mro__:
+            if cls.__module__.startswith("mlx_vlm") or "Attention" in cls.__name__:
+                classes.add(cls)
+    texts = []
+    for cls in classes:
+        try:
+            texts.append(inspect.getsource(cls))
+        except (OSError, TypeError):
+            return ""
+    return "\n".join(texts)
+
+
+def _tower_facts(module: Any, head_dim: int) -> tuple:
+    """(activation bytes, fused) of a tower module, read from the module.
+
+    The activation bytes are the dtype its floating weights hold (the dtype it
+    computes in); 4 when there is none to read.  ``fused``: its attention calls
+    MLX's fused kernel at a head dimension that kernel takes (through
+    ``ensure_fused_sdpa``, which pads up to one, or directly at one) and
+    nothing in it computes a softmax over scores itself.  Anything else, or a
+    module whose source cannot be read, is the unfused case (the safe side).
+    """
+    import weakref
+
+    if module is None:
+        return _ACTIVATION, False
+    key = (id(module), head_dim)
+    cached = _TOWER_FACTS.get(key)
+    if cached is not None and cached[0]() is module:
+        return cached[1]
+    act = _ACTIVATION
+    try:
+        from mlx.utils import tree_flatten
+
+        for _, value in tree_flatten(module.parameters()):
+            if isinstance(value, mx.array) and mx.issubdtype(value.dtype, mx.floating):
+                act = int(value.dtype.size)
+                break
+    except Exception:
+        act = _ACTIVATION
+    text = _sources(module) if head_dim else ""
+    fused = False
+    if text and "softmax(" not in text and head_dim:
+        padded = "ensure_fused_sdpa(" in text
+        direct = "scaled_dot_product_attention(" in text
+        fused = (padded or direct) and head_dim <= max(_FUSED_HEAD_DIMS)
+        if direct and head_dim not in _FUSED_HEAD_DIMS:
+            fused = False
+    facts = (act, fused)
+    try:
+        _TOWER_FACTS[key] = (weakref.ref(module), facts)
+    except TypeError:
+        pass
+    return facts
+
+
+def _fused_device() -> bool:
+    """MLX's fused attention kernel runs on the GPU; on the CPU the call
+    falls back to the unfused path, which holds the score matrix."""
+    try:
+        return bool(mx.metal.is_available()) and (
+            mx.default_device().type == mx.DeviceType.gpu
+        )
+    except Exception:
+        return False
+
+
+def _module(model: Any, names) -> Any:
+    for name in names:
+        module = getattr(model, name, None)
+        if module is not None and callable(getattr(module, "modules", None)):
+            return module
+    return None
+
+
+def _tower_bytes(
+    tower: Any, items: List[int], out_width: int, module: Any = None
+) -> int:
+    """An upper bound of one tower call over ``items`` (patches per span).
+
+    In the tower's own dtype: every layer's output is kept (a tower may keep
+    any of them for feature selection), the work MLX has in flight at once
+    (at least one layer's projections and MLP, at most every layer's, and
+    not above ``_IN_FLIGHT`` beyond one layer), the merged output in a
+    text-width copy, and, for a tower whose attention is not fused, each
+    span's scores and probabilities.
     """
     width = _int(tower, "hidden_size", "embed_dim", "d_model", "width")
     layers = _int(tower, "depth", "num_hidden_layers", "encoder_layers", "num_layers")
     if not width or not layers:
         return -1
     heads = _int(tower, "num_heads", "num_attention_heads", "encoder_attention_heads")
+    heads = max(1, heads)
+    head_dim = _int(tower, "head_dim") or width // heads
+    act, fused = _tower_facts(module, head_dim)
+    fused = fused and _fused_device()
     inter = _int(tower, "intermediate_size", "encoder_ffn_dim") or 4 * width
     out = max(_int(tower, "out_hidden_size", "projection_dim"), out_width, width)
     n = sum(items)
-    kept = (layers + 8) * n * width
-    flight = n * (8 * width + 3 * inter)
-    scores = 2 * max(1, heads) * sum(i * i for i in items)
+    kept = (layers + 2) * n * width
+    layer = n * (8 * width + 3 * inter)
+    flight = max(layer, min(_IN_FLIGHT // act, layers * layer))
+    scores = 0 if fused else 2 * heads * sum(i * i for i in items)
     merged = 2 * n * out
-    return _ACTIVATION * (kept + flight + scores + merged) + _TOWER_SLACK
+    return act * (kept + flight + scores + merged) + _TOWER_SLACK
 
 
 def media_bytes(model: Any, inputs: Optional[dict]) -> int:
@@ -104,7 +228,13 @@ def media_bytes(model: Any, inputs: Optional[dict]) -> int:
     count per medium (grids where the processor gives them, else the pixel
     shape and the patch size), the tower's width, heads, MLP width and depth.
     A tower whose config names no width or depth is charged
-    ``UNBOUNDED_TOWER_FACTOR`` times the bytes of the arrays it reads.
+    ``UNBOUNDED_TOWER_FACTOR`` times the bytes of the arrays it reads.  The
+    tower module (``model.vision_tower`` and its kin) says the dtype it
+    computes in and whether its attention is fused (``_tower_facts``).
+
+    A video is one span of all its frames' patches and an audio clip one
+    span of its frames: a tower that attends per frame holds less, but which
+    one does is not read from its config.
     """
     if not inputs:
         return 0
@@ -112,9 +242,17 @@ def media_bytes(model: Any, inputs: Optional[dict]) -> int:
     text = getattr(config, "text_config", None) or config
     out_width = _int(text, "hidden_size")
     total = 0
-    for names, tower in (
-        (_VISION_ARRAYS, getattr(config, "vision_config", None)),
-        (_AUDIO_ARRAYS, getattr(config, "audio_config", None)),
+    for names, tower, module in (
+        (
+            _VISION_ARRAYS,
+            getattr(config, "vision_config", None),
+            _module(model, _TOWER_ATTRS),
+        ),
+        (
+            _AUDIO_ARRAYS,
+            getattr(config, "audio_config", None),
+            _module(model, _AUDIO_ATTRS),
+        ),
     ):
         for name in names:
             array = inputs.get(name)
@@ -122,12 +260,15 @@ def media_bytes(model: Any, inputs: Optional[dict]) -> int:
                 continue
             patch = _int(tower, "patch_size", "spatial_patch_size")
             items = _items(array, inputs.get(_GRIDS.get(name, "")), patch)
-            bound = -1 if items is None else _tower_bytes(tower, items, out_width)
+            bound = (
+                -1 if items is None else _tower_bytes(tower, items, out_width, module)
+            )
             if bound < 0:
                 bound = UNBOUNDED_TOWER_FACTOR * int(array.nbytes) + _TOWER_SLACK
             else:
-                # The patch embedding reads the array as fp32 and reshapes it.
-                bound += _INPUT_COPIES * _ACTIVATION * int(array.size)
+                # The patch embedding casts the array to its dtype and reshapes it.
+                act = _tower_facts(module, 0)[0]
+                bound += _INPUT_COPIES * act * int(array.size)
             total += bound
     return total
 
@@ -178,6 +319,18 @@ class Charge:
     info: Optional[dict] = None
     #: The server's per-request state (windows and report).
     owner: Any = None
+    #: Bytes already resident that the row brings into its group (a resumed
+    #: continuation's checkpoint): not charged again, but once the row is in
+    #: the engine they are part of what its group holds against its charges.
+    holds: int = 0
+    #: What it would be charged with no other row in its group: what it
+    #: needs once the running rows have ended (``decide``'s ``wait``).
+    alone: int = 0
+    #: The KV part of ``nbytes`` (the rest is workspace, embeddings, towers).
+    kv: int = 0
+    #: A join's raise of its peers' KV parts, applied when it is admitted:
+    #: ``[(peer, bytes)]``, included in ``nbytes`` until then.
+    raises: list = field(default_factory=list)
 
     def bind(self, uid, info) -> None:
         self.uid, self.info = uid, info
@@ -199,6 +352,12 @@ class WorkerAdmission:
         #: Paused continuations' server state, by session: their charge ended at
         #: the pause, and resuming is admitted like new work.
         self.paused: dict = {}
+        #: A row that left a group with survivors: the engine filters lazily,
+        #: so the old group's cache (this row's part of it included) lives
+        #: until the group's next steps evaluate the copy.  Its KV stays
+        #: counted, ``[key, bytes, steps]``, until the group has stepped
+        #: ``_LINGER_STEPS`` times or has no row left; it is not a charge.
+        self.lingering: List[list] = []
         #: Bumped whenever a charge is admitted or released: a waiter is
         #: retried only then (room appears when a charge ends).
         self.version = 0
@@ -224,33 +383,120 @@ class WorkerAdmission:
         inputs: Optional[dict] = None,
         key: Any = None,
         media: bool = True,
+        holds: int = 0,
     ) -> Charge:
         """The most a request adds until it ends.
 
-        KV as the engine allocates it: ``ROW_TRANSIENT`` rows at its width
-        (the full-capacity floor where it is set, whatever the row's length;
-        the batch's widest row otherwise, since rows are padded), plus the
-        widening of the rows beside it when it is the widest; the larger of
-        its prefill chunk's and its decode step's workspace; its prompt
-        embeddings; and its towers (``media_bytes``) when ``media``.
+        KV as the engine allocates it (measured on the real engine, see
+        ``_join_peak``):
+
+        * alone in its group, fresh: its floor (a join with an empty batch
+          copies nothing, its decode writes into the floor in place, and
+          ``filter([])`` copies nothing); a row wider than the floor leaves
+          it, and is charged like a merged row (``_merged_kv``);
+        * alone, resumed: the checkpoint it holds is not charged again; it
+          grows from the checkpoint like a merged row;
+        * joining rows: the group's peak at the join less what the peers are
+          charged once raised to a merged row's need each (the raises are
+          part of this charge until it is admitted, then the peers' own, so
+          the survivors stay covered when it leaves first).
+
+        ``holds``: what a resumed continuation's checkpoint already holds
+        resident (it decodes on, so no prefill or embeddings).  Plus the
+        larger of its prefill chunk's and decode step's workspace, its prompt
+        embeddings, and its towers (``media_bytes``) when ``media``.
         """
         pool = self.pool
+        holds = max(0, int(holds or 0))
         prompt = max(1, int(prompt_tokens or 0))
         tokens = prompt + max(0, int(max_tokens or 0))
         peers = [c for c in self.charges if key is not None and c.key == key]
         width = max([tokens] + [c.width for c in peers])
-        row = self.row_bytes(width)
-        widen = sum(max(0, row - self.row_bytes(c.width)) for c in peers)
-        work = max(
-            pool.prefill_workspace(prompt, prompt),
-            pool.step_workspace(1, tokens),
-        )
-        config = getattr(self.model, "config", None)
-        text = getattr(config, "text_config", None) or config
-        embeds = 3 * prompt * _int(text, "hidden_size") * _ACTIVATION
+        if holds:
+            work = pool.step_workspace(1, tokens)
+            embeds = 0
+        else:
+            work = max(
+                pool.prefill_workspace(prompt, prompt),
+                pool.step_workspace(1, tokens),
+            )
+            config = getattr(self.model, "config", None)
+            text = getattr(config, "text_config", None) or config
+            embeds = 3 * prompt * _int(text, "hidden_size") * _ACTIVATION
         towers = media_bytes(self.model, inputs) if media else 0
-        nbytes = ROW_TRANSIENT * (row + widen) + work + embeds + towers
-        return Charge(nbytes=int(nbytes), width=width, key=key)
+        extra = work + embeds + towers
+        alone = self._lone_kv(tokens, holds) + extra
+        raises = []
+        if peers:
+            merged = self._merged_kv(width)
+            raises = [(c, merged - c.kv) for c in peers if c.kv < merged]
+            after = sum(max(c.kv, merged) for c in peers)
+            peak = self._join_peak(width, peers, holds or self.row_bytes(tokens))
+            kv = max(merged, peak - holds - after)
+        else:
+            kv = self._lone_kv(width, holds)
+        lift = sum(amount for _, amount in raises)
+        return Charge(
+            nbytes=int(kv + extra + lift),
+            width=width,
+            key=key,
+            holds=holds,
+            alone=int(alone),
+            kv=int(kv),
+            raises=raises,
+        )
+
+    def _capacity(self) -> int:
+        return int(getattr(self.pool.workspace, "capacity", 0) or 0)
+
+    def _tokens_bytes(self, tokens: int) -> int:
+        """KV at ``tokens`` (rounded up to the allocation step) as a merged or
+        grown cache holds it: sized to its tokens, not to the floor."""
+        capacity = self._capacity()
+        if not capacity:
+            return int(self.pool.floor_bytes)  # no capacity: the floor
+        width = -(-max(1, int(tokens)) // _STEP) * _STEP
+        return -(-int(self.pool.floor_bytes) * width // capacity)
+
+    def _merged_kv(self, width: int) -> int:
+        """A row of a cache that has left its floor (merged by a join, grown
+        past the floor, or restored from a checkpoint): it grows by
+        concatenation one step at a time, and the engine writes each decode
+        step into a copy of it, so the old cache, the grown one and the copy
+        are resident together: three rows at its width plus a step."""
+        if not self._capacity():
+            return self.row_bytes(width)
+        return ROW_COPIES * self._tokens_bytes(width + _STEP)
+
+    def _join_peak(self, width: int, peers: list, incoming: int) -> int:
+        """The group's KV at its peak when a row joins ``peers``: measured on
+        the engine, the step after a join holds at once the peers' caches,
+        the incoming row's (``incoming``), the padded copy of the shorter side
+        (at most the peers), the merged cache, its growth by a step and the
+        decode step's copy of it."""
+        n = len(peers)
+        held = sum(self.row_bytes(c.width) for c in peers)
+        row = self._tokens_bytes(width) if self._capacity() else self.row_bytes(width)
+        grown = self._tokens_bytes(width + _STEP) if self._capacity() else row
+        merged = (n + 1) * row + ROW_TRANSIENT * (n + 1) * grown
+        return held + incoming + n * row + merged
+
+    def _grows(self, width: int) -> bool:
+        """A row wider than the floor leaves it (it grows by concatenation)."""
+        capacity = self._capacity()
+        return bool(capacity) and -(-max(1, int(width)) // _STEP) * _STEP > capacity
+
+    def _lone_kv(self, width: int, holds: int) -> int:
+        """A row alone in its group: its floor if it stays inside it, else a
+        merged row's need; a resumed checkpoint grows from what it holds like
+        a merged row (with no capacity known: its row less what it holds)."""
+        if holds:
+            if not self._capacity():
+                return max(0, self.row_bytes(width) - holds)
+            return max(0, self._merged_kv(width) - holds)
+        if self._grows(width):
+            return self._merged_kv(width)
+        return self.row_bytes(width)
 
     # -- the ledger ---------------------------------------------------------
     def _held(self, key: Any) -> int:
@@ -259,10 +505,16 @@ class WorkerAdmission:
 
     def outstanding(self) -> int:
         """What the charged work can still add: per batch group, its charges
-        less what its engine holds; an inline charge whole."""
+        (with what a resumed row brought in, once it is in the engine) less
+        what its engine holds; an inline charge whole.  A row that left
+        survivors behind counts its KV until its group has stepped
+        (``lingering``)."""
         totals: dict = {}
         for charge in self.charges:
-            totals[charge.key] = totals.get(charge.key, 0) + charge.nbytes
+            brought = charge.holds if charge.uid is not None else 0
+            totals[charge.key] = totals.get(charge.key, 0) + charge.nbytes + brought
+        for key, nbytes, _ in self.lingering:
+            totals[key] = totals.get(key, 0) + nbytes
         return sum(max(0, total - self._held(key)) for key, total in totals.items())
 
     def fits_after_rows(self, nbytes: int) -> bool:
@@ -287,11 +539,20 @@ class WorkerAdmission:
         finally:
             pool.windows = saved
         if fitted:
+            # The join's raises become the peers' own (they outlive it).
+            for peer, amount in charge.raises:
+                if peer in self.charges:
+                    peer.kv += amount
+                    peer.nbytes += amount
+                    charge.nbytes -= amount
+            charge.raises = []
             self.charges.append(charge)
             self.version += 1
             pool.hold_cache_limit()
             return "admit"
-        if self.charges and self.fits_after_rows(charge.nbytes):
+        # Once the rows have ended it joins no row: what it needs alone.
+        running = self.charges or self.lingering
+        if running and self.fits_after_rows(charge.alone or charge.nbytes):
             return "wait"
         return "refuse"
 
@@ -306,13 +567,23 @@ class WorkerAdmission:
         need (``worst``) and their end would make it: then it waits.  When it
         would not fit even then, it starts and its own admission decides."""
         pool = self.pool
-        if not self.charges or pool._room_feasible(worst, (), None, True):
+        running = self.charges or self.lingering
+        if not running or pool._room_feasible(worst, (), None, True):
             return True
         return not self.fits_after_rows(worst)
 
+    def stepped(self, key: Any) -> None:
+        """The group ``key`` has run a step (the GPU thread, after each)."""
+        for entry in self.lingering:
+            if entry[0] == key:
+                entry[2] += 1
+
     def settle(self) -> List[Charge]:
         """Release every batch charge whose row has left its group (finished,
-        cancelled, failed, paused, or its engine failed); returns them."""
+        cancelled, failed, paused, or its engine failed); returns them.
+
+        A row that left rows behind leaves its KV counted (``lingering``)
+        until the group has stepped ``_LINGER_STEPS`` times or has no row."""
         ended = []
         for charge in list(self.charges):
             if charge.key is None:
@@ -322,7 +593,24 @@ class WorkerAdmission:
                 continue
             ended.append(charge)
             self.charges.remove(charge)
-        if ended:
+            if active and charge.uid is not None:
+                self.lingering.append([charge.key, max(0, charge.kv), 0])
+        kept = [
+            entry
+            for entry in self.lingering
+            if entry[2] < _LINGER_STEPS and self.groups.get(entry[0], (None, {}))[1]
+        ]
+        gone = len(kept) != len(self.lingering)
+        self.lingering = kept
+        if ended or gone:
             self.version += 1
             self.pool.release_cache_limit()
         return ended
+
+    def clear(self) -> None:
+        """Release everything (the worker stops)."""
+        for charge in list(self.charges):
+            self.release(charge)
+        if self.lingering:
+            self.lingering = []
+            self.version += 1
