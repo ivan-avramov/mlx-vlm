@@ -14,6 +14,7 @@ import mlx.nn as nn
 from transformers import PreTrainedTokenizer
 
 from .. import apc as _apc
+from .. import apc_admission as _apc_admission  # Fork (M87 s2): towers' charge
 from .. import apc_serial as _apc_serial  # Fork (M87 s2): media identity
 from .._generation_stream import on_generation_stream
 from ..apc_adapters import (
@@ -776,8 +777,10 @@ def _prepare_generation_inputs(model, processor, prompt, image, audio, video, kw
     )
 
 
+# Fork: M87 s2, scope 5: the pool routes before it encodes, so the encoding is one
+# function both picture paths call.
 def _cache_picture_features(model, vision_cache, pixel_values, kwargs) -> None:
-    """Fork (M87 s2, scope 5): the vision cache's encoding of a request's
+    """The vision cache's encoding of a request's
     pictures, as ``stream_generate`` does before routing elsewhere."""
     image_key = processed_image_key(pixel_values, **kwargs)
     features = vision_cache.get(image_key)
@@ -791,6 +794,21 @@ def _cache_picture_features(model, vision_cache, pixel_values, kwargs) -> None:
         vision_cache.put(image_key, features)
     if features is not None:
         kwargs["cached_image_features"] = features
+
+
+def _charge_towers(serial_pool, model, pixel_values, kwargs, extra=0) -> None:
+    """Fork (M87 s2, scope 7): under the pool, the towers that will read the
+    request's media are charged before they run, room made in scope 4's order;
+    stage 1's capacity error when none can be made.  Pictures the vision cache
+    already encoded are not charged."""
+    if serial_pool is None:
+        return
+    media = dict(kwargs)
+    if kwargs.get("cached_image_features") is None:
+        media["pixel_values"] = pixel_values
+    towers = _apc_admission.media_bytes(model, media)
+    if towers and not serial_pool.make_room(towers + extra):
+        raise _apc.APCColdCapacityUnavailable()
 
 
 def _prime_cached_prefix_rope_state(
@@ -1507,6 +1525,8 @@ def stream_generate(
     )
     if pixel_values is not None:
         vision_start = time.perf_counter()
+        if not defer_pictures:  # Fork (M87 s2): a model that encodes first
+            _charge_towers(serial_pool, model, pixel_values, kwargs)
         # Vision feature caching: reuse cached image features across turns
         if vision_cache is not None and image is not None and not defer_pictures:
             image_key = processed_image_key(pixel_values, **kwargs)
@@ -1967,12 +1987,24 @@ def stream_generate(
                     if not apc_blocks_in_use:
                         apc_coordinator.release_hit(plan)
 
-    if (
+    encode_now = (
         defer_pictures
         and pixel_values is not None
         and vision_cache is not None
         and image is not None
-    ):
+    )
+    if serial_pool is not None:
+        # Fork (M87 s2, scope 7): media read from here are charged first; a
+        # tower that runs inside the first prefill chunk is charged with it.
+        first_chunk = (
+            0
+            if encode_now
+            else serial_pool.prefill_workspace(
+                int(input_ids.shape[-1]), int(input_ids.shape[-1])
+            )
+        )
+        _charge_towers(serial_pool, model, pixel_values, kwargs, first_chunk)
+    if encode_now:
         # Fork (M87 s2, scope 5): the picture is read from here, so encoded now.
         vision_start = time.perf_counter()
         _cache_picture_features(model, vision_cache, pixel_values, kwargs)

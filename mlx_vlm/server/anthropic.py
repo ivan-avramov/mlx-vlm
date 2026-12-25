@@ -12,6 +12,7 @@ import mlx.core as mx
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from ..apc import APCColdCapacityUnavailable  # Fork (M87 s2): capacity refusal
 from ..generate import generate, stream_generate
 from ..prompt_utils import apply_chat_template
 from ..tools import (
@@ -21,6 +22,7 @@ from ..tools import (
 )
 from ..utils import prepare_inputs
 from .generation import draft_counters_of  # Fork (P426)
+from .generation import name_request_for_policy  # Fork (M87 s2)
 from .generation import (  # Fork: resolve_backend_label is fork-only — it reports the generation path that RAN
     GenerationMetrics,
     PromptTooLongError,
@@ -571,6 +573,8 @@ async def anthropic_messages_endpoint(http_request: Request):
             return _anthropic_error_response(400, str(e))
         if tools and tool_module is not None:
             gen_args.skip_special_tokens = False
+        response_message_id = f"msg_{uuid.uuid4().hex}"
+        name_request_for_policy(gen_args, response_message_id)  # Fork (M87 s2)
 
         template_kwargs = gen_args.to_template_kwargs()
         if tool_choice is not None:
@@ -634,7 +638,7 @@ async def anthropic_messages_endpoint(http_request: Request):
                 prompt_tokens = 0
                 output_tokens = 0
                 finish_reason = None
-                message_id = f"msg_{uuid.uuid4().hex}"
+                message_id = response_message_id  # Fork (M87 s2): one id
                 block_index = 0
                 open_block_type = None
                 full_output = ""
@@ -1043,7 +1047,12 @@ async def anthropic_messages_endpoint(http_request: Request):
                         {
                             "type": "error",
                             "error": {
-                                "type": "api_error",
+                                # Fork (M87 s2): the capacity refusal is retryable.
+                                "type": (
+                                    "overloaded_error"
+                                    if isinstance(e, APCColdCapacityUnavailable)
+                                    else "api_error"
+                                ),
                                 "message": str(e),
                             },
                         },
@@ -1196,7 +1205,7 @@ async def anthropic_messages_endpoint(http_request: Request):
                 stop_sequence=stop_sequence,
             )
             response = AnthropicMessageResponse(
-                id=f"msg_{uuid.uuid4().hex}",
+                id=response_message_id,  # Fork (M87 s2): one id
                 content=content_blocks,
                 model=request.model,
                 stop_reason=stop_reason,
@@ -1273,6 +1282,8 @@ async def anthropic_messages_endpoint(http_request: Request):
             traceback.print_exc()
             mx.clear_cache()
             gc.collect()
+            if isinstance(e, APCColdCapacityUnavailable):  # Fork (M87 s2)
+                return _anthropic_error_response(503, str(e), "overloaded_error")
             return _anthropic_error_response(
                 500, f"Generation failed: {e}", "api_error"
             )

@@ -21,6 +21,7 @@ import mlx.core as mx
 from fastapi import HTTPException
 
 from .. import apc as _apc
+from .. import apc_admission as _apc_admission  # Fork (M87 s2): the worker's limit
 from .. import apc_serial as _apc_serial  # Fork (M87 s1): hot / warm / cold policy
 from .._generation_stream import (
     _get_generation_stream,  # Fork: same worker stream as generation.
@@ -972,6 +973,15 @@ class ServerMetricsStore:
         return snapshot
 
 
+# Fork (M87 s2, scope 7): fork-only helper.
+def name_request_for_policy(args, request_id: str) -> None:
+    """Under the serial policy every request's memory line names it by the id
+    its response carries; nothing changes without the policy."""
+    policy = getattr(runtime.response_generator, "serial_prefix_policy", None)
+    if args.serial_request_id is None and callable(policy) and policy():
+        args.serial_request_id = request_id
+
+
 # Fork (M87 s1): fork-only helper.
 def _publish_terminal_apc_memory(request_id, outcome, reason, report) -> None:
     """Publish a serial request's finalized ``apc_memory`` report in /metrics
@@ -1430,6 +1440,8 @@ class QueuedGenerationRequest:
     session: Optional[InferenceSession] = None
     # Fork: the request owns cancellation from admission through consumption.
     serial_cancel: Optional[Event] = None
+    # Fork (M87 s2, scope 7): its admission under the worker's limit (_Admitted).
+    admission: Optional[Any] = None
 
     def fail(self, error):
         _notify_queues((self.rqueue,), error, None)
@@ -1614,6 +1626,37 @@ class _SerialMemoryReport:
         if outcome != "done":
             _publish_terminal_apc_memory(self.request_id, outcome, reason, report)
         return report
+
+
+class _Admitted:
+    # Fork (M87 s2, scope 7): one request's admission under the worker's limit:
+    # its windows from ``admission`` to ``retire``, its report, and its charge.
+    def __init__(self, pool, request_id):
+        self.windows = _apc_serial.MemoryWindows(request_id)
+        self.report = _SerialMemoryReport(pool, self.windows, request_id)
+        self.charge = None
+        self.uid = None  # reserved, its context sent, while it waits
+        self.version = None  # the ledger's version at its last attempt
+        self.beat = 0.0
+        self.windows.begin("admission")
+
+    def heartbeat(self, sink) -> None:
+        # A waiting stream is kept alive like a long prefill.
+        now = time.monotonic()
+        if sink is not None and now - self.beat >= CACHED_PATH_HEARTBEAT_INTERVAL_SECS:
+            self.beat = now
+            sink.put(KeepAlive())
+
+    def retire(self, outcome="done", reason=None) -> None:
+        if self.report.published:
+            return
+        if outcome != "refused" and self.windows.current_kind != "admission":
+            self.windows.begin("retire")
+        report = self.report.finish(outcome, reason)
+        if outcome == "done":  # the final chunk left before the rows were released
+            _publish_terminal_apc_memory(
+                self.report.request_id, outcome, reason, report
+            )
 
 
 class _DiffusionBlockEmitter:
@@ -1952,6 +1995,7 @@ class ResponseGenerator:
                 self._cancel(uid)
                 continue
             info = active.pop(uid)
+            info["outcome"] = "cancelled"  # Fork (M87 s2): its charge ends cancelled
             logger.info(
                 "Generation cancelled: request=%s generated_tokens=%d",
                 info.get("request_id", uid),
@@ -2656,7 +2700,9 @@ class ResponseGenerator:
         """Fork (M87 s1): the finalized ``apc_memory`` report of a zero-budget
         serial reply (one admission window; no slot or entry is touched)."""
         pool = self.__dict__.get("serial_pool")
-        if pool is None or self._serial_text_apc(request) is None:
+        serial = getattr(request, "serial_cancel", None) is not None
+        # Fork (M87 s2, scope 7): a batch request under the policy reports too.
+        if pool is None or (serial and self._serial_text_apc(request) is None):
             return None
         windows = _apc_serial.MemoryWindows(self._request_log_id(request))
         pool.begin_request(windows)
@@ -2788,7 +2834,13 @@ class ResponseGenerator:
             serial_pool = (
                 getattr(self, "serial_pool", None) if apc_manager is not None else None
             )
-            if serial_pool is not None:
+            # Fork (M87 s2): a request that waited has its admission window open.
+            waited = getattr(serial_request, "admission", None)
+            if serial_pool is not None and waited is not None:
+                serial_windows, serial_report = waited.windows, waited.report
+                serial_pool.begin_request(serial_windows)
+                self.__dict__["_serial_memory_report"] = serial_report
+            elif serial_pool is not None:
                 serial_windows = _apc_serial.MemoryWindows(serial_request.request_id)
                 # The pool sets its allocator-cache limit before the first edge.
                 serial_pool.begin_request(serial_windows)
@@ -3014,7 +3066,12 @@ class ResponseGenerator:
                 if serial_request is not None and apc_manager is not None
                 else open_stream()
             )
+            inline = getattr(serial_request, "admission", None)  # Fork (M87 s2)
+            if inline is not None and inline.charge is None:
+                inline = None  # served by the pool: its windows are the pool's
             for chunk in stream:
+                if inline is not None and inline.windows.current_kind == "prefill":
+                    inline.windows.begin("decode")  # Fork (M87 s2): first token
                 # Serial APC has a queue-safe request-owned cancellation event.
                 if serial_request is not None and serial_request.serial_cancel.is_set():
                     self._report_serial_cancel(
@@ -3169,6 +3226,11 @@ class ResponseGenerator:
             )
             terminal["outcome"] = "refused" if refused else "failed"
             terminal["reason"] = type(e).__name__
+            if getattr(serial_request, "admission", None) is not None:
+                serial_request.admission.ended = (
+                    terminal["outcome"],
+                    terminal["reason"],
+                )
             logger.error(
                 "Error in cached-request generation (uid=%d): %s",
                 uid,
@@ -3722,7 +3784,10 @@ class ResponseGenerator:
                 # model owners before clearing Metal's allocator cache.
                 self.model = self.processor = self.tokenizer = self.draft_model = None
                 pool = self.__dict__.pop("serial_pool", None)  # Fork (M87 s1)
+                self.__dict__.pop("worker_admission", None)  # Fork (M87 s2)
                 if pool is not None:
+                    pool.admission = None
+                    pool.release_cache_limit()
                     # The worker owns serial-pool teardown (unload, model swap):
                     # every slot and entry, on this thread, each loss recorded
                     # ``reset`` and published.
@@ -3744,6 +3809,140 @@ class ResponseGenerator:
                 self._gpu_drained = True
                 if runtime.distributed_worker is not None:
                     runtime.distributed_worker.generator_drained(self)
+
+    # -- Fork (M87 s2, scope 7): the limit covers every request of the worker --
+    def _admit_outside_pool(self, request, key, cancelled) -> str:
+        """Charge work outside the pool before its first model work.
+
+        ``admit``: room was made in scope 4's order and the charge holds until
+        its row ends.  ``wait``: running rows hold the room; it stays first in
+        line, its stream kept alive (a batch request gets its context, so it
+        can be cancelled).  ``end``: refused with stage 1's capacity error,
+        cancelled, or the worker stops; the request is answered.
+        """
+        admission = self.worker_admission
+        held = getattr(request, "admission", None)
+        if held is None:
+            held = request.admission = _Admitted(
+                admission.pool, self._request_log_id(request)
+            )
+        session = getattr(request, "session", None)
+        if held.uid is not None and held.uid in cancelled:
+            held.retire("cancelled", "waiting")
+            _notify_queues((request.rqueue,), None)  # goes at once
+            return "end"
+        if self._stop and held.version is not None:
+            request.fail(RuntimeError(_WORKER_STOPPED))
+            held.retire("failed", "stopped")
+            return "end"
+        if held.version == admission.version:  # nothing has ended since
+            held.heartbeat(None if session is not None else request.rqueue)
+            return "wait"
+        charge = admission.charge_for(
+            prompt_tokens=request.prompt_tokens,
+            max_tokens=request.args.max_tokens,
+            inputs=request.raw_inputs,
+            key=key,
+        )
+        charge.owner = held
+        decision = admission.decide(charge, held.windows)
+        held.version = admission.version
+        if decision == "admit":
+            held.charge = charge
+            held.windows.begin("prefill")
+            return "admit"
+        if decision == "refuse":
+            held.windows.mark("refused", "capacity")
+            held.retire("refused", "capacity")
+            request.fail(_apc.APCColdCapacityUnavailable())
+            return "end"
+        if held.uid is None and key is not None:
+            held.uid = getattr(self, "_next_request_uid", 0)
+            self._next_request_uid = held.uid + 1
+            request.rqueue.put(
+                GenerationContext(
+                    uid=held.uid,
+                    prompt_tokens=request.prompt_tokens,
+                    backend=BACKEND_CONTINUOUS_BATCHING,
+                )
+            )
+        held.heartbeat(None if session is not None else request.rqueue)
+        return "wait"
+
+    def _serial_turn(self, request, cancelled) -> str:
+        """``run``, ``wait`` or ``end`` for a request on the serial route.
+
+        A chat the pool cannot take is charged like a batch row and runs
+        inline.  One the pool serves waits while running rows hold what it may
+        need (a cold floor, a chunk at the full capacity, its towers) and their
+        end would make it; it is never refused here.
+        """
+        admission = self.__dict__.get("worker_admission")
+        held = getattr(request, "admission", None)
+        if admission is None or request.serial_cancel.is_set():
+            if held is not None:
+                held.retire("cancelled", "queued")
+            return "run"
+        if self._serial_text_apc(request) is None:
+            step = self._admit_outside_pool(request, None, cancelled)
+            return "run" if step == "admit" else step
+        if held is not None and self._stop:
+            request.fail(RuntimeError(_WORKER_STOPPED))
+            held.retire("failed", "stopped")
+            return "end"
+        if held is not None and held.version == admission.version:
+            held.heartbeat(request.rqueue)
+            return "wait"
+        pool = admission.pool
+        worst = pool.floor_bytes + pool.load_workspace_bytes
+        worst += _apc_admission.media_bytes(self.model, request.raw_inputs)
+        if admission.serial_may_start(worst):
+            return "run"
+        if held is None:
+            held = request.admission = _Admitted(pool, self._request_log_id(request))
+        held.version = admission.version
+        held.heartbeat(request.rqueue)
+        return "wait"
+
+    def _end_inline(self, request) -> None:
+        """Release an inline request's charge once it has run to its end."""
+        held = getattr(request, "admission", None)
+        admission = self.__dict__.get("worker_admission")
+        if admission is None or held is None or held.charge is None:
+            return
+        if held.charge.key is None:
+            admission.release(held.charge)
+            cancel = getattr(request, "serial_cancel", None)
+            ended = (
+                ("cancelled", None) if cancel and cancel.is_set() else ("done", None)
+            )
+            held.retire(*getattr(held, "ended", ended))
+
+    def _settle_admission(self, suspended) -> None:
+        """Release the charges of rows that left their batch; open each running
+        row's decode window; a paused row waits for its resume, admitted like
+        new work; a paused row disposed of ends."""
+        admission = self.__dict__.get("worker_admission")
+        if admission is None:
+            return
+        for charge in admission.settle():
+            held, info = charge.owner, charge.info or {}
+            session = info.get("rqueue")
+            if isinstance(session, InferenceSession) and session in suspended:
+                admission.paused[session] = held
+                held.windows.begin("admission")
+            elif held is not None:
+                held.retire(info.get("outcome", "failed"), info.get("reason"))
+        for charge in admission.charges:
+            held = charge.owner
+            started = (charge.info or {}).get("decode_started_at") is not None
+            if held is not None and started and held.windows.current_kind == "prefill":
+                held.windows.begin("decode")
+        for session, held in list(admission.paused.items()):
+            if session not in suspended:
+                del admission.paused[session]
+                if held.charge not in admission.charges:
+                    held.retire("failed", "disposed")
 
     def _new_batch(self, args):
         engine = BatchGenerator(
@@ -3828,6 +4027,11 @@ class ResponseGenerator:
             thinking_budget_criteria = request.thinking_budget_criteria
             # Cancellation IDs must be unique across compatible batch groups.
             batch_gen.uid_count = getattr(self, "_next_request_uid", 0)
+            admitted = getattr(
+                request, "admission", None
+            )  # Fork (M87 s2): reserved uid
+            if admitted is not None and admitted.uid is not None:
+                batch_gen.uid_count = admitted.uid
             session = getattr(request, "session", None)
             (uid,) = batch_gen.insert(
                 [input_ids.squeeze(0).tolist()],
@@ -3842,7 +4046,11 @@ class ResponseGenerator:
             # Fork (C485): known to the request loop from here on, so that no later
             # failure can leave a row that nobody removes.
             info = active[uid] = {"rqueue": session or rqueue, **log_state}
-            self._next_request_uid = batch_gen.uid_count
+            self._next_request_uid = max(
+                getattr(self, "_next_request_uid", 0), batch_gen.uid_count
+            )
+            if admitted is not None and admitted.charge is not None:
+                admitted.charge.bind(uid, info)  # Fork (M87 s2): held while it runs
         except Exception as e:
             scheduler = getattr(self, "distributed_schedule", None)
             if scheduler is not None:
@@ -3850,13 +4058,14 @@ class ResponseGenerator:
             request.fail(e)
             return batch_gen
 
-        rqueue.put(
-            GenerationContext(
-                uid=uid,
-                prompt_tokens=prompt_tokens,
-                backend=BACKEND_CONTINUOUS_BATCHING,
+        if admitted is None or admitted.uid is None:  # Fork (M87 s2): else sent
+            rqueue.put(
+                GenerationContext(
+                    uid=uid,
+                    prompt_tokens=prompt_tokens,
+                    backend=BACKEND_CONTINUOUS_BATCHING,
+                )
             )
-        )
         info |= {
             "streamer": _ServerTokenStreamer(
                 self.tokenizer,
@@ -3994,6 +4203,10 @@ class ResponseGenerator:
                         break
                     active.pop(uid, None)
 
+        # Fork (M87 s2, scope 7): a paused row's charge ends; resuming is admitted.
+        admission = self.__dict__.get("worker_admission") if decisions is None else None
+        if admission is not None:
+            self._settle_admission(suspended)
         budget = get_continuation_cache_bytes()  # Fork (C485)
         sizes = {
             session: self._checkpoint_bytes(state[1], state[3])
@@ -4033,6 +4246,20 @@ class ResponseGenerator:
                     args = GenerationArguments(**dict(zip(_BATCH_SETTINGS, key)))
                     engine = self._new_batch(args)
                     groups[key] = (engine, active)
+                held = None if admission is None else admission.paused.get(session)
+                if held is not None:
+                    # Fork (M87 s2, scope 7): like new work, never past a waiter.
+                    if self.__dict__.get("_admission_waiting"):
+                        continue
+                    charge = admission.charge_for(
+                        prompt_tokens=held.charge.width, max_tokens=0, key=key
+                    )
+                    charge.owner = held
+                    decision = admission.decide(charge, held.windows)
+                    if decision == "wait":
+                        continue
+                    if decision == "refuse":
+                        raise ValueError(str(_apc.APCColdCapacityUnavailable()))
                 manager = getattr(engine, "apc_manager", None)
                 if manager is not None and decisions is None:
                     # Concatenation can allocate the entire merged cache before
@@ -4053,6 +4280,12 @@ class ResponseGenerator:
                     raise
                 session.distributed_state = "running"
                 active[uid] = info
+                if held is not None:  # Fork (M87 s2): held while it runs again
+                    charge.bind(uid, info)
+                    held.charge = charge
+                    del admission.paused[session]
+                    decoding = info.get("decode_started_at") is not None
+                    held.windows.begin("decode" if decoding else "prefill")
             except Exception as error:
                 session.dispose(str(error))
                 session.distributed_state = "disposed"
@@ -4110,8 +4343,13 @@ class ResponseGenerator:
         # Fork (M87 s1): the eligible serial path runs the slot pool; its
         # after-load feasibility refusal fails the load.
         self.serial_pool = self._build_serial_pool()
+        self.worker_admission = None
         if self.serial_pool is not None:
             self._serial_prefix_state = None
+            # Fork (M87 s2, scope 7): the limit covers the worker's other requests.
+            self.worker_admission = _apc_admission.WorkerAdmission(
+                self.serial_pool, self.model
+            )
         self.serial_before_user = False
         if "MLX_VLM_SERIAL_TEXT_APC_BEFORE_USER" in os.environ:
             self.serial_before_user = self._serial_before_user_configured()
@@ -4173,6 +4411,8 @@ class ResponseGenerator:
             scheduler.fail_pending(error)
         for request in admitting:
             request.fail(error)
+            if getattr(request, "admission", None) is not None:  # Fork (M87 s2)
+                request.admission.retire("failed", "stopped")
         for _, active in groups.values():
             for info in active.values():
                 output = info["rqueue"]
@@ -4188,6 +4428,15 @@ class ResponseGenerator:
                 logger.exception("Error discarding a suspended batch")
         for engine, _ in groups.values():
             _close_batch(engine)
+        admission = self.__dict__.get("worker_admission")  # Fork (M87 s2)
+        if admission is not None:
+            for charge in list(admission.charges):
+                admission.release(charge)
+                if charge.owner is not None:
+                    charge.owner.retire("failed", "stopped")
+            for held in admission.paused.values():
+                held.retire("failed", "stopped")
+            admission.paused.clear()
 
     def _fail_group(self, groups, key, error, *, drop=False):
         """Report ``error`` to one group's requests and drop its rows.
@@ -4218,6 +4467,9 @@ class ResponseGenerator:
         # the inline cache route.
         max_num_seqs = get_max_num_seqs()
         self._requests_ready = True  # Fork: ordinary request-loop setup completed.
+        admission = self.__dict__.get("worker_admission")  # Fork (M87 s2, scope 7)
+        if admission is not None:
+            admission.groups = groups
         while not (
             self._stop
             and not any(group for _, group in groups.values())
@@ -4274,6 +4526,7 @@ class ResponseGenerator:
                     except Exception as error:
                         failed = True
                         self._fail_group(groups, key, error)
+                self._settle_admission(suspended)  # Fork (M87 s2): ended rows
 
                 # Fork (C485): a finished batch still holds its last prompt cache.
                 # Release it before the next prompt needs the memory.
@@ -4284,8 +4537,10 @@ class ResponseGenerator:
                         _close_batch(engine)
                         del groups[key]
 
+                self._admission_waiting = False  # Fork (M87 s2)
                 while admitting:
                     request = admitting[0]
+                    held = False  # Fork (M87 s2): the head waits; nothing passes it
                     try:
                         rqueue = request.rqueue
                         raw_inputs = request.raw_inputs
@@ -4299,7 +4554,16 @@ class ResponseGenerator:
                             or int(args.max_tokens) > 0
                             or request.serial_cancel.is_set()
                         ):
-                            self._process_serial_request(request)
+                            # Fork (M87 s2, scope 7): admitted under the limit.
+                            step = self._serial_turn(request, cancelled)
+                            if step == "wait":
+                                held = self._admission_waiting = True
+                                break
+                            try:
+                                if step != "end":
+                                    self._process_serial_request(request)
+                            finally:
+                                self._end_inline(request)
                             continue
                         if (
                             prompt_cache_state is None
@@ -4318,6 +4582,8 @@ class ResponseGenerator:
                                     )
                                 )
                             sink = getattr(request, "session", None) or rqueue
+                            # Fork (M87 s2): a batch request's line is printed only.
+                            zero_report = self._serial_zero_budget_report(request)
                             sink.put(
                                 StreamingToken(
                                     text="",
@@ -4329,11 +4595,7 @@ class ResponseGenerator:
                                     token_count=0,
                                     emitted_at=time.perf_counter(),
                                     # Fork (M87 s1): the pool's report, nothing converted.
-                                    apc_memory=(
-                                        self._serial_zero_budget_report(request)
-                                        if serial
-                                        else None
-                                    ),
+                                    apc_memory=zero_report if serial else None,
                                 )
                             )
                             sink.put(None)
@@ -4342,6 +4604,22 @@ class ResponseGenerator:
                         # A continuation is never served by the inline cache route.
                         session = getattr(request, "session", None)
                         cached = prompt_cache_state is not None and session is None
+                        if admission is not None:
+                            # Fork (M87 s2, scope 7): charged before its first model
+                            # work; it waits while running rows hold the room.
+                            key = None
+                            if not cached:
+                                key = (
+                                    self._ordinary_key(request)
+                                    if session is None
+                                    else self._batch_key(request)
+                                )
+                            step = self._admit_outside_pool(request, key, cancelled)
+                            if step == "wait":
+                                held = self._admission_waiting = True
+                                break
+                            if step == "end":
+                                continue
                         # Fork: decide the path label BEFORE logging it. Upstream
                         # passes the "continuous_batching" literal here because
                         # upstream has only one path out of this loop; the fork's
@@ -4379,6 +4657,7 @@ class ResponseGenerator:
                                 restore = getattr(self.model, "set_modality", None)
                                 if request.audio and restore is not None:
                                     restore(has_image=True)
+                                self._end_inline(request)  # Fork (M87 s2)
                             continue
 
                         key = (
@@ -4392,11 +4671,15 @@ class ResponseGenerator:
                         failed = True
                         logger.exception("Error starting a request")
                         request.fail(error)
+                        admitted = getattr(request, "admission", None)  # Fork (M87 s2)
+                        if admitted is not None and admitted.charge is None:
+                            admitted.retire("failed", type(error).__name__)
                     except BaseException as error:
                         request.fail(error)
                         raise
                     finally:
-                        admitting.popleft()
+                        if not held:
+                            admitting.popleft()
 
                 # Ordinary batches first: a continuation's prompt never delays them.
                 for key, (engine, group) in sorted(
@@ -4420,6 +4703,7 @@ class ResponseGenerator:
                         self._fail_group(groups, key, error)
                     finally:
                         engine.peers = ()  # Never keep a finished batch alive.
+                self._settle_admission(suspended)  # Fork (M87 s2): ended rows
 
             except Exception as e:
                 # Requests still in ``admitting`` are tried on the next pass.
@@ -4844,6 +5128,7 @@ class ResponseGenerator:
 
             if r.finish_reason is not None:
                 rqueue.put(None)
+                info["outcome"] = "done"  # Fork (M87 s2): its charge ends done
                 del active[r.uid]
 
     def _stream_text(self, info: dict, token: int, finish_reason: Optional[str]) -> str:

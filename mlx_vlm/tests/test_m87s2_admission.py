@@ -1,0 +1,934 @@
+"""M87 stage 2, scope 7: the memory limit covers every request of the worker.
+
+Three layers, each the cheapest that can show its behaviour:
+
+* the ledger (``WorkerAdmission``) over the synthetic records of
+  ``test_m87s2_records``;
+* the worker loop (``ResponseGenerator._run``) with a fake batch engine whose
+  rows each hold ``ROW`` real bytes, a scripted resident reader (weights +
+  records + rows + paused checkpoints) and a fake serial route that asks the
+  pool for one floor;
+* the tiny real CPU Qwen 3.5 worker behind the HTTP app (the capacity error's
+  mapping, the memory line, the charge against the measured peak), and the tiny
+  vision tower (its bound against the allocator's peak).
+"""
+
+import asyncio
+import importlib
+import json
+import time
+from queue import Queue
+from threading import Event
+from types import SimpleNamespace as NS
+
+import httpx
+import mlx.core as mx
+import pytest
+
+from mlx_vlm import apc
+from mlx_vlm import apc_admission as admission
+from mlx_vlm import apc_serial as serial
+from mlx_vlm.server import generation, sessions
+from mlx_vlm.server.generation import GenerationArguments as Args
+from mlx_vlm.server.generation import GenerationContext, KeepAlive
+from mlx_vlm.tests.test_m87s2_records import SYS, _chat, _pool, _turn, _user
+from mlx_vlm.tests.test_server import _Detokenizer, _generator
+
+
+@pytest.fixture(autouse=True)
+def _cpu(monkeypatch):
+    before = mx.set_cache_limit(1 << 62)
+    mx.set_cache_limit(before)
+    device = mx.default_device()  # the tiny worker's loader sets the CPU
+    monkeypatch.setattr(mx.metal, "is_available", lambda: False)
+    monkeypatch.setattr(apc, "_free_ram_bytes", lambda: 1 << 40)
+    yield
+    mx.set_default_device(device)
+    mx.set_cache_limit(before)
+
+
+def _idle_chats(pool, names):
+    for i, name in enumerate(names):
+        _turn(pool, SYS + _user(8, 300 + 20 * i), chat=name)
+
+
+def _state(pool):
+    return [(r.chat_id, r.hot, r.nbytes(), id(r.layers)) for r in pool.records]
+
+
+# ===========================================================================
+# The ledger
+# ===========================================================================
+
+
+class _Group:
+    """A batch group's engine as ``engine_bytes`` reads it."""
+
+    def __init__(self, *arrays):
+        self.kv = list(arrays)
+
+    @property
+    def _generation_batch(self):
+        return NS(prompt_cache=self.kv)
+
+
+def _ledger(names=("a", "b", "c"), *, paused=0):
+    """A pool with idle chats, its reader counting the ledger's groups and
+    ``paused`` checkpoint bytes, and its admission."""
+    pool = _pool(max_hot=3)
+    _idle_chats(pool, names)
+    ledger = admission.WorkerAdmission(pool, NS(config=None))
+    extra = {"paused": paused}
+    pool.reader = lambda: (
+        sum(r.nbytes() for r in pool.records)
+        + sum(admission.engine_bytes(g) for g, _ in ledger.groups.values())
+        + extra["paused"]
+    )
+    return pool, ledger, extra
+
+
+def test_a_batch_request_with_a_full_pool_fits_waits_or_is_refused():
+    """Criterion 1: it fits after the LRU chat gives way; it waits while a
+    running row holds the room its end would give; with paused state the
+    only holder it is refused, and nothing is dropped or compacted for it."""
+    pool, ledger, _ = _ledger()
+    charge = ledger.charge_for(prompt_tokens=8, max_tokens=8, key="k")
+    assert charge.nbytes == admission.ROW_TRANSIENT * pool.floor_bytes
+    pool.limit_bytes = pool.resident() + charge.nbytes - 1  # one byte short
+    windows = serial.MemoryWindows("cmpl-1")
+    assert ledger.decide(charge, windows) == "admit"
+    assert not _chat(pool, "a").hot and _chat(pool, "b").hot  # LRU first
+    assert [loss["chat_id"] for loss in windows.losses] in ([], ["a"])
+
+    # A second row while a running one holds its whole charge and nothing is
+    # left to give way: it waits (its end would make the room), and the pool
+    # is not touched for it.
+    pool, ledger, _ = _ledger(("a",))
+    first = ledger.charge_for(prompt_tokens=8, max_tokens=8, key="k")
+    pool.limit_bytes = 1 << 40
+    assert ledger.decide(first, None) == "admit"
+    pool._compacted(_chat(pool, "a"), release=True)
+    pool.limit_bytes = pool.resident() + first.nbytes + first.nbytes // 2
+    before = _state(pool)
+    second = ledger.charge_for(prompt_tokens=8, max_tokens=8, key="k")
+    assert ledger.decide(second, None) == "wait"
+    assert _state(pool) == before and second not in ledger.charges
+
+    # Paused continuations hold all of it: even an empty pool cannot fit.
+    pool, ledger, extra = _ledger(("a",), paused=0)
+    pool._compacted(_chat(pool, "a"), release=True)
+    charge = ledger.charge_for(prompt_tokens=8, max_tokens=8, key="k")
+    extra["paused"] = 4 * charge.nbytes
+    pool.limit_bytes = pool.resident() + charge.nbytes // 2
+    assert _chat(pool, "a").nbytes() < charge.nbytes // 2  # its drop is not enough
+    before, log = _state(pool), list(pool.log)
+    assert ledger.decide(charge, serial.MemoryWindows("cmpl-2")) == "refuse"
+    assert _state(pool) == before and pool.log == log and not ledger.charges
+
+
+def test_the_serial_checks_count_what_running_rows_can_still_add():
+    """``fits`` and ``make_room`` count each group's charges less what its
+    engine holds; a row wider than the floor widens the rows beside it, and
+    that is charged to it; a row that ended gives all of its charge back."""
+    pool, ledger, _ = _ledger(())
+    first = ledger.charge_for(prompt_tokens=8, max_tokens=8, key="k")
+    pool.limit_bytes = 1 << 40
+    assert ledger.decide(first, None) == "admit"
+    assert pool.pending() == first.nbytes  # nothing allocated yet
+    assert pool._saved_cache_limit is not None  # the reserve is in force
+    row = mx.zeros((pool.floor_bytes // 4,), mx.float32)
+    ledger.groups["k"] = (_Group(row), {7: (info := {})})
+    first.bind(7, info)
+    assert pool.pending() == first.nbytes - row.nbytes
+    assert not pool.fits(pool.limit_bytes - pool.resident() - row.nbytes + 1)
+    # A row twice the capacity: its rows and the widening of the first.
+    pool.workspace = NS(capacity=256, load_bytes=lambda: 0)
+    pool.prefill_workspace = pool.step_workspace = lambda *a, **k: 0
+    wide = ledger.charge_for(prompt_tokens=8, max_tokens=504, key="k")
+    widen = ledger.row_bytes(512) - ledger.row_bytes(16)
+    assert wide.nbytes == admission.ROW_TRANSIENT * (2 * pool.floor_bytes + widen)
+    # The row ends: the charge goes, the cache limit is restored.
+    ledger.groups["k"][1].clear()
+    assert ledger.settle() == [first]
+    assert pool.pending() == 0 and pool._saved_cache_limit is None
+
+
+def test_the_running_record_and_its_restore_source_are_never_dropped():
+    """A batch request is admitted between serial requests, but if one is
+    routed (its lease held) the pool keeps its record and its source."""
+    from mlx_vlm.tests.test_m87s2_records import _select
+
+    pool, ledger, _ = _ledger(("a", "b"))
+    source = _chat(pool, "a")
+    _select(pool, SYS + _user(8, 300) + [1, 2], chat="a")  # continues a
+    assert pool.lease is not None
+    charge = ledger.charge_for(prompt_tokens=8, max_tokens=8, key="k")
+    pool.limit_bytes = charge.nbytes + 1  # needs every record gone
+    ledger.decide(charge, None)
+    assert source in pool.records and source.layers is not None
+    pool.end_request(False)
+
+
+def test_a_reset_for_one_request_never_hides_a_peak_from_another(monkeypatch):
+    """The scheme: one MLX peak counter, reset at every edge of every
+    request; each edge folds the peak it resets into every window open at
+    the time, so a window's peak is at least the highest peak any edge read
+    while it was open."""
+    raw = iter([0, 0, 900, 50, 0, 0])
+    monkeypatch.setattr(serial, "reset_window_peak", lambda: next(raw))
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 10)
+    a, b = serial.MemoryWindows("a"), serial.MemoryWindows("b")
+    a.begin("decode")  # 0
+    b.begin("admission")  # 0
+    b.begin("prefill")  # 900: b's work (or a's) peaked; the counter is reset
+    a.begin("retire")  # 50: a's own edge sees only what came after the reset
+    b.close()
+    a.close()
+    assert a.windows[0].peak == 900  # folded in at b's edge
+    assert b.windows[0].peak == 900 and b.windows[1].peak == 50
+    assert not serial._OPEN_WINDOWS
+
+
+# ===========================================================================
+# The worker loop
+# ===========================================================================
+
+
+class _Rows:
+    """A batch engine whose rows each hold ``ROW`` real bytes."""
+
+    unprocessed_prompts = ()
+    has_pending_prompts = False
+    _prompt_batch = None
+
+    def __init__(self, host):
+        self.host, self.uid_count = host, 0
+        self.active, self.kv, self.closed, self.peers = {}, {}, False, ()
+
+    @property
+    def has_work(self):
+        return bool(self.active)
+
+    @property
+    def _generation_batch(self):
+        return NS(prompt_cache=list(self.kv.values()))
+
+    def insert(self, prompts, max_tokens=None, **kwargs):
+        uid, self.uid_count = self.uid_count, self.uid_count + 1
+        self.active[uid] = [0, int(max_tokens), prompts[0][0]]
+        self.kv[uid] = mx.zeros((self.host.row // 4,), mx.float32)
+        mx.eval(self.kv[uid])
+        return (uid,)
+
+    def remove(self, uid):
+        self.kv.pop(uid, None)
+        return self.active.pop(uid, None) is not None
+
+    def decode_step(self):
+        for hook in list(self.host.hooks):
+            hook(self)
+        self.host.sample()
+        out = []
+        for uid in sorted(self.active):
+            row = self.active[uid]
+            row[0] += 1
+            done = row[0] >= min(row[1], self.host.steps.get(row[2], row[1]))
+            reason = "length" if done else None
+            out.append(NS(uid=uid, token=1, token_logprob=0.0, finish_reason=reason))
+            if done:
+                self.remove(uid)
+        return out
+
+    def prefill_step(self):
+        return []
+
+    def suspend(self, uid):
+        checkpoint = NS(prompt_cache=[self.kv.pop(uid)], uid=uid)
+        checkpoint.row = self.active.pop(uid)
+        self.host.parked.append(checkpoint)
+        return checkpoint
+
+    def resume(self, checkpoint):
+        self.host.parked.remove(checkpoint)
+        self.active[checkpoint.uid] = checkpoint.row
+        self.kv[checkpoint.uid] = checkpoint.prompt_cache[0]
+
+    def close(self):
+        self.closed = True
+
+
+class _Host:
+    """A worker under the serial policy: the pool, its scripted reader, the
+    fake engines, a fake serial route, and the requests' outcomes."""
+
+    def __init__(self, monkeypatch, chats=("a", "b", "c")):
+        self.pool = _pool(max_hot=3)
+        _idle_chats(self.pool, chats)
+        self.row = self.pool.floor_bytes
+        self.charge = admission.ROW_TRANSIENT * self.row
+        self.base = 1 << 20
+        self.engines, self.parked, self.hooks = [], [], []
+        self.steps, self.log, self.over = {}, [], []
+        self.serial_need = {}
+        self._ledger = None
+        self.pool.reader = self.resident
+
+        def build(*args, **kwargs):
+            self.engines.append(_Rows(self))
+            return self.engines[-1]
+
+        build.discard = lambda checkpoint: (
+            self.parked.remove(checkpoint) if checkpoint in self.parked else None
+        )
+        monkeypatch.setattr(generation, "BatchGenerator", build)
+        monkeypatch.setattr(
+            generation, "make_streaming_detokenizer", lambda _: _Detokenizer()
+        )
+        gen = self.gen = _generator()
+        gen.apc_manager = self.pool.manager
+
+        def initialize():
+            gen.model = NS(language_model=object(), config=None)
+            gen.processor, gen.config, gen.tokenizer = NS(), NS(), NS()
+
+        gen._initialize_model = initialize
+        gen._build_serial_pool = lambda: self.pool
+        gen.serial_prefix_policy = lambda: True
+        gen._serial_text_apc = lambda request=None: self.pool.manager
+        gen._gpu_embed = lambda raw, images=None, apc_semantic_hash=None: (
+            mx.array([[raw["request_id"]]], dtype=mx.int32),
+            {},
+        )
+        gen._process_serial_request = self.serial
+
+    def resident(self):
+        rows = sum(admission.engine_bytes(e) for e in self.engines if not e.closed)
+        parked = sum(int(c.prompt_cache[0].nbytes) for c in self.parked)
+        return self.base + sum(r.nbytes() for r in self.pool.records) + rows + parked
+
+    def limit(self, nbytes):
+        self.pool.limit_bytes = int(self.base + nbytes)
+
+    def sample(self):
+        resident = self.resident() + self.pool.reserve_bytes
+        if resident > self.pool.limit_bytes:
+            self.over.append(resident - self.pool.limit_bytes)
+
+    @property
+    def ledger(self):
+        # Kept after the worker's teardown pops it.
+        self._ledger = self.gen.__dict__.get("worker_admission") or self._ledger
+        return self._ledger
+
+    def serial(self, request):
+        """The serial route as the pool sees it: one floor for the request."""
+        pool, rid = self.pool, request.request_id
+        windows = serial.MemoryWindows(rid)
+        pool.begin_request(windows)
+        try:
+            running = len(self.ledger.charges)
+            fits = pool.make_room(self.serial_need.get(rid, self.row))
+            self.log.append(("serial", rid, pool.pending(), running, fits))
+            script = self.serial_need.get(("script", rid))
+            if script is not None:
+                script(pool)
+            request.rqueue.put(
+                NS(text="x") if fits else apc.APCColdCapacityUnavailable()
+            )
+            request.rqueue.put(None)
+        finally:
+            pool.finish_request()
+
+    def batch(self, rid, *, tokens=3, session=None, prompt=1):
+        queue = Queue()
+        self.gen.requests.put(
+            generation.QueuedGenerationRequest(
+                rqueue=queue,
+                raw_inputs={"request_id": rid},
+                prompt_tokens=prompt,
+                args=Args(max_tokens=tokens),
+                session=session,
+                request_id=f"cmpl-{rid}",
+            )
+        )
+        return queue
+
+    def chat(self, rid, *, tokens=3):
+        queue = Queue()
+        self.gen.requests.put(
+            generation.QueuedGenerationRequest(
+                rqueue=queue,
+                raw_inputs={"request_id": rid},
+                prompt_tokens=4,
+                args=Args(max_tokens=tokens),
+                request_id=f"chatcmpl-{rid}",
+                serial_cancel=Event(),
+            )
+        )
+        return queue
+
+
+@pytest.fixture
+def host(monkeypatch):
+    return _Host(monkeypatch)
+
+
+class _Running:
+    def __init__(self, host):
+        self.host = host
+
+    def __enter__(self):
+        from threading import Thread
+
+        self.thread = Thread(target=self.host.gen._run, daemon=True)
+        self.thread.start()
+        assert self.host.gen._ready.wait(5)
+        assert self.host.ledger is not None
+        return self
+
+    def __exit__(self, *exc):
+        gen = self.host.gen
+        gen._stop = True
+        gen.requests.put(None)
+        self.thread.join(timeout=5)
+        assert not self.thread.is_alive()
+
+
+def drain(queue, *, timeout=5):
+    """(tokens, error, keep-alives, context uid) of one finished request."""
+    tokens, error, beats, uid = 0, None, 0, None
+    while (item := queue.get(timeout=timeout)) is not None:
+        if isinstance(item, BaseException):
+            error = item
+        elif isinstance(item, KeepAlive):
+            beats += 1
+        elif isinstance(item, GenerationContext):
+            uid = item.uid
+        else:
+            tokens += 1
+    return tokens, error, beats, uid
+
+
+def _memory_lines(text):
+    lines = {}
+    for line in text.splitlines():
+        if line.startswith("SABLE_APC request=") and " memory " in line:
+            rid = line.split()[1].split("=", 1)[1]
+            lines[rid] = json.loads(line.split(" memory ", 1)[1])
+    return lines
+
+
+def _when(predicate, timeout=5):
+    end = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < end, "timed out"
+        time.sleep(0.002)
+
+
+def test_the_success_trace(host, capsys):
+    """Three idle chats close to the limit; a completions request is charged
+    the most it can add before its first model work; the LRU chat gives way
+    (compacted, in scope 4's order); the row runs inside the limit; a chat
+    request arriving meanwhile is admitted against what the row can still
+    add; when the row ends its charge is gone."""
+    saving = host.pool.floor_bytes - host.pool._compact_plan(_chat(host.pool, "a"))[0]
+    host.limit(sum(r.nbytes() for r in host.pool.records) + host.charge - saving // 2)
+    host.steps[1] = 4
+    chats = []
+
+    def arrive(engine):
+        if not chats and engine.active and engine.active[0][0] == 1:
+            chats.append(host.chat(2))  # read on the loop's next pass
+
+    host.hooks.append(arrive)
+    with _Running(host):
+        completions = host.batch(1, tokens=50)
+        assert drain(completions)[:2] == (4, None)  # ends early: its rest goes
+        assert drain(chats[0])[:2] == (1, None)
+        assert not _chat(host.pool, "a").hot  # the LRU chat was compacted for it
+        assert [r.chat_id for r in host.pool.records] == ["a", "b", "c"]
+    assert not host.over  # inside the limit at every step
+    (entry,) = host.log
+    # Admitted while the row ran, against its rest (charge - what it holds).
+    assert entry == ("serial", "chatcmpl-2", host.charge - host.row, 1, True)
+    assert not host.ledger.charges and host.pool.pending() == 0
+    line = _memory_lines(capsys.readouterr().err)["cmpl-1"]
+    kinds = [w["kind"] for w in line["windows"]]
+    # The compaction made for it is its own window, inside its admission.
+    assert kinds == ["admission", "compact", "admission", "prefill", "decode", "retire"]
+    assert [w["ordinal"] for w in line["windows"]] == list(range(len(kinds)))
+    assert {"records", "kv_backings", "losses"} <= set(line)
+
+
+def test_the_failure_trace(host, capsys):
+    """Paused continuations hold so much that the request cannot fit even
+    with an empty pool: it gets stage 1's capacity error at once, nothing is
+    compacted or dropped for it, the thread goes on with the next request,
+    and the paused row is untouched (and goes on later)."""
+    for name in ("b", "c"):
+        host.pool._drop(_chat(host.pool, name), "evicted")
+    session = sessions.InferenceSession()
+    host.steps[1] = 6
+    host.hooks.append(
+        lambda engine: (
+            session.pause(session.lease) if engine.active.get(0, [0])[0] == 2 else None
+        )
+    )
+    host.limit(1 << 30)
+    with _Running(host):
+        host.batch(1, tokens=6, session=session)
+        _when(lambda: host.parked)
+        held = host.parked[0].prompt_cache[0]
+        # The idle chat and the paused row are resident; a charge cannot fit
+        # beside the paused row even with the chat gone.
+        host.limit(host.resident() - host.base + host.charge // 4)
+        assert host.charge > host.charge // 4 + _chat(host.pool, "a").nbytes()
+        before, log = _state(host.pool), list(host.pool.log)
+        refused = host.batch(2, tokens=3)
+        tokens, error, _, _ = drain(refused)
+        assert tokens == 0 and isinstance(error, apc.APCColdCapacityUnavailable)
+        assert _state(host.pool) == before and host.pool.log == log
+        host.serial_need["chatcmpl-3"] = 0
+        assert drain(host.chat(3))[:2] == (1, None)  # the thread goes on
+        assert host.parked and host.parked[0].prompt_cache[0] is held
+        assert session.error is None
+        host.limit(1 << 30)
+        lease = session.claim()
+        assert len(list(session.reader(2, lease, timeout=5))) == 4
+    line = _memory_lines(capsys.readouterr().err)["cmpl-2"]
+    assert line["windows"][-1]["outcome"] == "refused"
+    assert [w["kind"] for w in line["windows"]] == ["admission"]
+
+
+def test_two_batch_requests_together_the_second_against_the_firsts_rest(host):
+    """Admitted in one pass: the first is inserted, the second is charged
+    against the first's rest (what its row has not allocated) and waits; the
+    first's early end gives its rest back and the second goes on."""
+    for record in list(host.pool.records):
+        host.pool._drop(record, "evicted")
+    host.limit(host.row + host.charge + host.charge // 4)  # < row + rest + charge
+    host.steps[1] = 2
+    decisions = []
+    decide = admission.WorkerAdmission.decide
+
+    def spy(self, charge, windows=None):
+        rest = self.outstanding()
+        decisions.append((decide(self, charge, windows), rest))
+        return decisions[-1][0]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(admission.WorkerAdmission, "decide", spy)
+        first = host.batch(1, tokens=40)
+        second = host.batch(2, tokens=3)
+        with _Running(host):
+            assert drain(first)[:2] == (2, None)
+            assert drain(second)[:2] == (3, None)
+    assert decisions[0] == ("admit", 0)
+    assert decisions[1] == ("wait", host.charge - host.row)
+    assert decisions[-1][0] == "admit" and not host.over
+
+
+@pytest.mark.parametrize("end", ["cancelled", "start_failed", "engine_failed"])
+def test_a_row_that_ends_otherwise_gives_its_charge_back(host, end, capsys):
+    """Cancelled, failed at its start, or its engine failed: the charge is
+    released and a request waiting for it is served (an engine failure while
+    something waits)."""
+    for record in list(host.pool.records):
+        host.pool._drop(record, "evicted")
+    host.limit(host.charge + host.charge // 2)
+    host.steps[1] = 50
+    host.hooks.append(lambda engine: time.sleep(0.002))
+
+    if end == "start_failed":
+        embed = host.gen._gpu_embed
+
+        def failing(raw, images=None, apc_semantic_hash=None):
+            if raw["request_id"] == 1:
+                raise RuntimeError("cannot start")
+            return embed(raw, images, apc_semantic_hash)
+
+        host.gen._gpu_embed = failing
+    if end == "engine_failed":
+
+        def fail(engine):
+            if engine.active.get(0, [0])[0] == 2:
+                raise RuntimeError("engine failed")
+
+        host.hooks.append(fail)
+    with _Running(host):
+        first = host.batch(1, tokens=50)
+        waiter = host.batch(2, tokens=3)
+        if end == "cancelled":
+            _when(lambda: host.engines and host.engines[0].active)
+            host.gen._cancel(0)
+        tokens, error, _, _ = drain(first)
+        assert drain(waiter)[:2] == (3, None)
+    if end == "cancelled":
+        assert error is None and tokens < 50
+    else:
+        assert error is not None
+    assert not host.ledger.charges and host.pool.pending() == 0
+    outcome = _memory_lines(capsys.readouterr().err)["cmpl-1"]["windows"][-1]
+    assert outcome["outcome"] == ("cancelled" if end == "cancelled" else "failed")
+
+
+def test_a_serial_request_waits_for_a_running_row_and_gets_its_turn(host):
+    """A chat request that cannot fit beside a running row's charge, even
+    with every chat compacted or dropped, but will fit once the row ends,
+    waits (its stream kept alive) and is not refused; arrival order holds,
+    so a batch request behind it waits for it."""
+    for record in list(host.pool.records):
+        host.pool._drop(record, "evicted")
+    host.limit(host.charge + host.row // 2)
+    host.steps[1] = 12
+    order = []
+    host.hooks.append(lambda engine: time.sleep(0.02))
+    batch_start = host.gen._start_batch_request
+
+    def started(request, *args, **kwargs):
+        order.append(request.request_id)
+        return batch_start(request, *args, **kwargs)
+
+    host.gen._start_batch_request = started
+    serial_route = host.serial
+    host.gen._process_serial_request = lambda request: (
+        order.append(request.request_id),
+        serial_route(request),
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(generation, "CACHED_PATH_HEARTBEAT_INTERVAL_SECS", 0.05)
+        with _Running(host):
+            first = host.batch(1, tokens=12)
+            _when(lambda: host.engines and host.engines[0].active)
+            chat = host.chat(2)
+            behind = host.batch(3, tokens=2)
+            assert drain(first)[:2] == (12, None)
+            tokens, error, beats, _ = drain(chat)
+            assert (tokens, error) == (1, None) and beats >= 1
+            assert drain(behind)[:2] == (2, None)
+    assert order == ["cmpl-1", "chatcmpl-2", "cmpl-3"]
+    assert host.log[0][3] == 0  # it ran once the row had ended
+
+
+def test_a_waiter_is_not_passed_by_a_stream_of_small_serial_requests(host):
+    """A batch request waits for a running row; small serial requests that
+    arrive after it run after it, and one that arrived before it ran first."""
+    for record in list(host.pool.records):
+        host.pool._drop(record, "evicted")
+    host.limit(host.charge + host.charge // 2)
+    host.steps[1] = 6
+    host.hooks.append(lambda engine: time.sleep(0.01))
+    order = []
+    serial_route = host.serial
+
+    def route(request):
+        order.append(request.request_id)
+        host.serial_need[request.request_id] = 0
+        serial_route(request)
+
+    host.gen._process_serial_request = route
+    batch_start = host.gen._start_batch_request
+    host.gen._start_batch_request = lambda request, *a, **kw: (
+        order.append(request.request_id),
+        batch_start(request, *a, **kw),
+    )[1]
+    with _Running(host):
+        first = host.batch(1, tokens=6)
+        _when(lambda: host.engines and host.engines[0].active)
+        before = host.chat(10)
+        waiter = host.batch(2, tokens=2)
+        smalls = [host.chat(11 + i) for i in range(5)]
+        for queue in (first, before, waiter, *smalls):
+            assert drain(queue)[1] is None
+    assert order.index("chatcmpl-10") < order.index("cmpl-2")
+    assert all(
+        order.index(f"chatcmpl-{11 + i}") > order.index("cmpl-2") for i in range(5)
+    )
+
+
+def test_a_cancelled_waiter_goes_at_once_and_unload_ends_a_waiter(host, capsys):
+    """A waiting batch request has its context (so its client can cancel it):
+    cancelled, it ends at once without running; at unload a waiter fails with
+    the worker's stop error, and the cache limit is restored."""
+    for record in list(host.pool.records):
+        host.pool._drop(record, "evicted")
+    host.limit(host.charge + host.charge // 2)
+    host.steps[1] = 40
+    host.hooks.append(lambda engine: time.sleep(0.005))
+    limit_before = mx.set_cache_limit(1 << 62)
+    mx.set_cache_limit(limit_before)
+    running = _Running(host).__enter__()
+    first = host.batch(1, tokens=40)
+    _when(lambda: host.engines and host.engines[0].active)
+    cancelled = host.batch(2, tokens=3)
+    context = cancelled.get(timeout=5)
+    assert isinstance(context, GenerationContext)
+    host.gen._cancel(context.uid)
+    assert drain(cancelled)[:2] == (0, None)
+    assert host.engines[0].active and len(host.ledger.charges) == 1  # row runs on
+    waiter = host.batch(3, tokens=3)
+    _when(lambda: not waiter.empty())
+    running.__exit__(None, None, None)  # unload while it waits
+    assert drain(first)[:2] == (40, None)
+    tokens, error, _, _ = drain(waiter)
+    assert tokens == 0 and generation._WORKER_STOPPED in str(error)
+    assert host.pool._saved_cache_limit is None
+    assert mx.set_cache_limit(limit_before) == limit_before
+    lines = _memory_lines(capsys.readouterr().err)
+    assert lines["cmpl-2"]["windows"][-1]["outcome"] == "cancelled"
+    assert lines["cmpl-3"]["windows"][-1]["outcome"] == "failed"
+
+
+def test_a_paused_continuation_resumes_like_new_work_after_the_pool_filled(host):
+    """Paused, its charge ends (paused state is resident and the pool never
+    drops it); a chat request fills the pool; the resume is admitted like new
+    work, so the pool makes room for it in scope 4's order."""
+    for record in list(host.pool.records):
+        host.pool._drop(record, "evicted")
+    session = sessions.InferenceSession()
+    host.steps[1] = 6
+    host.hooks.append(
+        lambda engine: (
+            session.pause(session.lease) if engine.active.get(0, [0])[0] == 2 else None
+        )
+    )
+    host.limit(1 << 30)
+    host.serial_need["chatcmpl-2"] = 0
+    host.serial_need[("script", "chatcmpl-2")] = lambda pool: _idle_chats(pool, "f")
+    with _Running(host):
+        host.batch(1, tokens=6, session=session)
+        _when(lambda: host.parked)
+        assert not host.ledger.charges and session in host.ledger.paused
+        assert drain(host.chat(2))[:2] == (1, None)  # fills the pool
+        fill = _chat(host.pool, "f")
+        saving = host.pool.floor_bytes - host.pool._compact_plan(fill)[0]
+        host.limit(host.resident() - host.base + host.charge - saving // 2)
+        lease = session.claim()
+        assert len(list(session.reader(2, lease, timeout=5))) == 4
+    assert not fill.hot or fill not in host.pool.records  # room was made
+    assert not host.over and not host.ledger.charges and not host.ledger.paused
+
+
+def test_a_zero_budget_batch_request_is_reported_and_never_charged(host, capsys):
+    host.limit(0)  # nothing would fit
+    with _Running(host):
+        tokens, error, _, _ = drain(host.batch(1, tokens=0))
+    assert (tokens, error) == (1, None) and not host.engines
+    (window,) = _memory_lines(capsys.readouterr().err)["cmpl-1"]["windows"]
+    assert (window["kind"], window["reason"]) == ("admission", "zero_budget")
+
+
+# ===========================================================================
+# The tiny real worker
+# ===========================================================================
+
+
+def _post(path, body, *, headers=None):
+    from mlx_vlm.tests.test_native_retention_capacity import app
+
+    async def request():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            return await client.post(path, json=body, headers=headers or {})
+
+    return asyncio.run(request())
+
+
+def _stream_error(response):
+    for line in response.text.splitlines():
+        payload = line[6:] if line.startswith("data: ") else None
+        if payload and payload != "[DONE]":
+            item = json.loads(payload)
+            error = item.get("error") or (item.get("response") or {}).get("error")
+            if error:
+                return error
+    return None
+
+
+_BODIES = {
+    "/v1/completions": dict(prompt="word1 word2 word3", max_tokens=3),
+    "/v1/responses": dict(input="word1 word2 word3", max_output_tokens=3),
+    "/v1/messages": dict(
+        messages=[{"role": "user", "content": "word1 word2"}], max_tokens=3
+    ),
+    "/v1/chat/completions": dict(
+        messages=[{"role": "user", "content": "word1 word2"}], max_tokens=3
+    ),
+}
+
+
+def _tiny_worker(serial_on):
+    from mlx_vlm.tests.test_native_retention_capacity import (
+        tiny_model,
+        tokenizer,
+        worker,
+    )
+
+    return worker(tokenizer(), tiny_model, serial_on, False, 512)
+
+
+def test_the_capacity_refusal_maps_like_the_chat_endpoints(monkeypatch):
+    """With no room even after every chat gave way, each batch-route endpoint
+    answers stage 1's retryable capacity error, streamed and not, as the chat
+    endpoint does: 503 / ``serial_apc_capacity_unavailable`` (``/v1/messages``:
+    503 / ``overloaded_error``)."""
+    monkeypatch.setenv("MLX_VLM_APC_MAX_HOT", "3")
+    # With a chat id the chat endpoint takes the serial route.
+    headers = {"x-apc-tenant": "oracle-owner", "x-mlx-vlm-chat-id": "refused"}
+    seen = {}
+    anthropic = importlib.import_module("mlx_vlm.server.anthropic")
+    with _tiny_worker(True) as (worker, patch):
+        # /v1/messages resolves the model through the app's loader: this one.
+        loaded = (worker.model, worker.processor, worker.model.config)
+        patch.setattr(anthropic, "get_cached_model", lambda *a, **kw: loaded)
+        pool = worker.serial_pool
+        pool.limit_bytes = pool.resident()  # nothing fits, nothing to free
+        # The chat endpoint's serial route refuses with the same error (stage 1).
+        worker._process_serial_request = lambda request: request.fail(
+            apc.APCColdCapacityUnavailable()
+        )
+        for path, body in _BODIES.items():
+            for stream in (False, True):
+                body = dict(body, model="oracle-qwen", temperature=0, stream=stream)
+                response = _post(path, body, headers=headers)
+                if stream and response.status_code == 200:
+                    error = _stream_error(response)
+                    seen[path, stream] = ("stream", error and error.get("code"))
+                    if path == "/v1/messages":
+                        seen[path, stream] = ("stream", error and error.get("type"))
+                else:
+                    detail = response.json()
+                    error = detail.get("error") or detail.get("detail") or detail
+                    key = "type" if path == "/v1/messages" else "code"
+                    code = error.get(key) if isinstance(error, dict) else str(error)
+                    seen[path, stream] = (response.status_code, code)
+        assert not worker.worker_admission.charges
+    chat = (seen["/v1/chat/completions", False], seen["/v1/chat/completions", True])
+    capacity = "serial_apc_capacity_unavailable"
+    assert chat == ((503, capacity), ("stream", capacity)), seen
+    for path in ("/v1/completions", "/v1/responses"):
+        assert (seen[path, False], seen[path, True]) == chat, seen
+    overloaded = ((503, "overloaded_error"), ("stream", "overloaded_error"))
+    assert (seen["/v1/messages", False], seen["/v1/messages", True]) == overloaded
+
+
+def test_rows_run_within_their_charges_and_report_under_their_ids(monkeypatch, capsys):
+    """Two completions requests that join one batch, on the real engine with
+    the real allocator: each prints one memory line under the id its response
+    carries, its windows contiguous from ``admission`` to ``retire``, and the
+    rows' true peak above the first admission stays within their charges."""
+    monkeypatch.setenv("MLX_VLM_APC_MAX_HOT", "3")
+    active, cached = mx.get_active_memory, mx.get_cache_memory
+    charges = []
+    with _tiny_worker(True) as (worker, patch):
+        patch.setattr(mx, "get_active_memory", active)
+        patch.setattr(mx, "get_cache_memory", cached)
+        decide = worker.worker_admission.decide
+
+        def spy(charge, windows=None):
+            charges.append(charge.nbytes)
+            return decide(charge, windows)
+
+        worker.worker_admission.decide = spy
+
+        async def both():
+            from mlx_vlm.tests.test_native_retention_capacity import app
+
+            prompt = " ".join(f"word{i}" for i in range(200))
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                body = dict(model="oracle-qwen", max_tokens=16, temperature=0)
+                return await asyncio.gather(
+                    *(
+                        client.post("/v1/completions", json=dict(body, prompt=p))
+                        for p in (prompt, prompt[: len(prompt) // 2])
+                    )
+                )
+
+        capsys.readouterr()
+        responses = asyncio.run(both())
+    ids = [r.json()["id"] for r in responses]
+    assert all(r.status_code == 200 for r in responses)
+    lines = _memory_lines(capsys.readouterr().err)
+    assert set(ids) <= set(lines)
+    start = min(lines[i]["windows"][0]["start_active"] for i in ids)
+    peak = 0
+    for rid in ids:
+        windows = lines[rid]["windows"]
+        assert [w["kind"] for w in windows] == [
+            "admission",
+            "prefill",
+            "decode",
+            "retire",
+        ]
+        for left, right in zip(windows, windows[1:]):
+            assert left["end_active"] == right["start_active"]  # one shared edge
+        peak = max(peak, *(w["peak"] for w in windows))
+        assert {"records", "kv_backings", "losses"} <= set(lines[rid])
+    assert len(charges) == 2 and 0 < peak - start <= sum(charges)
+
+
+def test_without_the_serial_policy_nothing_changes(monkeypatch, capsys):
+    """APC off: no ledger, no request named for a memory line, no memory
+    line, and the batch engine still gets the APC manager (here none)."""
+    with _tiny_worker(False) as (worker, _):
+        assert worker.__dict__.get("worker_admission") is None
+        args = Args(max_tokens=3)
+        generation.name_request_for_policy(args, "cmpl-x")
+        assert args.serial_request_id is None
+        body = dict(model="oracle-qwen", prompt="word1 word2", max_tokens=3)
+        assert _post("/v1/completions", body).status_code == 200
+    assert not _memory_lines(capsys.readouterr().err)
+
+
+def test_the_tower_charge_bounds_the_allocators_peak():
+    """The tiny Qwen 3.5 vision tower (two layers kept, four heads): the bound
+    from config and arrays against the allocator's peak, over patch counts
+    whose score matrices dominate and ones whose activations do."""
+    from mlx_vlm.models.qwen3_5 import Model, ModelConfig
+    from mlx_vlm.models.qwen3_5.config import VisionConfig
+    from mlx_vlm.tests.test_native_retention_capacity import tiny_model
+
+    text = tiny_model().config.text_config
+    vision = VisionConfig(
+        depth=2,
+        hidden_size=64,
+        intermediate_size=128,
+        out_hidden_size=32,
+        num_heads=4,
+        num_position_embeddings=16,
+        deepstack_visual_indexes=[],
+    )
+    model = Model(
+        ModelConfig(
+            text_config=text, vision_config=vision, model_type="qwen3_5", vocab_size=256
+        )
+    )
+    model.set_dtype(mx.float16)
+    mx.eval(model.parameters())
+    with mx.stream(mx.cpu):
+        for grid in ((1, 8, 8), (1, 32, 32), (2, 16, 16)):
+            n = grid[0] * grid[1] * grid[2]
+            pixels = mx.random.normal((n, 3 * 2 * 14 * 14)).astype(mx.float16)
+            grids = mx.array([list(grid)])
+            mx.eval(pixels, grids)
+            mx.synchronize()
+            mx.clear_cache()
+            before = mx.get_active_memory()
+            mx.reset_peak_memory()
+            out = model.vision_tower(pixels, grids)
+            mx.eval(out)
+            peak = mx.get_peak_memory() - before
+            del out
+            bound = admission.media_bytes(
+                model, {"pixel_values": pixels, "image_grid_thw": grids}
+            )
+            assert peak <= bound <= 8 * peak + (8 << 20), (grid, peak, bound)
+    # A tower config naming no width or depth: a multiple of its input.
+    blind = NS(config=NS(vision_config=NS(), text_config=text))
+    pixels = mx.zeros((4, 3, 28, 28))
+    assert admission.media_bytes(blind, {"pixel_values": pixels}) == (
+        admission.UNBOUNDED_TOWER_FACTOR * pixels.nbytes + (4 << 20)
+    )

@@ -21,8 +21,6 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import importlib  # noqa: E402
-
 from test_tq4_m72_support import (  # noqa: E402
     SCALE,
     bits_equal,
@@ -40,13 +38,8 @@ from test_tq4_m72_support import (  # noqa: E402
     tq4_cache,
 )
 
-from mlx_vlm import apc as _apc  # noqa: E402
 from mlx_vlm import attention_policy as ap  # noqa: E402
 from mlx_vlm import mtp_verify_scan as mv  # noqa: E402
-
-app_module = importlib.import_module(
-    "mlx_vlm.server.app"
-)  # (``mlx_vlm.server.app`` the attribute is the FastAPI object)
 from mlx_vlm.server import cli as cli_module  # noqa: E402
 from mlx_vlm.server import generation as gen  # noqa: E402
 
@@ -627,53 +620,5 @@ def test_gate_counters_only_with_the_key():
     assert d.get("gate:v1") == 1
 
 
-# ================================================================== Design 4: persistence (on-disk prefix cache)
-def ns(**kw):
-    return _apc.apc_disk_namespace(
-        "/models/m", kv_bits=4, kv_quant_scheme="turboquant", quantized_kv_start=0, **kw
-    )
-
-
-# [invariant-baseline] absent / neutral: the namespace is exactly today's
-@pytest.mark.parametrize("value", [None, "", "off"])
-def test_apc_namespace_unchanged_without_the_key(monkeypatch, value):
-    if value is not None:
-        monkeypatch.setenv(ENV_T, value)
-    assert app_module._tq4_gate_apc_namespace(ns()) == ns()
-
-
-# [new] with the key the namespace differs from the absent one and between thresholds
-def test_apc_namespace_is_per_policy(monkeypatch):
-    monkeypatch.setenv(ENV_MODE, "m72_v1")
-    monkeypatch.setenv(ENV_T, "65536")
-    a = app_module._tq4_gate_apc_namespace(ns())
-    monkeypatch.setenv(ENV_T, "32768")
-    b = app_module._tq4_gate_apc_namespace(ns())
-    assert a != b and a != ns() and b != ns()
-
-
-# [new] [threat] the on-disk store truncates names at 128 characters AFTER sanitising (apc._safe_namespace); a prefix that pushes the
-# KV-quant fingerprint past the cut lets two KV configurations share a directory. With a 100-character model path:
-def test_apc_namespace_keeps_the_kv_fingerprint_within_the_128_character_store_name(
-    monkeypatch,
-):
-    monkeypatch.setenv(ENV_MODE, "m72_v1")
-    monkeypatch.setenv(ENV_T, "65536")
-    path = (
-        "/Users/user/models/" + "x" * 91
-    )  # 110 characters: today's fingerprint ends near 124, the prefix pushes it past 128
-    a = _apc.apc_disk_namespace(
-        path, kv_bits=4, kv_quant_scheme="turboquant", quantized_kv_start=0
-    )
-    b = _apc.apc_disk_namespace(
-        path, kv_bits=8, kv_quant_scheme="turboquant", quantized_kv_start=0
-    )
-    assert _apc._safe_namespace(a) != _apc._safe_namespace(
-        b
-    )  # today's guarantee (fingerprint inside 128)
-    ga, gb = (
-        _apc._safe_namespace(app_module._tq4_gate_apc_namespace(n)) for n in (a, b)
-    )
-    assert (
-        ga != gb
-    ), "gated namespaces collide after the store's 128-character truncation"
+# Design 4 (the on-disk APC namespace under the TQ4 gate) is retired: M87 stage 2
+# scope 9 removes that namespace.

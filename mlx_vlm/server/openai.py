@@ -52,6 +52,7 @@ from ..utils import prepare_inputs, sanitize_strict_json  # Fork: sanitize_stric
 from . import compaction, continuation
 from .cluster_types import GenerationProgress, PromptProgress
 from .generation import draft_counters_of  # Fork (P426)
+from .generation import name_request_for_policy  # Fork (M87 s2)
 from .generation import (  # Fork: resolve_backend_label is fork-only — it reports the generation path that RAN
     GenerationMetrics,
     PromptTooLongError,
@@ -1495,6 +1496,8 @@ def _response_stream_error(exc, response):
     )
     if isinstance(exc, ToolCallParseError):
         code = exc.code
+    if isinstance(exc, APCColdCapacityUnavailable):  # Fork (M87 s2): retryable
+        code = exc.as_error()["code"]
     return _response_sse_event(
         "response.failed",
         {
@@ -1867,6 +1870,7 @@ async def responses_endpoint(request: Request):
         generated_at = datetime.now().timestamp()
         response_id = f"resp_{uuid.uuid4().hex}"
         message_id = f"msg_{uuid.uuid4().hex}"
+        name_request_for_policy(gen_args, response_id)  # Fork (M87 s2)
 
         if openai_request.stream:
             gen_args.emit_prompt_progress = True
@@ -2717,6 +2721,10 @@ async def responses_endpoint(request: Request):
                 logger.exception("Responses generation failed: %s", e)
                 mx.clear_cache()
                 gc.collect()
+                if isinstance(e, APCColdCapacityUnavailable):  # Fork (M87 s2)
+                    return JSONResponse(
+                        status_code=503, content={"error": e.as_error()}
+                    )
                 if isinstance(e, ToolCallParseError):
                     # A failed response may retain decoded template text, but
                     # must not expose the raw invalid call through a fallback.
@@ -2963,6 +2971,8 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         gen_args.serial_request_id = (
             f"chatcmpl-{uuid.uuid4()}" if serial_prefix else None
         )
+        # Fork (M87 s2): a continuation's memory line names its response's id too.
+        name_request_for_policy(gen_args, f"chatcmpl-{uuid.uuid4()}")
         gen_args.serial_request_local = recovered_tool_context
         gen_args.serial_cancel = Event() if serial_prefix else None
         if serial_prefix:
@@ -4172,6 +4182,7 @@ async def completions_endpoint(request: Request):
 
         created = int(time.time())
         request_id = f"cmpl-{uuid.uuid4().hex}"
+        name_request_for_policy(gen_args, request_id)  # Fork (M87 s2)
 
         if completion_request.stream:
             runtime.metrics.begin_request(
@@ -4386,7 +4397,15 @@ async def completions_endpoint(request: Request):
                         )
                         metrics_finalized = True
                     logger.exception("Completion stream generation failed: %s", e)
-                    error_data = json.dumps({"error": str(e)})
+                    error_data = json.dumps(
+                        {
+                            "error": (
+                                e.as_error()  # Fork (M87 s2): as the chat endpoint
+                                if isinstance(e, APCColdCapacityUnavailable)
+                                else str(e)
+                            )
+                        }
+                    )
                     yield f"data: {error_data}\n\n"
                 finally:
                     if token_iter is not None:
@@ -4566,6 +4585,8 @@ async def completions_endpoint(request: Request):
             logger.exception("Completion generation failed: %s", e)
             mx.clear_cache()
             gc.collect()
+            if isinstance(e, APCColdCapacityUnavailable):  # Fork (M87 s2)
+                return JSONResponse(status_code=503, content={"error": e.as_error()})
             raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
 
     except HTTPException as http_exc:

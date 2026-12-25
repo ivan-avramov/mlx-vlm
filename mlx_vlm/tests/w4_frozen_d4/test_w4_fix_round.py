@@ -1,11 +1,6 @@
 """M86 W4 delivery 4: failing cases for the adopted defects (ledger rows 1-3) of the review of the first candidate.
 
-Row 1: the on-disk APC namespace keeps every distinguishing part inside the store's 128-character name
-       (``apc._safe_namespace``). The delivery-2 test ``test_apc_namespace_keeps_the_kv_fingerprint_within_the_128_character_store_name``
-       is already a failing case for it (kv_bits differing, 110-character path); the tests here add the other fingerprinted KV
-       settings the fix report names, the bound itself and the policy parts. Previous candidate: the first three fail (the prefix
-       pushed the fingerprint past the cut), the rest pass (the prefix form already separated mode and T and left the ungated
-       name alone).
+Row 1 (the on-disk APC namespace under the TQ4 gate) is retired: M87 stage 2 scope 9 removes that namespace.
 Row 2: the native last layer's trace entry carries ``first``. Previous candidate: fails (``first`` was None).
 Row 3: the left-padded attention helper declines a TurboQuant cache when driven through the verifier's real caller, so the gate's
        routing decides. Previous candidate: passes (the behaviour was already right; the caller-level test was missing), i.e. this
@@ -36,11 +31,9 @@ from test_tq4_m72_support import (  # noqa: E402
     tq4_layers,
 )
 
-from mlx_vlm import apc as _apc  # noqa: E402
 from mlx_vlm import attention_policy as ap  # noqa: E402
 from mlx_vlm import mtp_verify_scan as mv  # noqa: E402
 
-app_module = importlib.import_module("mlx_vlm.server.app")
 language = importlib.import_module("mlx_vlm.models.qwen3_5.language")
 
 ENV_T = "MLX_VLM_TQ4_EXACT_VERIFY_BELOW"
@@ -52,85 +45,6 @@ GATE = 2600
 def clean_env(monkeypatch):
     monkeypatch.delenv(ENV_T, raising=False)
     monkeypatch.delenv(ENV_MODE, raising=False)
-
-
-# ================================================================== row 1: the APC namespace
-LONG = "/Users/user/models/" + "x" * 91  # 110 characters
-KV = dict(
-    kv_bits=4,
-    kv_quant_scheme="turboquant",
-    quantized_kv_start=0,
-    kv_group_size=64,
-    kv_value_bits=4,
-)
-
-
-def raw(**over):
-    return _apc.apc_disk_namespace(LONG, **{**KV, **over})
-
-
-def store_name(monkeypatch, namespace, T="65536", mode="m72_v1"):
-    monkeypatch.setenv(ENV_MODE, mode)
-    monkeypatch.setenv(ENV_T, T)
-    return _apc._safe_namespace(app_module._tq4_gate_apc_namespace(namespace))
-
-
-# [fix] row 1: two TQ4 configurations differing in ONE fingerprinted KV setting keep distinct store names with the gate set
-# (and, as today, distinct ones without it), for each setting the fingerprint covers
-@pytest.mark.parametrize(
-    "over",
-    [
-        dict(quantized_kv_start=128),
-        dict(kv_group_size=32),
-        dict(kv_value_bits=8),
-        dict(kv_bits=8),
-    ],
-    ids=lambda o: next(iter(o)),
-)
-def test_gated_store_names_keep_every_kv_fingerprint_part(monkeypatch, over):
-    a, b = raw(), raw(**over)
-    assert _apc._safe_namespace(a) != _apc._safe_namespace(
-        b
-    )  # today's guarantee, without the gate
-    assert store_name(monkeypatch, a) != store_name(monkeypatch, b)
-
-
-# [fix] row 1: the adapter is part of the distinguishing material too
-def test_gated_store_names_keep_the_adapter(monkeypatch):
-    a = _apc.apc_disk_namespace(LONG, adapter_path="/a/one", **KV)
-    b = _apc.apc_disk_namespace(LONG, adapter_path="/a/two", **KV)
-    assert store_name(monkeypatch, a) != store_name(monkeypatch, b)
-
-
-# [new] row 1: the gated name is bounded, whatever the original namespace length (nothing the store's cut can drop)
-@pytest.mark.parametrize("n", (10, 110, 400, 4000))
-def test_gated_name_is_bounded_and_survives_the_cut(monkeypatch, n):
-    monkeypatch.setenv(ENV_MODE, "m72_v1")
-    monkeypatch.setenv(ENV_T, "65536")
-    name = app_module._tq4_gate_apc_namespace("p" * n + "#s1-deadbeef")
-    assert len(name) <= 128 and _apc._safe_namespace(name) == _apc._safe_namespace(
-        name[:128]
-    )
-    other = app_module._tq4_gate_apc_namespace("p" * n + "#s1-deadbef0")
-    assert name != other
-
-
-# [new] row 1: mode and T each change the name; the same inputs give the same name (stable across restarts)
-def test_gated_name_depends_on_mode_and_t_and_is_stable(monkeypatch):
-    base = raw()
-    a = store_name(monkeypatch, base, "65536")
-    assert a == store_name(monkeypatch, base, "65536")
-    assert a != store_name(monkeypatch, base, "32768")
-    assert a != store_name(monkeypatch, base, "65536", mode="m72_exact")
-    assert a != _apc._safe_namespace(base)
-
-
-# [invariant] row 1: the ungated namespace is returned unchanged (unset, "", "off"), however long
-@pytest.mark.parametrize("value", [None, "", "off"])
-def test_ungated_namespace_is_unchanged(monkeypatch, value):
-    if value is not None:
-        monkeypatch.setenv(ENV_T, value)
-    assert app_module._tq4_gate_apc_namespace(raw()) == raw()
 
 
 # ================================================================== row 2 and 3: the verifier's real caller

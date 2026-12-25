@@ -23,6 +23,7 @@ import os
 import sys
 import threading
 import time
+import weakref
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, List, NamedTuple, Optional, Sequence
 
@@ -340,7 +341,7 @@ WINDOW_OUTCOMES = ("done", "cancelled", "failed", "refused")
 window_clock: Callable[[], float] = time.monotonic
 
 
-@dataclass
+@dataclass(eq=False)  # held in ``_OPEN_WINDOWS`` by identity
 class MemoryWindow:
     """One attempt record.
 
@@ -390,6 +391,10 @@ class MemoryWindow:
     elapsed_s: Optional[float] = None
     #: The window's 0-based position within its request (C465).
     ordinal: int = 0
+    #: The raw peak seen at other requests' edges while this window was open
+    #: (stage 2 scope 7: rows of several requests run side by side, and every
+    #: edge resets the one MLX peak counter).
+    seen: int = 0
 
     def as_dict(self) -> dict:
         return {
@@ -413,8 +418,20 @@ class MemoryWindow:
         }
 
 
+#: Every window open now, of any request.  An edge folds the raw peak it
+#: resets into each of them, so a reset for one request never hides a peak
+#: from a window of another that was open at the time (stage 2 scope 7).
+#: Weak: a window its request abandoned open is not kept alive by this set.
+_OPEN_WINDOWS: "weakref.WeakSet[MemoryWindow]" = weakref.WeakSet()
+
+
 class MemoryWindows:
-    """Contiguous per-request windows; each edge is synchronised and resets the peak."""
+    """Contiguous per-request windows; each edge is synchronised and resets the peak.
+
+    Windows of several requests may be open at once (batch rows beside a
+    serial request); a window's peak is the highest raw peak any edge read
+    while it was open, an upper bound of its own work's peak.
+    """
 
     def __init__(self, request_id: Any = None):
         self.request_id = request_id
@@ -431,6 +448,8 @@ class MemoryWindows:
         active = int(mx.get_active_memory())
         cached = int(mx.get_cache_memory())
         raw = reset_window_peak()
+        for window in _OPEN_WINDOWS:
+            window.seen = max(window.seen, raw)
         return active, cached, raw, fenced, cache_limit_in_force(), now
 
     @property
@@ -448,7 +467,7 @@ class MemoryWindows:
         # A reset sets the raw peak to zero; the allocator raises it to the
         # absolute active bytes on allocation, so the window peak is bounded
         # below by both edges.
-        window.peak = max(raw, window.start_active, active)
+        window.peak = max(raw, window.seen, window.start_active, active)
         window.fence_failed = window.fence_failed or not fenced
         window.cache_limit = max(window.cache_limit, int(limit))
         if window.fence_failed:
@@ -463,6 +482,7 @@ class MemoryWindows:
                 window.peak + max(window.start_cache, cached, window.cache_limit),
             )
         self.windows.append(window)
+        _OPEN_WINDOWS.discard(window)
         self._open = None
 
     def begin(self, kind: str) -> None:
@@ -479,6 +499,7 @@ class MemoryWindows:
             started_s=edge[5],
             ordinal=len(self.windows),
         )
+        _OPEN_WINDOWS.add(self._open)
 
     def mark(self, outcome: str, reason: Optional[str] = None) -> None:
         if outcome not in WINDOW_OUTCOMES:
@@ -1810,6 +1831,8 @@ class SerialSlotPool:
         # The routed request's cancel check while it makes room (scope 4).
         self._cancel_check: Optional[Callable[[], bool]] = None
         self._saved_cache_limit: Optional[int] = None
+        # Stage 2 scope 7: the charges of work outside the pool (``WorkerAdmission``).
+        self.admission: Optional["WorkerAdmission"] = None
         self.baseline_bytes = (
             self.resident() if baseline_bytes is None else int(baseline_bytes)
         )
@@ -1840,16 +1863,20 @@ class SerialSlotPool:
             - self.reserve_bytes,
         )
 
+    def pending(self) -> int:
+        """What admitted work outside the pool can still add (stage 2 scope 7)."""
+        return 0 if self.admission is None else self.admission.outstanding()
+
     def fits(self, charge: int) -> bool:
-        """Resident + ``charge`` + the allocator-cache allowance <= threshold.
+        """Resident + pending + ``charge`` + the allocator-cache allowance <= threshold.
 
         ``charge`` is the step's allocation and its transient workspace, so
         the window's active peak plus the cache allowance stays within the
-        threshold (the windows' total-resident bound, C462).
+        threshold (the windows' total-resident bound, C462).  ``pending`` is
+        the part of running batch rows' charges they have not allocated yet.
         """
-        return self.resident() + max(0, int(charge)) + self.reserve_bytes <= (
-            self.limit_bytes
-        )
+        need = self.resident() + self.pending() + max(0, int(charge))
+        return need + self.reserve_bytes <= self.limit_bytes
 
     def step_workspace(
         self,
@@ -2214,6 +2241,13 @@ class SerialSlotPool:
         return sorted(order, key=lambda r: (self._own_old(r), r.last_used))
 
     def _room_feasible(self, charge, protect, older_than, drops) -> bool:
+        need = self.resident() + self.pending() + max(0, int(charge))
+        reclaimable = self.reclaimable(protect, older_than, drops)
+        return need - reclaimable + self.reserve_bytes <= self.limit_bytes
+
+    def reclaimable(self, protect=(), older_than=None, drops=True) -> int:
+        """What ``make_room`` could free: droppable records whole, and the
+        saving of compacting the other idle hot records."""
         reclaimable = 0
         droppable = (
             {id(r) for r in self._drop_order(protect, older_than)} if drops else set()
@@ -2224,10 +2258,7 @@ class SerialSlotPool:
             elif record.hot:
                 compact, _, floor = self._compact_plan(record)
                 reclaimable += max(0, floor - compact)
-        return (
-            self.resident() - reclaimable + max(0, int(charge)) + self.reserve_bytes
-            <= self.limit_bytes
-        )
+        return reclaimable
 
     def make_room(
         self, charge: int, *, protect=(), older_than=None, drops: bool = True
@@ -2315,16 +2346,29 @@ class SerialSlotPool:
         self.lease = None
         self._cancel_check = None
         self._prefill_plan = None
-        if windows is not None and self._saved_cache_limit is None:
-            previous = int(mx.set_cache_limit(0))
-            self._saved_cache_limit = previous
-            mx.set_cache_limit(min(previous, max(0, self.reserve_bytes)))
+        if windows is not None:
+            self.hold_cache_limit()
 
     def finish_request(self) -> None:
         """End the request's scope: restore the allocator-cache limit."""
         self.windows = None
         self._cancel_check = None
         self._prefill_plan = None
+        self.release_cache_limit()
+
+    def hold_cache_limit(self) -> None:
+        """Hold the allocator-cache limit at the working-set reserve."""
+        if self._saved_cache_limit is None:
+            previous = int(mx.set_cache_limit(0))
+            self._saved_cache_limit = previous
+            mx.set_cache_limit(min(previous, max(0, self.reserve_bytes)))
+
+    def release_cache_limit(self) -> None:
+        """Restore it, unless a serial request or a charged batch row still
+        runs (stage 2 scope 7: their allowance needs the same limit)."""
+        admission = self.admission
+        if self.windows is not None or (admission is not None and admission.charges):
+            return
         previous, self._saved_cache_limit = self._saved_cache_limit, None
         if previous is not None:
             mx.set_cache_limit(previous)
