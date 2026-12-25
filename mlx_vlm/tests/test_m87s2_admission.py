@@ -1217,13 +1217,13 @@ def _until(predicate, deadline):
         time.sleep(0.001)
 
 
-def _long_worker(monkeypatch, capacity=4096):
+def _long_worker(monkeypatch, capacity=4096, packed=False):
     from mlx_vlm.tests import test_native_retention_capacity as retention
 
     monkeypatch.setenv("MLX_VLM_APC_MAX_HOT", "3")
     monkeypatch.setattr(retention, "LIMIT", capacity)  # the context limit too
     return retention.worker(
-        retention.tokenizer(), retention.tiny_model, True, False, capacity
+        retention.tokenizer(), retention.tiny_model, True, packed, capacity
     )
 
 
@@ -1341,6 +1341,108 @@ def test_a_resumed_continuation_stays_within_what_it_is_charged(monkeypatch, joi
     assert resumed[0] == "admit"
     meter.check(floor, tight=float("inf"))
     assert finished == (["B", "A"] if joins else ["A"])
+
+
+# Fix round 2, item 1: per scenario the floor (tokens), (budget, the first
+# row's tokens when it starts) per row, and whether one interval must be
+# within a floor of its charges.  On the TurboQuant layout (``packed``) a
+# batch keeps every row's whole floor; short rows at a large floor are where
+# the old per-token price of a merged row fell short (4.0 floors at a filter
+# against 2.1 charged).  At 8192 tokens a short row's host decode workspace
+# (no Metal kernels here) is large beside the floor, so the joins there are
+# asserted safe only; at 131072 the floor dominates and one interval is
+# within a floor.
+_LAYOUTS = {
+    "lone, short": (8192, [(300, None)], False),
+    "two short, the joiner leaves first": (8192, [(600, None), (100, 300)], False),
+    "two short, the first leaves first": (8192, [(300, None), (500, 200)], False),
+    "three short": (8192, [(700, None), (400, 200), (100, 300)], False),
+    "two near the floor": (4096, [(3832, None), (40, 3760)], False),
+    "three near the floor": (4096, [(3832, None), (400, 3600), (100, 3650)], False),
+    "two short, a large floor": (131072, [(200, None), (300, 150)], True),
+    "three short, a large floor": (
+        131072,
+        [(300, None), (400, 100), (300, 200)],
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("scenario", list(_LAYOUTS))
+def test_rows_of_either_layout_stay_within_their_charges(monkeypatch, scenario, packed):
+    """Item 1 (fix round 2) on the real engine and allocator, on both cache
+    layouts: lone, two and three rows, short and near the floor.  At every
+    step of the ledger the true peak is within the charges in force; where
+    the scenario says so, one step is within a floor of them, so charges
+    smaller by one floor would fail."""
+    capacity, rows, tight = _LAYOUTS[scenario]
+    active, cached = mx.get_active_memory, mx.get_cache_memory
+    finished, clients = [], []
+    deadline = time.monotonic() + _SCENARIO_SECONDS
+    with _long_worker(monkeypatch, capacity, packed) as (worker, patch):
+        patch.setattr(mx, "get_active_memory", active)
+        patch.setattr(mx, "get_cache_memory", cached)
+        pool = worker.worker_admission.pool
+        pool.limit_bytes = 1 << 40
+        meter = _Meter(worker, patch, active)
+        floor = pool.floor_bytes
+        for name, (budget, start) in zip("ABC", rows):
+            if start is not None:
+                _until(lambda: clients[0].tokens >= start, deadline)
+            clients.append(_Client(worker, name, budget, finished))
+        for client in clients:
+            client.thread.join(max(0.1, deadline - time.monotonic()))
+            assert not client.thread.is_alive(), f"{client.name} did not end"
+            assert client.error is None and client.tokens == client.budget
+    assert [d[0] for d in meter.decisions] == ["admit"] * len(rows)
+    meter.check(floor, tight=floor if tight else float("inf"))
+    # The layout is read from the cache the model makes, not its name.
+    assert (pool.pinned_floor_bytes > 0) == packed
+
+
+def test_a_continuation_paused_before_its_first_token_is_charged_like_new_work(
+    monkeypatch,
+):
+    """Item 2 (fix round 2): paused before its first decode token, a
+    continuation holds its prompt inputs, no KV (``suspend`` returns the
+    queued sequence); resumed, it prefills again into a whole floor, so it is
+    charged like new work and nothing it holds is taken off."""
+    deadline = time.monotonic() + _SCENARIO_SECONDS
+    with _long_worker(monkeypatch, 8192) as (worker, patch):
+        admission = worker.worker_admission
+        seen = []
+        charge_for = admission.charge_for
+
+        def spy(**kw):
+            seen.append(charge_for(**kw))
+            return seen[-1]
+
+        admission.charge_for = spy
+        session = sessions.InferenceSession()
+        session.owner = worker
+        engine = generation.BatchGenerator
+        insert, hit = engine.insert, Event()
+
+        def paused_insert(this, *a, **k):
+            out = insert(this, *a, **k)
+            session.pause(session.lease)  # before any decode step
+            hit.set()
+            return out
+
+        patch.setattr(engine, "insert", paused_insert)
+        args = Args(max_tokens=20, temperature=0, logit_bias=dict(_NO_STOP))
+        worker.generate("word11 word12 word13", None, None, args, session=session)
+        _until(lambda: hit.is_set() and admission.paused, deadline)
+        patch.setattr(engine, "insert", insert)
+        lease = session.claim()
+        got = list(session.reader(0, lease, timeout=30))
+        assert len(got) >= 1
+        floor = admission.pool.floor_bytes
+    first, resumed = seen[0], seen[-1]
+    assert len(seen) >= 2
+    assert resumed.holds == 0 and resumed.kv >= floor
+    assert resumed.nbytes == first.nbytes  # like new work: the same charge
 
 
 def test_without_the_serial_policy_nothing_changes(monkeypatch, capsys):

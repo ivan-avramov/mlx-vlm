@@ -722,7 +722,33 @@ def floor_bytes_from_cache(prompt_cache: Any, token_count: int, capacity: int) -
     return int(total)
 
 
-def measure_floor_bytes(model: Any, capacity: int, **cache_options) -> int:
+def pinned_floor_bytes_from_cache(
+    prompt_cache: Any, token_count: int, capacity: int
+) -> int:
+    """The part of one floor on layers whose batch cache keeps the full floor
+    for every row (TurboQuant: ``BatchTurboQuantKVCache.extend`` and
+    ``filter`` reserve the configured floor again), read per leaf from the
+    measured cache; 0 when the layout has none."""
+    from .turboquant import BatchTurboQuantKVCache, TurboQuantKVCache
+
+    return sum(
+        floor_bytes_from_cache([leaf], token_count, capacity)
+        for _, leaf in cache_leaves(prompt_cache)
+        if isinstance(leaf, (TurboQuantKVCache, BatchTurboQuantKVCache))
+    )
+
+
+def measure_pinned_floor_bytes(model: Any, capacity: int, **cache_options) -> int:
+    """``pinned_floor_bytes_from_cache`` of the served layout, from the same
+    one-token probe as ``measure_floor_bytes``."""
+    return measure_floor_bytes(
+        model, capacity, _size=pinned_floor_bytes_from_cache, **cache_options
+    )
+
+
+def measure_floor_bytes(
+    model: Any, capacity: int, *, _size=floor_bytes_from_cache, **cache_options
+) -> int:
     """Size one actual floor by running one token through the served layout.
 
     ``cache_options`` are the worker's KV settings (``kv_bits``,
@@ -759,7 +785,7 @@ def measure_floor_bytes(model: Any, capacity: int, **cache_options) -> int:
             pass
         mx.eval([entry.state for entry in prompt_cache])
         offset = max(1, serial_probe_offset(prompt_cache))
-        return floor_bytes_from_cache(prompt_cache, offset, int(capacity))
+        return _size(prompt_cache, offset, int(capacity))
     except APCSerialFeasibilityError:
         raise
     except Exception as error:
@@ -867,6 +893,8 @@ class SerialStepWorkspace:
     prefill_step: int
     packed: bool = False
     packed_kernel: bool = False
+    #: Packed TQ4 with no Metal kernels (the CPU): the host fallback.
+    packed_host: bool = False
     native_score_cap: Optional[int] = None
     recurrent_state_bytes: int = 0
     recurrent_layers: int = 0
@@ -908,7 +936,13 @@ class SerialStepWorkspace:
         single = 2 * kv * min(context, _SINGLE_PASS_MAX) * dim * 2 + partials
         block = min(rows, _MAX_VERIFY_ROWS)
         matrix = heads * block * (-(-context // _VERIFY_BLOCK_TOKENS)) * (dim + 2) * 4
-        if not self.packed_kernel:
+        if self.packed_host:
+            # No Metal kernels: the codec scores and sums on the host, holding
+            # per K and V element the unpacked codes (uint32), their int32
+            # cast, the fp32 codebook values and their product (measured
+            # 9.5-13.3 bytes per element on the CPU, fix round 2).
+            packed = 2 * kv * max(context, rows) * dim * 16 + output + 2 * scores
+        elif not self.packed_kernel:
             # Dequantised fallback: fp32 K and V at the context, fp16 casts.
             packed = 2 * kv * max(context, rows) * dim * (4 + 2) + output + 2 * scores
         elif rows == 1:
@@ -1039,10 +1073,14 @@ def serial_step_workspace(
     kv_quant_scheme: Any = None,
     tq4_mode: Any = None,
     attention_policy: Any = None,
+    host_kernels: bool = False,
 ) -> Optional[SerialStepWorkspace]:
     """The step workspace bound of the served model, or None when its config
     lacks a ``WORKSPACE_TEXT_DIMENSIONS`` entry (the served path refuses that
-    at load; a pool built directly with ``workspace=None`` charges none)."""
+    at load; a pool built directly with ``workspace=None`` charges none).
+
+    ``host_kernels``: TurboQuant's Metal kernels do not run (the engine says
+    so), so a packed layout's decode attention takes the host fallback."""
     config, text = _text_config(model)
     if missing_text_dimensions(model):
         return None
@@ -1097,6 +1135,7 @@ def serial_step_workspace(
         prefill_step=int(prefill_step or 0),
         packed=packed,
         packed_kernel=packed and tq4_mode is not None,
+        packed_host=packed and bool(host_kernels),
         native_score_cap=_FUSED_V1_SCORE_BYTES if policy == "fused_v1" else None,
         recurrent_state_bytes=recurrent,
         recurrent_layers=recurrent_layers,
@@ -1806,8 +1845,12 @@ class SerialSlotPool:
         reader: Optional[Callable[[], int]] = None,
         workspace: Optional[SerialStepWorkspace] = None,
         drafter: Optional[SerialDrafterCache] = None,
+        pinned_floor_bytes: int = 0,
     ):
         self.manager = manager
+        #: The part of ``floor_bytes`` on layers whose batch cache keeps the
+        #: full floor for every row (``pinned_floor_bytes``, stage 2 scope 7).
+        self.pinned_floor_bytes = int(pinned_floor_bytes or 0)
         # The MTP drafter's own cache bound (None: no MTP drafter served).
         self.drafter = drafter
         self.max_hot = parse_max_hot(max_hot)
@@ -2069,6 +2112,10 @@ class SerialSlotPool:
         if record.state is not None:
             record.state.clear()
         record.compact = None
+        # Its points go with it (a record that shares one keeps it), so what
+        # it held alone is free before the next decision; a new dict, not a
+        # clear: a branch or copy holds its own.
+        record.points, record.roots = {}, set()
 
     def _drop(self, record: ChatRecord, reason: str, *, charge: int = 0) -> None:
         """Drop a whole record (its points with it), leaving its root behind."""
@@ -2164,8 +2211,9 @@ class SerialSlotPool:
     def _leave_root(self, record: ChatRecord, *, below=None, charge=0) -> None:
         """Scope 3: when ``record`` is dropped (or cut below ``below``) and it
         is the last record holding a materialised root, the root stays as a
-        compact record, if it fits without dropping another chat (and
-        without the room ``charge`` is being made for).  Ranked like a chat
+        compact record, if it fits without dropping another chat and beside
+        ``charge`` (the room being made, or the request's admitted charge on
+        a cut): it never makes a request fail that fits without it.  Ranked like a chat
         from then on, at the root's last use: leaving it renews nothing."""
         from .apc_adapters import cache_memory_components
 
@@ -2190,11 +2238,32 @@ class SerialSlotPool:
         boundary = max(unheld)
         point = record.points[boundary]
         components = cache_memory_components(record.layers, boundary)
-        cost = sum(c.source_bytes for c in components) + max(
-            (c.source_bytes for c in components), default=0
-        )
+        size = sum(c.source_bytes for c in components)
+        cost = size + max((c.source_bytes for c in components), default=0)
+        # Two conditions: the conversion fits while ``record`` is still
+        # there, and the root plus ``charge`` (the room being made, or a
+        # request's charge already admitted) fit once what ``record`` gives
+        # is gone.  A cut gives nothing; a drop gives its KV and the points
+        # it alone holds that the root does not keep.
+        freed = 0
+        if below is None:
+            others = list(self.records)
+            lease = self.lease
+            if lease is not None:
+                others += [r for r in (lease.slot, lease.source) if r is not None]
+            shared = {
+                id(p) for r in others if r is not record for p in r.points.values()
+            }
+            freed = record.kv_bytes() + sum(
+                p.nbytes
+                for b, p in record.points.items()
+                if b > boundary and id(p) not in shared
+            )
         mx.clear_cache()
-        if not self.fits(cost + max(0, int(charge))):
+        if not self.fits(cost):
+            return
+        after = self.resident() + self.pending() + size + max(0, int(charge)) - freed
+        if after + self.reserve_bytes > self.limit_bytes:
             return
         layers = self._convert(
             "compact",
@@ -2258,13 +2327,26 @@ class SerialSlotPool:
         droppable = (
             {id(r) for r in self._drop_order(protect, older_than)} if drops else set()
         )
+        dropped, points = [], {}
         for record in self.idle_records(protect):
             if id(record) in droppable or (drops and record.superseded):
-                reclaimable += record.nbytes()
+                dropped.append(record)
+                reclaimable += record.kv_bytes()
+                points.update((id(p), p.nbytes) for p in record.points.values())
             elif record.hot:
                 compact, _, floor = self._compact_plan(record)
                 reclaimable += max(0, floor - compact)
-        return reclaimable
+        # A point frees only with its last holder: not one a record that
+        # stays (the leased ones included) shares.
+        gone = {id(r) for r in dropped}
+        lease = self.lease
+        staying = [r for r in self.records if id(r) not in gone]
+        if lease is not None:
+            staying += [r for r in (lease.slot, lease.source) if r is not None]
+        for record in staying:
+            for point in record.points.values():
+                points.pop(id(point), None)
+        return reclaimable + sum(points.values())
 
     def make_room(
         self, charge: int, *, protect=(), older_than=None, drops: bool = True
@@ -2512,12 +2594,20 @@ class SerialSlotPool:
                     state.update(list(lease.tokens[: point.boundary]), layers)
                     state.serial_apc_hash = lease.extra_hash
                     ended = True
-                except ConversionError as error:
-                    logger.warning("Serial APC: cannot end at a prompt end: %s", error)
+                except Exception as error:
+                    # Whatever failed (a conversion, an MLX evaluation), the
+                    # cache may be half cut: the record goes below, its loss
+                    # recorded, its memory freed.
+                    logger.warning(
+                        "Serial APC: cannot end at a prompt end (%s): %s",
+                        type(error).__name__,
+                        error,
+                    )
         if ended:
             self._store(record, lease, retained=False)
             return
         held = layers is not None
+        lease.cache = layers = None
         self._forget(record)
         if lease.origin > 0:
             # The chat's own record was moved to the request and is gone.
@@ -2969,7 +3059,7 @@ class _Route:
                 return _CANCELLED
             kept = branch is not None
         retained = record.boundary
-        pool._leave_root(record, below=boundary)
+        pool._leave_root(record, below=boundary, charge=need)
         lease.slot, lease.route, lease.boundary = record, "live", boundary
         lease.moved, lease.origin, lease.cache = True, retained, record.state.cache
         # A cut is the first write (stage 1 scope 4); a continuation at the
@@ -3036,7 +3126,7 @@ class _Route:
         if not admitted:
             return None
         retained = record.boundary
-        pool._leave_root(record, below=boundary)
+        pool._leave_root(record, below=boundary, charge=charge)
         layers, record.compact = record.compact, None
         restored = pool._convert(
             "restore",
@@ -3107,11 +3197,11 @@ class _Route:
             return layers
 
         restored = pool._convert("restore", build, boundary)
+        tick = pool._next_tick()
+        source.last_used = tick  # the source is used, whether or not the copy is made
         if restored is None:
             lease.source = None
             return None  # nothing half done is reachable; the source is intact
-        tick = pool._next_tick()
-        source.last_used = tick  # the source's recency is renewed
         roots = {r for r in source.roots if r <= boundary}
         if boundary < source.boundary:
             source.roots.add(boundary)

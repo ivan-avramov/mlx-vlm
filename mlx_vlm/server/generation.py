@@ -236,6 +236,13 @@ def _close_batch(engine):
             logger.exception("Error closing generation batch")
 
 
+def _turboquant_metal() -> bool:
+    """Fork (M87 s2): whether TurboQuant's Metal kernels run here."""
+    from ..turboquant import _metal_available
+
+    return bool(_metal_available())
+
+
 def get_prefill_step_size():
     return int(os.environ.get("PREFILL_STEP_SIZE", DEFAULT_PREFILL_STEP_SIZE))
 
@@ -2272,23 +2279,28 @@ class ResponseGenerator:
         context = get_configured_context_limit() or 0
         capacity = max(int(get_kv_prealloc_tokens() or 0), int(context))
         # One actual floor from the resolved layout and codec (never 0).
-        floor = _apc_serial.measure_floor_bytes(
-            self.model,
-            capacity,
-            **{
-                key: getattr(self, key, None)
-                for key in (
-                    "kv_bits",
-                    "kv_group_size",
-                    "kv_quant_scheme",
-                    "quantized_kv_start",
-                    "kv_key_bits",
-                    "kv_value_bits",
-                    "kv_key_scheme",
-                    "kv_value_scheme",
-                )
-            },
-        )
+        kv_options = {
+            key: getattr(self, key, None)
+            for key in (
+                "kv_bits",
+                "kv_group_size",
+                "kv_quant_scheme",
+                "quantized_kv_start",
+                "kv_key_bits",
+                "kv_value_bits",
+                "kv_key_scheme",
+                "kv_value_scheme",
+            )
+        }
+        floor = _apc_serial.measure_floor_bytes(self.model, capacity, **kv_options)
+        # Fork (M87 s2, scope 7): the floor's part on layers whose batch cache
+        # keeps every row's full floor, read from the same layout (only a
+        # quantized KV layout can hold one).
+        pinned = 0
+        if any(kv_options.get(k) for k in ("kv_bits", "kv_key_bits", "kv_value_bits")):
+            pinned = _apc_serial.measure_pinned_floor_bytes(
+                self.model, capacity, **kv_options
+            )
         # Scope 5 (C462): each step's workspace bound, from the model config,
         # the served prefill step and the resolved layout / attention kernels.
         step = getattr(self, "prefill_step_size", None)
@@ -2302,6 +2314,8 @@ class ResponseGenerator:
             kv_quant_scheme=getattr(self, "kv_quant_scheme", None),
             tq4_mode=getattr(self, "tq4_attention", None),
             attention_policy=getattr(self, "attention_policy", None),
+            # Fork (M87 s2): the codec's own kernel check, read where it runs.
+            host_kernels=not _turboquant_metal(),
         )
         if workspace is None:
             # The served path never charges a zero workspace (C462).
@@ -2331,6 +2345,7 @@ class ResponseGenerator:
             floor_bytes=floor,
             workspace=workspace,
             drafter=drafter,
+            pinned_floor_bytes=pinned,
         )
         try:
             pool.check_feasible()
@@ -4266,12 +4281,25 @@ class ResponseGenerator:
                     # charged what it adds, not the checkpoint it holds.
                     if self.__dict__.get("_admission_waiting"):
                         continue
-                    charge = admission.charge_for(
-                        prompt_tokens=held.charge.width,
-                        max_tokens=0,
-                        key=key,
-                        holds=sizes[session],
-                    )
+                    if isinstance(checkpoint, tuple):
+                        # Paused before its first decode token: it holds its
+                        # prompt inputs, no KV, and prefills again on resume.
+                        # Charged like new work; the inputs it holds stay
+                        # counted once, in the continuation budget.
+                        _, prompt, max_tokens, inputs = checkpoint[:4]
+                        charge = admission.charge_for(
+                            prompt_tokens=len(prompt),
+                            max_tokens=max_tokens,
+                            inputs=inputs if isinstance(inputs, dict) else None,
+                            key=key,
+                        )
+                    else:
+                        charge = admission.charge_for(
+                            prompt_tokens=held.charge.width,
+                            max_tokens=0,
+                            key=key,
+                            holds=sizes[session],
+                        )
                     charge.owner = held
                     decision = admission.decide(charge, held.windows)
                     if decision == "wait":

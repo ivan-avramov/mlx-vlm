@@ -686,3 +686,226 @@ def test_what_a_retired_turn_leaves_for_the_next_request(ending):
         earlier = prompt + echo[:2] + [77, 78]
         assert _select(pool, earlier, chat="X")[2] == ("live", len(prompt))
         pool.end_request(False)
+
+
+# ---------------------------------------------------------------------------
+# Fix round 2: what a drop frees, roots under pressure, a failed end, a copy
+# ---------------------------------------------------------------------------
+
+BIG = 1 << 20  # one rewind point's bytes here, so points dominate a record
+
+
+def _live(pool):
+    """Resident bytes: the records' KV, and every rewind point anything still
+    references counted once (by the garbage collector, not the records)."""
+    import gc
+
+    gc.collect()
+    held = {id(o) for o in gc.get_objects() if isinstance(o, serial.RewindPoint)}
+    kv = sum(
+        serial.cache_nbytes(r.layers) for r in pool.records if r.layers is not None
+    )
+    return kv + BIG * len(held)
+
+
+@pytest.fixture
+def big(monkeypatch):
+    """A pool whose points weigh ``BIG`` each, its resident bytes ``_live``."""
+    from dataclasses import replace
+
+    capture = serial.capture_point
+    monkeypatch.setattr(
+        serial,
+        "capture_point",
+        lambda *a, **k: replace(capture(*a, **k), nbytes=BIG),
+    )
+    pool = _pool(max_hot=4)
+    pool.reader = lambda: _live(pool)
+    return pool
+
+
+def _root_cost(record, boundary):
+    """``(size, conversion peak)`` of leaving ``record``'s root at ``boundary``."""
+    from mlx_vlm.apc_adapters import cache_memory_components
+
+    components = cache_memory_components(record.layers, boundary)
+    size = sum(c.source_bytes for c in components)
+    return size, size + max((c.source_bytes for c in components), default=0)
+
+
+def test_a_dropped_records_points_are_gone_before_the_next_victim(big):
+    """Item 3: room for what one chat gives drops that chat only: its points
+    are free once it is dropped, before the next decision."""
+    pool = big
+    for i, chat in enumerate("abc"):
+        prompt = SYS + _user(8, 300 + 40 * i)
+        _turn(pool, prompt, chat=chat, points={45: "interval", 47: "anchor"})
+    for record in list(pool.records):
+        pool._compacted(record, release=True)
+    a = pool.records[0]
+    whole = serial.cache_nbytes(a.layers) + BIG * len(a.points)
+    pool.limit_bytes = _live(pool) + BIG  # room for one point
+    assert pool.make_room(whole - BIG)
+    assert [r.chat_id for r in pool.records if not r.root] == ["b", "c"], _losses(pool)
+    assert not a.points  # a dropped record holds no point
+
+
+def test_reclaimable_promises_no_point_a_staying_record_shares(big):
+    """Item 3: a point that a record which stays shares is not freed by
+    dropping its other holder, so it is not promised either."""
+    pool = big
+    _turn(pool, SYS + _user(30, 300), chat="x", points={45: "interval", 55: "anchor"})
+    x = _chat(pool, "x")
+    _turn(pool, SYS + _user(18, 300) + [999], chat="y")  # copied from x at 55
+    y = _chat(pool, "y")
+    shared = {id(p) for p in x.points.values()} & {id(p) for p in y.points.values()}
+    assert shared
+    promised = pool.reclaimable(protect=(y,))
+    before = _live(pool)
+    pool._drop(x, "evicted")
+    del x
+    freed = before - _live(pool)
+    assert 0 < promised <= freed, (promised, freed)
+
+
+def _rooted(pool):
+    """Chat x, compact, the last holder of the root at ``len(SYS)``."""
+    _turn(pool, SYS + _user(8, 200), chat="x", points={len(SYS): "anchor"})
+    _turn(pool, SYS + _user(8, 400), chat="y")  # shares x's root
+    pool._drop(_chat(pool, "y"), "evicted")
+    x = _chat(pool, "x")
+    assert len(SYS) in x.roots
+    pool._compacted(x, release=True)
+    return x
+
+
+def test_a_root_is_left_when_memory_is_short_and_it_fits_in_its_owners_place(big):
+    """Item 4: room to convert the root while x is there, not for the
+    request beside x; once x is gone, root and request fit: the root stays."""
+    pool = big
+    x = _rooted(pool)
+    assert len(x.points) >= 3
+    _, cost = _root_cost(x, len(SYS))
+    assert cost <= BIG
+    pool.limit_bytes = _live(pool) + BIG
+    assert pool.make_room(2 * BIG)
+    assert [(r.root, r.boundary) for r in pool.records] == [(True, len(SYS))]
+
+
+def test_a_root_whose_conversion_does_not_fit_is_not_left(big):
+    """Item 4: the conversion does not fit while x is there: x goes whole
+    and the request fits."""
+    pool = big
+    x = _rooted(pool)
+    _, cost = _root_cost(x, len(SYS))
+    pool.limit_bytes = _live(pool) + cost - 1
+    assert pool.make_room(cost)
+    assert pool.records == [] and (len(x.label), "evicted") in _losses(pool)
+
+
+def test_a_root_is_not_left_where_the_request_would_then_not_fit(big):
+    """Item 4: the conversion fits, but root and request together do not
+    once x is gone: the root goes, the request fits."""
+    pool = big
+    x = _rooted(pool)
+    size, cost = _root_cost(x, len(SYS))
+    live = _live(pool)
+    pool.limit_bytes = live + cost
+    after = live - serial.cache_nbytes(x.layers) - BIG * len(x.points)
+    charge = pool.limit_bytes - after - (size + BIG) // 2  # fits without the root
+    assert charge > cost  # so x must go
+    assert pool.make_room(charge)
+    assert pool.records == []
+
+
+def _root_above_a_cut(pool):
+    """Chat x, hot, the last holder of a root at 45, above its anchor at 40."""
+    points = {len(SYS): "anchor", 45: "anchor"}
+    _turn(pool, SYS + _user(10, 200), chat="x", points=points)
+    x = _chat(pool, "x")
+    _turn(pool, list(x.tokens[:45]) + [999, 998], chat="y")  # a root at 45
+    pool._drop(_chat(pool, "y"), "evicted")
+    assert 45 in x.roots
+    return x
+
+
+def test_a_cut_leaves_no_root_the_admitted_charge_would_not_fit_beside(big):
+    """Item 4, the cut (``below``): nothing is freed, so the root stays only
+    when it fits beside the charge already admitted for the request."""
+    pool = big
+    x = _root_above_a_cut(pool)
+    size, cost = _root_cost(x, 45)
+    pool.limit_bytes = _live(pool) + cost
+    charge = cost - size // 2  # fits alone, not beside the root
+    pool._leave_root(x, below=len(SYS), charge=charge)
+    assert not [r for r in pool.records if r.root]
+    pool._leave_root(x, below=len(SYS), charge=cost - size)
+    assert [r.boundary for r in pool.records if r.root] == [45]
+
+
+def test_an_edit_below_a_root_passes_the_admitted_charge(big):
+    """Item 4: the route that cuts x in place for an edit passes the charge
+    it admitted to ``_leave_root``, so the root never takes its room."""
+    pool = big
+    x = _root_above_a_cut(pool)
+    prompt = SYS + _user(3, 200) + [777, 776, 775]  # an edit at 43: cut to 40
+    total = len(prompt)
+    need = pool.manager.memory_plan.serial_bytes(
+        x.state.cache, len(SYS), FLOOR, min(512, total - len(SYS)), live=True
+    ) + pool.prefill_workspace(total - len(SYS), total, 512)
+    left, leave = [], pool._leave_root
+
+    def spy(record, **kw):
+        left.append(kw)
+        return leave(record, **kw)
+
+    pool._leave_root = spy
+    restored, n, route = _select(pool, prompt, chat="x")
+    assert route == ("live", len(SYS)) and restored is not None
+    assert left and left[-1].get("charge") == need
+    pool.end_request(False)
+
+
+def test_a_failed_cut_at_the_end_of_a_turn_leaves_no_record_to_match(big, monkeypatch):
+    """Item 5: cutting to the prompt end raises something other than a
+    ConversionError (an MLX evaluation): the half-cut record goes, its loss
+    recorded under its own boundary and chat."""
+    pool = big
+    _turn(pool, SYS + _user(10, 200), chat="x")
+    x = _chat(pool, "x")
+    origin = x.boundary
+    prompt = list(x.tokens) + _user(6, 300)
+    restored, n, route = _select(pool, prompt, chat="x")
+    assert route[0] == "live"
+    pool.mark_written()
+    _advance(restored, len(prompt) - 2)
+    cut = serial.cut_layers
+
+    def failing(*a, **k):
+        cut(*a, **k)
+        raise RuntimeError("eval failed")
+
+    monkeypatch.setattr(serial, "cut_layers", failing)
+    pool.mark_unfinished()
+    pool.end_request(False)
+    monkeypatch.setattr(serial, "cut_layers", cut)
+    assert x not in pool.records and x.layers is None
+    assert {"chat_boundary": origin, "reason": "abnormal_exit", "chat_id": "x"} in (
+        pool.log
+    )
+
+
+def test_a_copy_that_fails_renews_its_source(big, monkeypatch):
+    """Item 6: the source of a copy is used whether or not the copy is made."""
+    pool = big
+    _turn(pool, SYS + _user(10, 200), chat="x", points={len(SYS): "anchor"})
+    x = _chat(pool, "x")
+    before = x.last_used
+
+    def failing(*a, **k):
+        raise RuntimeError("copy failed")
+
+    monkeypatch.setattr(serial, "prefix_layers", failing)
+    _select(pool, SYS + _user(5, 900), chat="y")
+    pool.end_request(False)
+    assert x.last_used > before

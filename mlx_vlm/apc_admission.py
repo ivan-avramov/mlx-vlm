@@ -31,6 +31,18 @@ import mlx.core as mx
 ROW_TRANSIENT = 2
 ROW_COPIES = 1 + ROW_TRANSIENT
 
+#: The pinned part of a row (layers whose batch cache keeps the full floor
+#: for every row: ``BatchTurboQuantKVCache.extend`` and ``filter`` end in
+#: ``_reserve_capacity``).  Measured on the engine (fix round 2): a group of N
+#: such rows holds N floors; a join into n rows peaks at most at the old
+#: group, the incoming row and the new group (2n + 2 floors, 2.9 measured for
+#: n = 1); a filter of N rows to N - 1 whose survivors are shorter than the
+#: leaver gathers the survivors, trims them and reserves their floors again
+#: while the old group lives (3N - 2 floors: 4.0 at N = 2, 7.0 at N = 3); a
+#: decode step writes in place.  So a group that reaches N rows is charged
+#: ``(PINNED_COPIES * N - 2)`` floors on this part (``_pinned_need``).
+PINNED_COPIES = 3
+
 #: The KV cache's allocation step (tokens).
 _STEP = 256
 
@@ -331,6 +343,8 @@ class Charge:
     #: A join's raise of its peers' KV parts, applied when it is admitted:
     #: ``[(peer, bytes)]``, included in ``nbytes`` until then.
     raises: list = field(default_factory=list)
+    #: The part of ``kv`` on pinned layers (``PINNED_COPIES``); never raised.
+    pinned: int = 0
 
     def bind(self, uid, info) -> None:
         self.uid, self.info = uid, info
@@ -364,15 +378,40 @@ class WorkerAdmission:
         pool.admission = self
 
     # -- the charge ---------------------------------------------------------
-    def row_bytes(self, tokens: int) -> int:
-        """One row's KV at ``tokens``: the pool's measured floor at the
-        capacity, scaled up for a row wider than it (rounded to the step)."""
+    def _pinned_floor(self) -> int:
+        """The part of the floor on pinned layers (read from the served
+        layout at load, ``SerialSlotPool.pinned_floor_bytes``)."""
         floor = int(self.pool.floor_bytes)
-        workspace = self.pool.workspace
-        capacity = int(getattr(workspace, "capacity", 0) or 0)
-        width = -(-max(1, int(tokens)) // 256) * 256
+        return max(0, min(floor, int(getattr(self.pool, "pinned_floor_bytes", 0))))
+
+    def _floor(self) -> int:
+        """The part of the floor the batch cache sizes to its tokens once rows
+        are merged (every layer that is not pinned)."""
+        return int(self.pool.floor_bytes) - self._pinned_floor()
+
+    def _scaled(self, floor: int, tokens: int) -> int:
+        width = -(-max(1, int(tokens)) // _STEP) * _STEP
+        capacity = self._capacity()
         if capacity and width > capacity:
             return -(-floor * width // capacity)
+        return floor
+
+    def row_bytes(self, tokens: int) -> int:
+        """One row's KV at ``tokens`` on the unpinned layers: the floor at the
+        capacity, scaled up for a row wider than it (rounded to the step)."""
+        return self._scaled(self._floor(), tokens)
+
+    def _pinned_need(self, rows: int, width: int, holds: int) -> int:
+        """What a group of ``rows`` rows needs on the pinned layers, charged
+        to all of them together (``PINNED_COPIES``): one floor for a lone
+        row (it writes in place), ``3N - 2`` floors for N rows; a lone row
+        wider than the floor grows by a copy, and a lone resumed row copies
+        its checkpoint (``holds``) into a new floor."""
+        floor = self._scaled(self._pinned_floor(), width)
+        if rows > 1:
+            return (PINNED_COPIES * rows - 2) * floor
+        if holds or self._grows(width):
+            return 2 * floor
         return floor
 
     def charge_for(
@@ -401,6 +440,13 @@ class WorkerAdmission:
           part of this charge until it is admitted, then the peers' own, so
           the survivors stay covered when it leaves first).
 
+        These rules price the unpinned layers.  The pinned layers (a batch
+        cache that keeps every row's full floor, ``PINNED_COPIES``) are
+        priced per group: what the group needs with this row
+        (``_pinned_need``) less what its peers are charged there, at least
+        one floor; a group that loses a row keeps what it needs for its
+        smaller size, so nothing is raised there.
+
         ``holds``: what a resumed continuation's checkpoint already holds
         resident (it decodes on, so no prefill or embeddings).  Plus the
         larger of its prefill chunk's and decode step's workspace, its prompt
@@ -425,25 +471,54 @@ class WorkerAdmission:
             embeds = 3 * prompt * _int(text, "hidden_size") * _ACTIVATION
         towers = media_bytes(self.model, inputs) if media else 0
         extra = work + embeds + towers
-        alone = self._lone_kv(tokens, holds) + extra
+        widen = 0
+        if peers and self._pinned_floor():
+            # A batch attends over its padded width in every row: on the
+            # pinned layout the join pays its own step and its peers' growth
+            # at that width (measured: a short row beside one near the floor).
+            step = pool.step_workspace(1, width)
+            widen = max(0, step - work) + sum(
+                max(0, step - pool.step_workspace(1, c.width)) for c in peers
+            )
+        # A checkpoint holds its pinned floor whole; the rest of it counts
+        # against the unpinned layers' need.
+        pinned_holds = min(holds, self._scaled(self._pinned_floor(), tokens))
+        holds_rest = holds - pinned_holds
+        lone_pinned = max(0, self._pinned_need(1, tokens, holds) - pinned_holds)
+        resumed = bool(holds)
+        alone = self._lone_kv(tokens, holds_rest, resumed) + lone_pinned + extra
         raises = []
         if peers:
             merged = self._merged_kv(width)
-            raises = [(c, merged - c.kv) for c in peers if c.kv < merged]
-            after = sum(max(c.kv, merged) for c in peers)
-            peak = self._join_peak(width, peers, holds or self.row_bytes(tokens))
-            kv = max(merged, peak - holds - after)
+            raises = [
+                (c, merged - c.kv + c.pinned) for c in peers if c.kv - c.pinned < merged
+            ]
+            after = sum(max(c.kv - c.pinned, merged) for c in peers)
+            peak = self._join_peak(width, peers, holds_rest or self.row_bytes(tokens))
+            kv = max(merged, peak - holds_rest - after) if self._floor() else 0
+            # The pinned layers: what the group of n + 1 needs less what its
+            # rows are charged there already (never less than a floor).
+            group = self._pinned_need(len(peers) + 1, width, 0)
+            share = max(
+                self._scaled(self._pinned_floor(), width),
+                group - sum(c.pinned for c in peers),
+            )
+            pinned = max(0, share - pinned_holds)
         else:
-            kv = self._lone_kv(width, holds)
+            kv = self._lone_kv(width, holds_rest, resumed)
+            pinned = max(0, self._pinned_need(1, width, holds) - pinned_holds)
+        if not self._floor():
+            raises = []
         lift = sum(amount for _, amount in raises)
         return Charge(
-            nbytes=int(kv + extra + lift),
+            nbytes=int(kv + pinned + extra + widen + lift),
             width=width,
             key=key,
             holds=holds,
             alone=int(alone),
-            kv=int(kv),
+            kv=int(kv + pinned),
             raises=raises,
+            pinned=int(pinned),
         )
 
     def _capacity(self) -> int:
@@ -454,9 +529,9 @@ class WorkerAdmission:
         grown cache holds it: sized to its tokens, not to the floor."""
         capacity = self._capacity()
         if not capacity:
-            return int(self.pool.floor_bytes)  # no capacity: the floor
+            return self._floor()  # no capacity: the floor
         width = -(-max(1, int(tokens)) // _STEP) * _STEP
-        return -(-int(self.pool.floor_bytes) * width // capacity)
+        return -(-self._floor() * width // capacity)
 
     def _merged_kv(self, width: int) -> int:
         """A row of a cache that has left its floor (merged by a join, grown
@@ -486,11 +561,12 @@ class WorkerAdmission:
         capacity = self._capacity()
         return bool(capacity) and -(-max(1, int(width)) // _STEP) * _STEP > capacity
 
-    def _lone_kv(self, width: int, holds: int) -> int:
+    def _lone_kv(self, width: int, holds: int, resumed: bool = False) -> int:
         """A row alone in its group: its floor if it stays inside it, else a
         merged row's need; a resumed checkpoint grows from what it holds like
-        a merged row (with no capacity known: its row less what it holds)."""
-        if holds:
+        a merged row (with no capacity known: its row less what it holds).
+        The unpinned layers only."""
+        if holds or resumed:
             if not self._capacity():
                 return max(0, self.row_bytes(width) - holds)
             return max(0, self._merged_kv(width) - holds)
