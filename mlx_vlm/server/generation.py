@@ -1638,6 +1638,8 @@ class _Admitted:
         self.uid = None  # reserved, its context sent, while it waits
         self.version = None  # the ledger's version at its last attempt
         self.beat = 0.0
+        # The allocator-cache limit is held before the first edge.
+        pool.begin_outside(self.windows)
         self.windows.begin("admission")
 
     def heartbeat(self, sink) -> None:
@@ -1650,9 +1652,12 @@ class _Admitted:
     def retire(self, outcome="done", reason=None) -> None:
         if self.report.published:
             return
-        if outcome != "refused" and self.windows.current_kind != "admission":
-            self.windows.begin("retire")
-        report = self.report.finish(outcome, reason)
+        try:
+            if outcome != "refused" and self.windows.current_kind != "admission":
+                self.windows.begin("retire")
+            report = self.report.finish(outcome, reason)
+        finally:
+            self.report.pool.finish_outside(self.windows)
         if outcome == "done":  # the final chunk left before the rows were released
             _publish_terminal_apc_memory(
                 self.report.request_id, outcome, reason, report
@@ -2834,22 +2839,30 @@ class ResponseGenerator:
             serial_pool = (
                 getattr(self, "serial_pool", None) if apc_manager is not None else None
             )
-            # Fork (M87 s2): a request that waited has its admission window open.
-            waited = getattr(serial_request, "admission", None)
-            if serial_pool is not None and waited is not None:
-                serial_windows, serial_report = waited.windows, waited.report
-                serial_pool.begin_request(serial_windows)
-                self.__dict__["_serial_memory_report"] = serial_report
-            elif serial_pool is not None:
-                serial_windows = _apc_serial.MemoryWindows(serial_request.request_id)
+            if serial_pool is not None:
+                # Fork (M87 s2): a chat that waited for running rows goes on in
+                # the windows and the report it opened then.
+                waited = getattr(serial_request, "admission", None)
+                if waited is not None and waited.report.published:
+                    waited = None  # cancelled while it waited: that is reported
+                serial_windows = (
+                    waited.windows
+                    if waited is not None
+                    else _apc_serial.MemoryWindows(serial_request.request_id)
+                )
                 # The pool sets its allocator-cache limit before the first edge.
                 serial_pool.begin_request(serial_windows)
-                serial_report = _SerialMemoryReport(
-                    serial_pool, serial_windows, serial_request.request_id
+                serial_report = (
+                    waited.report
+                    if waited is not None
+                    else _SerialMemoryReport(
+                        serial_pool, serial_windows, serial_request.request_id
+                    )
                 )
                 # Published by the request-lifetime cleanup if setup fails.
                 self.__dict__["_serial_memory_report"] = serial_report
-                serial_windows.begin("admission")
+                if waited is None:
+                    serial_windows.begin("admission")
                 gen_kwargs["prompt_cache_state"] = None
                 gen_kwargs["_serial_pool"] = serial_pool
                 gen_kwargs["_serial_chat_id"] = args.serial_chat_id  # M87 s2
@@ -3787,6 +3800,7 @@ class ResponseGenerator:
                 self.__dict__.pop("worker_admission", None)  # Fork (M87 s2)
                 if pool is not None:
                     pool.admission = None
+                    pool.outside.clear()
                     pool.release_cache_limit()
                     # The worker owns serial-pool teardown (unload, model swap):
                     # every slot and entry, on this thread, each loss recorded

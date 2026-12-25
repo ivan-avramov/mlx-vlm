@@ -494,6 +494,129 @@ def test_the_success_trace(host, capsys):
     assert {"records", "kv_backings", "losses"} <= set(line)
 
 
+def test_the_allocator_cache_is_held_down_in_every_window_of_a_request(host, capsys):
+    """Session 45, the served capacity run: room was made for a completions
+    request, and its row ended, with the allocator's cache allowed its normal
+    size, so its windows could not be bounded by the limit.  Admitted at once,
+    after a wait, or refused: the cache limit is the reserve from the first
+    window to the last, and is restored when no request is left."""
+    before = mx.set_cache_limit(1 << 40)
+    host.limit(host.charge + host.charge // 2)
+    host.steps[1] = 6
+    host.hooks.append(lambda engine: time.sleep(0.005))
+    with _Running(host):
+        first = host.batch(1, tokens=6)
+        _when(lambda: host.engines and host.engines[0].active)
+        waiter = host.batch(2, tokens=2)
+        assert drain(first)[:2] == (6, None) and drain(waiter)[:2] == (2, None)
+        _when(lambda: not host.ledger.charges)
+        host.limit(0)
+        assert isinstance(
+            drain(host.batch(3, tokens=2))[1], apc.APCColdCapacityUnavailable
+        )
+        _when(lambda: host.pool._saved_cache_limit is None)
+        assert mx.set_cache_limit(before) == 1 << 40
+    lines = _memory_lines(capsys.readouterr().err)
+    for rid in ("cmpl-1", "cmpl-2", "cmpl-3"):
+        limits = {w["kind"]: w["cache_limit"] for w in lines[rid]["windows"]}
+        assert max(limits.values()) <= host.pool.reserve_bytes, (rid, limits)
+
+
+def test_a_chat_that_waited_for_a_row_is_served_from_its_record(monkeypatch, capsys):
+    """The real serial route after a wait (session 45): the chat goes through
+    the pool as if it had not waited.  It reuses its own record, not the slot
+    used last, another chat's record stays whole, and its work is in its
+    memory windows."""
+    import threading
+
+    chats = {
+        name: [{"role": "user", "content": " ".join(f"word{i}" for i in words)}]
+        for name, words in (("one", range(1, 40)), ("two", range(20, 60)))
+    }
+
+    def turn(name):
+        answer = _post(
+            "/v1/chat/completions",
+            dict(
+                model="oracle-qwen", messages=chats[name], max_tokens=4, temperature=0
+            ),
+            headers={"x-apc-tenant": "oracle-owner", "x-mlx-vlm-chat-id": name},
+        )
+        assert answer.status_code == 200, answer.text
+        return answer.json()
+
+    with _long_worker(monkeypatch) as (worker, patch):
+        pool, admission = worker.serial_pool, worker.worker_admission
+        pool.limit_bytes = 1 << 40
+        reply = turn("one")["choices"][0]["message"]["content"]
+        turn("two")  # its slot is the last one used
+        chats["one"] += [
+            {"role": "assistant", "content": reply},
+            {"role": "user", "content": "word41 word42"},
+        ]
+        size = {r.chat_id: r.boundary for r in pool.records}
+        assert set(size) == {"one", "two"}
+        waits, answers = [], []
+
+        def may_start(worst):
+            if admission.charges:
+                waits.append(worst)
+            return not admission.charges
+
+        patch.setattr(admission, "serial_may_start", may_start)
+        row = _Client(worker, "row", 400, [])
+        _until(lambda: row.tokens >= 5, time.monotonic() + 30)
+        capsys.readouterr()
+        chat = threading.Thread(target=lambda: answers.append(turn("one")), daemon=True)
+        chat.start()
+        chat.join(60)
+        row.thread.join(60)
+        assert waits and row.tokens == 400 and row.error is None
+        usage = answers[0]["usage"]["prompt_tokens_details"]
+        assert usage["cached_tokens"] >= size["one"] - 4
+        after = {r.chat_id: r.boundary for r in pool.records}
+        assert after["two"] == size["two"] and after["one"] > size["one"]
+        assert pool.lease is None and pool._saved_cache_limit is None
+    lines = _memory_lines(capsys.readouterr().err)
+    (line,) = [v for k, v in lines.items() if k.startswith("chatcmpl-")]
+    kinds = [w["kind"] for w in line["windows"]]
+    assert kinds[0] == "admission" and kinds[-3:] == ["prefill", "decode", "retire"]
+
+
+def test_a_chat_cancelled_while_it_waits_leaves_nothing_behind(monkeypatch):
+    """Cancelled at the serial gate: its admission is over, nothing runs."""
+    with _long_worker(monkeypatch) as (worker, patch):
+        pool, admission = worker.serial_pool, worker.worker_admission
+        pool.limit_bytes = 1 << 40
+        patch.setattr(
+            admission, "serial_may_start", lambda worst: not admission.charges
+        )
+        row = _Client(worker, "row", 400, [])
+        _until(lambda: row.tokens >= 5, time.monotonic() + 30)
+        request = generation.QueuedGenerationRequest(
+            rqueue=Queue(),
+            raw_inputs={"input_ids": mx.array([[1, 2, 3, 4]])},
+            prompt_tokens=4,
+            args=Args(max_tokens=3),
+            request_id="chatcmpl-gone",
+            serial_cancel=Event(),
+        )
+        worker.requests.put(request)
+        _until(
+            lambda: getattr(request, "admission", None) is not None,
+            time.monotonic() + 30,
+        )
+        request.serial_cancel.set()
+        row.thread.join(60)
+        assert row.tokens == 400 and row.error is None
+        _until(
+            lambda: request.admission.report.published and not admission.charges,
+            time.monotonic() + 30,
+        )
+        _until(lambda: pool._saved_cache_limit is None, time.monotonic() + 5)
+        assert pool.records == [] and pool.lease is None
+
+
 def test_the_failure_trace(host, capsys):
     """Paused continuations hold so much that the request cannot fit even
     with an empty pool: it gets stage 1's capacity error at once, nothing is

@@ -1831,6 +1831,9 @@ class SerialSlotPool:
         # The routed request's cancel check while it makes room (scope 4).
         self._cancel_check: Optional[Callable[[], bool]] = None
         self._saved_cache_limit: Optional[int] = None
+        #: Windows of requests outside the pool, from their admission to their
+        #: report (stage 2 scope 7): the allocator-cache limit is held for them.
+        self.outside: List[MemoryWindows] = []
         # Stage 2 scope 7: the charges of work outside the pool (``WorkerAdmission``).
         self.admission: Optional["WorkerAdmission"] = None
         self.baseline_bytes = (
@@ -2351,12 +2354,27 @@ class SerialSlotPool:
         self._prefill_plan = None
         if windows is not None:
             self.hold_cache_limit()
+            if windows in self.outside:  # it waited: from here it is the pool's
+                self.outside.remove(windows)
 
     def finish_request(self) -> None:
         """End the request's scope: restore the allocator-cache limit."""
         self.windows = None
         self._cancel_check = None
         self._prefill_plan = None
+        self.release_cache_limit()
+
+    def begin_outside(self, windows: MemoryWindows) -> None:
+        """A request the pool does not serve, or one that waits, opens its
+        first window: the allocator-cache limit is held until its last closes
+        (a total-resident bound uses the limit in force)."""
+        self.outside.append(windows)
+        self.hold_cache_limit()
+
+    def finish_outside(self, windows: MemoryWindows) -> None:
+        """Its last window has closed."""
+        if windows in self.outside:
+            self.outside.remove(windows)
         self.release_cache_limit()
 
     def hold_cache_limit(self) -> None:
@@ -2367,10 +2385,13 @@ class SerialSlotPool:
             mx.set_cache_limit(min(previous, max(0, self.reserve_bytes)))
 
     def release_cache_limit(self) -> None:
-        """Restore it, unless a serial request or a charged batch row still
-        runs (stage 2 scope 7: their allowance needs the same limit)."""
+        """Restore it, unless a serial request, a charged batch row or a request
+        outside the pool with open windows is left (stage 2 scope 7: their
+        allowance needs the same limit)."""
         admission = self.admission
-        if self.windows is not None or (admission is not None and admission.charges):
+        if self.windows is not None or self.outside:
+            return
+        if admission is not None and admission.charges:
             return
         previous, self._saved_cache_limit = self._saved_cache_limit, None
         if previous is not None:
