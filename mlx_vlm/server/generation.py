@@ -236,8 +236,9 @@ def _close_batch(engine):
             logger.exception("Error closing generation batch")
 
 
+# Fork: (M87 s2) whether TurboQuant's Metal kernels run here (upstream has no
+# serial pool that charges their workspace).
 def _turboquant_metal() -> bool:
-    """Fork (M87 s2): whether TurboQuant's Metal kernels run here."""
     from ..turboquant import _metal_available
 
     return bool(_metal_available())

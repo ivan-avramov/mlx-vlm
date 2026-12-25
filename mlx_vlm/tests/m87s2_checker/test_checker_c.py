@@ -912,7 +912,7 @@ def test_a_real_join_peaks_above_my_round_one_bound_and_within_the_charges(
     """[I, fix 2] On the real engine and allocator the bound I suggested in
     round 1, 2(N+1)F for N rows joined by one (N = 1: 4F), is not an upper
     bound; the new charges still cover the true peak at every ledger step."""
-    from mlx_vlm.tests.test_m87s2_admission import _Client, _long_worker, _Meter, _until
+    from mlx_vlm.tests.test_m87s2_admission import _Client, _Gate, _long_worker, _Meter
 
     active, cached = mx.get_active_memory, mx.get_cache_memory
     finished, clients = [], []
@@ -924,9 +924,9 @@ def test_a_real_join_peaks_above_my_round_one_bound_and_within_the_charges(
         pool.limit_bytes = 1 << 40
         meter = _Meter(worker, patch, active)
         floor = pool.floor_bytes
+        gate = _Gate(worker, [7600], deadline)
         for name, (budget, start) in zip("AB", [(7672, None), (40, 7600)]):
-            if start is not None:
-                _until(lambda: clients[0].tokens >= start, deadline)
+            gate.wait(start)
             clients.append(_Client(worker, name, budget, finished))
         for client in clients:
             client.thread.join(max(0.1, deadline - time.monotonic()))

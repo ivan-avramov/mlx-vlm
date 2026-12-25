@@ -14,6 +14,7 @@ Three layers, each the cheapest that can show its behaviour:
 """
 
 import asyncio
+import gc
 import importlib
 import json
 import time
@@ -1019,6 +1020,7 @@ class _Meter:
 
         def on_decide(charge, windows=None):
             if self.base is None:
+                gc.collect()  # what an earlier test left would hide in the base
                 mx.synchronize()
                 self.base, self.peak = active(), 0
                 self._reset()
@@ -1217,6 +1219,34 @@ def _until(predicate, deadline):
         time.sleep(0.001)
 
 
+class _Gate:
+    """Holds the worker where the next request must be queued: when the first
+    row has produced ``starts[i]`` tokens the worker waits, there, until the
+    request arrives.  Seen from a client's thread the row may be many tokens
+    further on a busy machine, and the join would be another one."""
+
+    def __init__(self, worker, starts, deadline):
+        self.deadline = deadline
+        self.reached = {s: Event() for s in starts if s is not None}
+        waiting, publish, first, count = sorted(self.reached), worker._publish, [], [0]
+
+        def held(responses, active, engine):
+            publish(responses, active, engine)
+            first.extend(r.uid for r in responses[:1] if not first)
+            count[0] += sum(r.uid == first[0] for r in responses)
+            while waiting and count[0] >= waiting[0]:
+                self.reached[waiting.pop(0)].set()
+                while worker.requests.empty() and time.monotonic() < deadline:
+                    time.sleep(0.0005)
+
+        worker._publish = held
+
+    def wait(self, start):
+        if start is not None:
+            left = max(0.1, self.deadline - time.monotonic())
+            assert self.reached[start].wait(left), "the scenario ran out of time"
+
+
 def _long_worker(monkeypatch, capacity=4096, packed=False):
     from mlx_vlm.tests import test_native_retention_capacity as retention
 
@@ -1288,9 +1318,9 @@ def test_rows_joined_at_different_times_stay_within_their_charges(
         pool.limit_bytes = 1 << 40
         meter = _Meter(worker, patch, active)
         floor = pool.floor_bytes
+        gate = _Gate(worker, [start for _, start in rows], deadline)
         for name, (budget, start) in zip("ABC", rows):
-            if start is not None:
-                _until(lambda: clients[0].tokens >= start, deadline)
+            gate.wait(start)
             clients.append(_Client(worker, name, budget, finished))
         for client in clients:
             client.thread.join(max(0.1, deadline - time.monotonic()))
@@ -1387,9 +1417,9 @@ def test_rows_of_either_layout_stay_within_their_charges(monkeypatch, scenario, 
         pool.limit_bytes = 1 << 40
         meter = _Meter(worker, patch, active)
         floor = pool.floor_bytes
+        gate = _Gate(worker, [start for _, start in rows], deadline)
         for name, (budget, start) in zip("ABC", rows):
-            if start is not None:
-                _until(lambda: clients[0].tokens >= start, deadline)
+            gate.wait(start)
             clients.append(_Client(worker, name, budget, finished))
         for client in clients:
             client.thread.join(max(0.1, deadline - time.monotonic()))
