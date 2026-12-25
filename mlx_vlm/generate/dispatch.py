@@ -14,6 +14,7 @@ import mlx.nn as nn
 from transformers import PreTrainedTokenizer
 
 from .. import apc as _apc
+from .. import apc_serial as _apc_serial  # Fork (M87 s2): media identity
 from .._generation_stream import on_generation_stream
 from ..apc_adapters import (
     cache_memory_components,  # Fork: measure cold-prefix storage before allocation.
@@ -69,6 +70,7 @@ from .common import (  # Fork: the snapshot-ring helpers (_capture/_restore_*, _
     _trim_cache,
     resolve_sampling_defaults,
     session_retain_prompt_end,
+    text_offset_in_positions,
     wired_limit,
 )
 from .image import DEFAULT_IMAGE_SIZE, DEFAULT_IMAGE_TASK, run_image_generation_cli
@@ -774,6 +776,23 @@ def _prepare_generation_inputs(model, processor, prompt, image, audio, video, kw
     )
 
 
+def _cache_picture_features(model, vision_cache, pixel_values, kwargs) -> None:
+    """Fork (M87 s2, scope 5): the vision cache's encoding of a request's
+    pictures, as ``stream_generate`` does before routing elsewhere."""
+    image_key = processed_image_key(pixel_values, **kwargs)
+    features = vision_cache.get(image_key)
+    if features is None and hasattr(model, "encode_images"):
+        features = model.encode_images(pixel_values, **kwargs)
+        mx.eval(*features)
+        vision_cache.put(image_key, features)
+    elif features is None and hasattr(model, "encode_image"):
+        features = model.encode_image(pixel_values)
+        mx.eval(features)
+        vision_cache.put(image_key, features)
+    if features is not None:
+        kwargs["cached_image_features"] = features
+
+
 def _prime_cached_prefix_rope_state(
     model: nn.Module,
     full_input_ids: mx.array,
@@ -1420,6 +1439,9 @@ def stream_generate(
     serial_windows = serial_pool.windows if serial_pool is not None else None
     # Fork (M87 s2): the resolved chat id says whose record a match is.
     serial_chat_id = kwargs.pop("_serial_chat_id", None)
+    # Fork (M87 s2, scope 5): the inputs the serial admission prepared and
+    # counted; media are read once, so they are generated from, not re-read.
+    serial_inputs = kwargs.pop("_serial_inputs", None)
     if serial_cancelled is not None and serial_cancelled():
         return
     apc_manager: Optional[_apc.APCManager] = kwargs.pop("apc_manager", None)
@@ -1442,6 +1464,12 @@ def stream_generate(
         )
     is_asymmetric_rendering = bool(is_asymmetric_rendering)
 
+    if serial_inputs is not None:
+        # The caller-prepared branch below takes them as prepare_inputs gave them.
+        kwargs.update(
+            {k: v for k, v in serial_inputs.items() if k != "attention_mask"},
+            mask=serial_inputs.get("attention_mask"),
+        )
     input_ids, pixel_values, mask, _ = _prepare_generation_inputs(
         model, processor, prompt, image, audio, video, kwargs
     )
@@ -1471,10 +1499,16 @@ def stream_generate(
 
     vision_time = 0.0
     supplied_features = kwargs.get("cached_image_features")
+    # Fork (M87 s2, scope 5): under the pool a picture is encoded only once
+    # routing has left it to be read (a model that sizes its prompt to the
+    # encoded pictures is encoded first, as before).
+    defer_pictures = serial_pool is not None and not callable(
+        getattr(model, "resolve_generation_inputs", None)
+    )
     if pixel_values is not None:
         vision_start = time.perf_counter()
         # Vision feature caching: reuse cached image features across turns
-        if vision_cache is not None and image is not None:
+        if vision_cache is not None and image is not None and not defer_pictures:
             image_key = processed_image_key(pixel_values, **kwargs)
             cached = vision_cache.get(image_key)
             if cached is not None:
@@ -1572,17 +1606,32 @@ def stream_generate(
         if set(sounds) - {"input_features"}:  # Fork: (C495) most have other names.
             audio_features = [kwargs[name] for name in sounds]
         video_features = kwargs.get("pixel_values_videos")
+        # Fork (M87 s2, scope 5): under the pool media are asked per boundary
+        # (``media_items``), so the request's salt holds none of them.
+        whole = serial_pool is None
         apc_extra_hash = _apc.semantic_extra_hash(
             tenant=apc_tenant,
-            image_hash=image_hash,
+            image_hash=image_hash if whole else 0,
             media={
-                "audio": audio_features if audio_features is not None else audio,
-                "video": video_features if video_features is not None else video,
-                "second_per_grid_ts": video_timing,
+                "audio": (
+                    (audio_features if audio_features is not None else audio)
+                    if whole
+                    else None
+                ),
+                "video": (
+                    (video_features if video_features is not None else video)
+                    if whole
+                    else None
+                ),
+                "second_per_grid_ts": video_timing if whole else (),
                 "embeddings": custom_inputs_embeds,
                 "masks": custom_mask,
-                "position_ids": kwargs.get("position_ids") if serial_apc else None,
-                "rope_deltas": kwargs.get("rope_deltas") if serial_apc else None,
+                "position_ids": (
+                    kwargs.get("position_ids") if serial_apc and whole else None
+                ),
+                "rope_deltas": (
+                    kwargs.get("rope_deltas") if serial_apc and whole else None
+                ),
                 "serial_cache_layout": (
                     tuple(
                         kwargs.get(key)
@@ -1619,6 +1668,33 @@ def stream_generate(
             kwargs.pop(name, None)
         kwargs["prompt_cache"] = kv_cache
 
+    # Fork (M87 s2, scope 5): under the pool, the request's media in positions
+    # (or why it is served uncached), and its retention plan in positions.
+    serial_media, serial_uncached = (), None
+    if serial_pool is not None:
+        # What the processor returned, whatever its type, and every array.
+        identity_inputs = {
+            k: v
+            for k, v in kwargs.items()
+            if k in (serial_inputs or ()) or _apc.is_array_payload(v)
+        }
+        identity_inputs |= {"pixel_values": pixel_values, "mask": mask}
+        if kwargs.get("cached_image_features") is not supplied_features:
+            identity_inputs.pop("cached_image_features", None)  # made from these pixels
+        serial_media, serial_uncached = (
+            ((), "unmarked_media")
+            if unmarked_media
+            else _apc_serial.media_items(
+                model.config, full_input_ids_list, identity_inputs
+            )
+        )
+        if session_retention is not None:
+            session_retention = session_retention.in_positions(
+                full_input_ids_list, multimodal_token_ids
+            )
+    elif getattr(session_retention, "text_ids", None) is not None:
+        session_retention = None  # a media plan is the pool's only (C500)
+
     maximum = (
         int(session_retention.boundary)
         if is_asymmetric_rendering and session_retention is not None
@@ -1627,7 +1703,8 @@ def stream_generate(
     if serial_apc and apc_coordinator is not None:
         # The server screens out explicit masks, media and other payloads.
         # A direct caller or an accidental media placeholder must also stay cold.
-        media_guard = bool(
+        # Fork (M87 s2, scope 5): under the pool media are served by identity.
+        media_guard = serial_pool is None and bool(
             apc_safe_prefix_min
             or image is not None
             or pixel_values is not None
@@ -1701,6 +1778,8 @@ def stream_generate(
                     cold_retry=cold_retry,
                     request_id=serial_request_id,
                     chat_id=serial_chat_id,
+                    media=serial_media,
+                    uncached=serial_uncached,
                 )
                 lease = serial_pool.lease
                 if lease is not None and lease.slot is not None:
@@ -1888,6 +1967,17 @@ def stream_generate(
                     if not apc_blocks_in_use:
                         apc_coordinator.release_hit(plan)
 
+    if (
+        defer_pictures
+        and pixel_values is not None
+        and vision_cache is not None
+        and image is not None
+    ):
+        # Fork (M87 s2, scope 5): the picture is read from here, so encoded now.
+        vision_start = time.perf_counter()
+        _cache_picture_features(model, vision_cache, pixel_values, kwargs)
+        vision_time += time.perf_counter() - vision_start
+
     if prompt_cache_state is not None:
         logger.info(
             "Prefix Cache Telemetry | Total Prompt: %d | Skipped Context: %d "
@@ -2053,6 +2143,17 @@ def stream_generate(
                         )
                     except (TypeError, ValueError, RuntimeError, OverflowError):
                         pool_anchor = None
+                if pool_anchor is not None and serial_media:
+                    # Scope 5: the anchor is counted in the render's text; the
+                    # admitted ids hold the media expanded.
+                    from ..prompt_provenance import encode_prompt_ids
+
+                    pool_anchor = text_offset_in_positions(
+                        encode_prompt_ids(tokenizer, prompt),
+                        full_input_ids_list,
+                        pool_anchor,
+                        multimodal_token_ids,
+                    )
             elif (
                 serial_apc
                 and serial_before_user
@@ -2166,6 +2267,9 @@ def stream_generate(
         if serial_apc and reused_prefix_len:
             # Fork: identify the warm serial phase without inferring it from policy.
             kwargs["_serial_apc_warm_start"] = True
+            # Fork (M87 s2, scope 10): penalties and processors see the whole
+            # prompt, the reused tokens too (read only when one is active).
+            kwargs["_penalty_history"] = full_input_ids_list
         if serial_pool is not None and serial_pool.lease is not None:
             # Fork (M87 s1): generate_step marks the lease written just before
             # its first cache-writing forward; a cancel or a no-token exit up to
@@ -2844,10 +2948,18 @@ def _prefill_canonical_suffix(
     full_ids = mx.array(
         [[int(t) for t in prefix_ids] + [int(t) for t in canonical_ids]]
     )
-    if not _prime_cached_prefix_rope_state(model, full_ids, None, ck):
+    # M87 s2 (scope 5): the positions of a prefix with media come from its
+    # grids and timing, as in the cold run; the media themselves are not read.
+    rope = {
+        k: gen_kwargs[k]
+        for k in ("image_grid_thw", "video_grid_thw", "second_per_grid_ts")
+        if gen_kwargs.get(k) is not None
+    }
+    if not _prime_cached_prefix_rope_state(model, full_ids, None, rope):
         raise RuntimeError(
             "could not prime absolute RoPE positions for the canonical prefill"
         )
+    ck.update({k: rope[k] for k in ("position_ids", "rope_deltas") if k in rope})
     for _ in generate_step(
         mx.array([list(canonical_ids)]),
         model,

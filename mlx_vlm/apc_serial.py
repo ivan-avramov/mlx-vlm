@@ -24,7 +24,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, List, Optional, Sequence
+from typing import Any, Callable, List, NamedTuple, Optional, Sequence
 
 import mlx.core as mx
 
@@ -421,6 +421,8 @@ class MemoryWindows:
         self.windows: List[MemoryWindow] = []
         self.losses: List[dict] = []
         self._open: Optional[MemoryWindow] = None
+        #: Why the request is served uncached (stage 2 scope 5), or None.
+        self.uncached: Optional[str] = None
 
     @staticmethod
     def _edge():
@@ -1458,6 +1460,157 @@ def _at(point: RewindPoint) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Media identity, per boundary (M87 stage 2, scope 5)
+# ---------------------------------------------------------------------------
+
+#: Arrays that describe the text, not media: ids, masks and positions.
+STRUCTURE_INPUTS = frozenset(
+    """input_ids attention_mask mask token_type_ids mm_token_type_ids
+    images_seq_mask position_ids rope_deltas""".split()
+)
+#: What a forward pass reads for each kind of media, by the processor's names
+#: (Inkling's ``audio_input_ids`` with its mask included).  An array that is
+#: in neither list makes a request uncached (``media_items``).
+MEDIA_INPUTS = {
+    "image": frozenset("""pixel_values image_grid_thw image_sizes pixel_attention_mask
+        spatial_shapes""".split()),
+    "video": frozenset("pixel_values_videos video_grid_thw second_per_grid_ts".split()),
+    "audio": frozenset("""input_features feature_attention_mask input_features_mask
+        audio_input_ids audio_input_ids_mask""".split()),
+}
+#: The config names of each kind's placeholder ids.
+MEDIA_TOKENS = {
+    "image": ("image_token_id", "image_token_index"),
+    "video": ("video_token_id", "video_token_index", "video_context_token_id"),
+    "audio": (
+        "audio_token_id",
+        "audio_token_index",
+        "audio_out_token_id",
+        "sound_context_token_id",
+    ),
+}
+#: A packed array whose item rows are its grid's products.
+_GRID_OF = {"pixel_values": "image_grid_thw", "pixel_values_videos": "video_grid_thw"}
+
+
+class MediaItem(NamedTuple):
+    """One medium of a request, in positions: its placeholders' half-open
+    span and the digest of everything the forward pass reads for it."""
+
+    kind: str
+    start: int
+    end: int
+    digest: int
+
+
+def _item_rows(present: dict, n: int) -> Optional[List[dict]]:
+    """Each of ``n`` items' own rows of every array, or None when an array
+    cannot be split by item with certainty."""
+    items: List[dict] = [{} for _ in range(n)]
+    for name, value in present.items():
+        grid = present.get(_GRID_OF.get(name, ""))
+        if grid is not None:
+            sizes = [math.prod(int(v) for v in row) for row in grid.tolist()]
+            if len(sizes) != n or sum(sizes) != int(value.shape[0]):
+                return None
+            starts = [sum(sizes[:i]) for i in range(n)]
+            parts = [value[s : s + k] for s, k in zip(starts, sizes)]
+        elif name in _GRID_OF:
+            return None  # packed rows without their grid
+        elif isinstance(value, (list, tuple)) and len(value) == n:
+            parts = list(value)
+        elif getattr(value, "shape", None) and int(value.shape[0]) == n:
+            parts = [value[i : i + 1] for i in range(n)]
+        else:
+            return None
+        for item, part in zip(items, parts):
+            item[name] = part
+    return items
+
+
+def _digest(kind: str, arrays: dict, timing, length: int) -> int:
+    from . import apc as _apc
+
+    parts = [_apc._hash_payload(kind) or 0, int(length)]
+    for name in sorted(arrays):
+        parts += [_apc._hash_payload(name) or 0, _apc._hash_payload(arrays[name]) or 0]
+    if timing:
+        parts.append(_apc._hash_payload(list(timing)) or 0)
+    return _apc._stable_int_hash(*parts)
+
+
+def media_items(config: Any, ids: Sequence[int], inputs: dict):
+    """``(items, reason)``: the request's media in positions, or the reason it
+    is served uncached (scope 5).
+
+    Each kind's placeholder spans are its items when every array of the kind
+    splits into one part per span (a packed array by its grid); otherwise all
+    media of the kind are one item from its first placeholder to its last --
+    less reuse, never a wrong match.  Placeholders without media are an item
+    too (of nothing), so they match only the same.  Video timing counts for
+    every video item.  An input neither known media nor known structure, or
+    media without a placeholder, makes the request uncached.  ``inputs`` is
+    what the processor returned: a plain list or a number counts like an array.
+    """
+    from . import apc as _apc
+
+    arrays = {
+        name: value
+        for name, value in inputs.items()
+        if value is not None
+        and not (isinstance(value, (str, list, tuple)) and not value)
+        # The clips' timing as a list is read below, for every video item.
+        and (name != "second_per_grid_ts" or _apc.is_array_payload(value))
+    }
+    known = set(STRUCTURE_INPUTS).union(*MEDIA_INPUTS.values())
+    unknown = sorted(set(arrays) - known)
+    if unknown:
+        return (), f"unknown_input:{unknown[0]}"
+    items: List[MediaItem] = []
+    for kind, names in MEDIA_INPUTS.items():
+        token_ids = {
+            int(getattr(config, attr))
+            for attr in MEDIA_TOKENS[kind]
+            if getattr(config, attr, None) is not None
+        }
+        present = {name: arrays[name] for name in sorted(names & set(arrays))}
+        spans = _apc.media_token_spans(ids, token_ids)
+        if present and not spans:
+            return (), f"{kind}_without_placeholder"
+        if not spans:
+            continue
+        timing = _apc.video_timing_key(inputs) if kind == "video" else ()
+        rows = _item_rows(present, len(spans)) if len(spans) > 1 else None
+        if rows is None:
+            start, end = spans[0][0], spans[-1][1]
+            items.append(
+                MediaItem(kind, start, end, _digest(kind, present, timing, end - start))
+            )
+            continue
+        for (start, end), own in zip(spans, rows):
+            items.append(
+                MediaItem(kind, start, end, _digest(kind, own, timing, end - start))
+            )
+    starts = sorted(items, key=lambda m: m.start)
+    for a, b in zip(starts, starts[1:]):
+        if b.start < a.end:  # kinds share a placeholder id: no certain split
+            return (), "overlapping_media"
+    return tuple(starts), None
+
+
+def media_below(items: Sequence[MediaItem], boundary: int) -> Optional[tuple]:
+    """The media wholly below ``boundary``, in order; None when one starts
+    below it and ends above it (no boundary inside a medium is usable)."""
+    below = []
+    for item in items:
+        if item.start < boundary:
+            if item.end > boundary:
+                return None
+            below.append(item)
+    return tuple(below)
+
+
+# ---------------------------------------------------------------------------
 # Chat records (M87 stage 2, scopes 1-4 and 6)
 # ---------------------------------------------------------------------------
 
@@ -1489,6 +1642,9 @@ class ChatRecord:
     #: The whole old record kept on an edit (scope 2), until a request
     #: continues it.
     branch: bool = False
+    #: Its media (``MediaItem``s wholly below its boundary), asked per
+    #: boundary like its tokens (scope 5).
+    media: tuple = ()
 
     @property
     def kind(self) -> str:
@@ -1577,6 +1733,10 @@ class SerialLease:
     #: The cache the request writes (its floor; a cold one from its first
     #: capture): what an unfinished turn is cut back from.
     cache: Optional[List[Any]] = None
+    #: The request's media items (scope 5) and, when it is served uncached,
+    #: why: it is then cold, captures nothing and leaves nothing.
+    media: tuple = ()
+    uncached: Optional[str] = None
 
 
 @dataclass
@@ -1833,11 +1993,14 @@ class SerialSlotPool:
         }
 
     def request_report(self, windows: MemoryWindows) -> dict:
+        uncached = getattr(windows, "uncached", None)
         return {
             "windows": [w.as_dict() for w in windows.windows],
             "window_count": len(windows.windows),  # C465
             **self.snapshot(),
             "losses": list(windows.losses),
+            # Stage 2 scope 5: why a request with media was served uncached.
+            **({"uncached": uncached} if uncached else {}),
         }
 
     # -- conversions -----------------------------------------------------------
@@ -1945,6 +2108,7 @@ class SerialSlotPool:
         branch = ChatRecord(
             label=tokens,
             extra_hash=record.extra_hash,
+            media=record.media,
             compact=compacted,
             points=dict(record.points),
             roots=set(record.roots),
@@ -1954,12 +2118,17 @@ class SerialSlotPool:
         self.records.append(branch)
         return branch
 
-    def _holds(self, record: ChatRecord, boundary: int, prefix: tuple) -> bool:
+    def _holds(
+        self, record: ChatRecord, boundary: int, prefix: tuple, media=()
+    ) -> bool:
+        below = media_below(record.media, boundary)
         return (
             record.layers is not None
             and record.boundary >= boundary
             and (boundary in record.points or boundary == record.boundary)
             and record.tokens[:boundary] == prefix
+            and below is not None
+            and below == media_below(media, boundary)
         )
 
     def _leave_root(self, record: ChatRecord, *, below=None, charge=0) -> None:
@@ -1979,8 +2148,9 @@ class SerialSlotPool:
             if r in record.points
             and r < record.boundary
             and (below is None or r > below)
+            and media_below(record.media, r) is not None
             and not any(
-                self._holds(other, r, tokens[:r])
+                self._holds(other, r, tokens[:r], record.media)
                 for other in self.records
                 if other is not record
             )
@@ -2014,6 +2184,7 @@ class SerialSlotPool:
             ChatRecord(
                 label=tokens[:boundary],
                 extra_hash=record.extra_hash,
+                media=media_below(record.media, boundary),
                 compact=layers,
                 points={b: p for b, p in record.points.items() if b <= boundary},
                 root=True,
@@ -2186,7 +2357,12 @@ class SerialSlotPool:
         if not kinds or not kinds <= set(POINT_KINDS):
             raise ValueError(f"unknown rewind point kind {kind!r}")
         lease = self.lease
-        if lease is None or lease.slot is None or self._cancelled():
+        if (
+            lease is None
+            or lease.slot is None
+            or lease.uncached is not None
+            or self._cancelled()
+        ):
             return False
         record, boundary = lease.slot, int(boundary)
         if _apc.serial_cache_boundary(prompt_cache) != boundary:
@@ -2220,6 +2396,12 @@ class SerialSlotPool:
         if lease is None or lease.slot is None:
             return
         record, state = lease.slot, lease.slot.state
+        if lease.uncached is not None:
+            # Scope 5: served cold, it leaves nothing (its route is cold only).
+            lease.restored = None
+            self._forget(record)
+            mx.clear_cache()
+            return
         if not lease.written:
             # Committed but never written: nothing changes.  A moved record
             # goes back intact; a copy that was never written is discarded.
@@ -2287,6 +2469,8 @@ class SerialSlotPool:
         record.roots = {r for r in record.roots if r <= boundary}
         record.points = kept_points(record.points, boundary, record.roots)
         record.extra_hash = lease.extra_hash
+        # Scope 5: the request's media wholly below the stored boundary.
+        record.media = tuple(m for m in lease.media if m.end <= boundary)
         record.superseded = record.branch = False
         if record not in self.records:
             self.records.append(record)
@@ -2410,16 +2594,26 @@ class SerialSlotPool:
         return best
 
     def identical_below(
-        self, record: ChatRecord, tokens: Sequence[int], extra_hash, boundary: int
+        self,
+        record: ChatRecord,
+        tokens: Sequence[int],
+        extra_hash,
+        boundary: int,
+        media: Sequence[MediaItem] = (),
     ) -> bool:
         """Identity, asked per boundary: everything the model read to compute
-        the rows below ``boundary`` is equal (tokens and the request's salt;
-        the media part is scope 5's)."""
-        return record.extra_hash == extra_hash and record.tokens[:boundary] == tuple(
+        the rows below ``boundary`` is equal -- the tokens, the request's salt
+        and (scope 5) the media wholly below it, in order, with their sizes,
+        masks and timing.  Media above it do not count; a boundary inside a
+        medium, the record's or the request's, is not usable."""
+        if record.extra_hash != extra_hash or record.tokens[:boundary] != tuple(
             tokens[:boundary]
-        )
+        ):
+            return False
+        below = media_below(record.media, boundary)
+        return below is not None and below == media_below(media, boundary)
 
-    def _usable(self, record, shared, tokens, extra_hash, suffix_ok) -> int:
+    def _usable(self, record, shared, tokens, extra_hash, suffix_ok, media=()) -> int:
         """The longest boundary ``record`` can serve below ``shared``: its
         retained boundary, a point, or -- without recurrent state -- any cut."""
         from .generate.common import _rotating_rewind_safe
@@ -2438,12 +2632,12 @@ class SerialSlotPool:
             ):
                 continue
             if suffix_ok(boundary) and self.identical_below(
-                record, tokens, extra_hash, boundary
+                record, tokens, extra_hash, boundary, media
             ):
                 return boundary
         return 0
 
-    def _candidates(self, tokens, *, extra_hash, maximum, suffix_ok):
+    def _candidates(self, tokens, *, extra_hash, maximum, suffix_ok, media=()):
         """Every record's longest usable boundary; probing changes nothing.
         The longest wins, then a hot record, then one whose tail the use
         keeps, then the most recently used (stage 1's ties)."""
@@ -2454,7 +2648,9 @@ class SerialSlotPool:
             shared = _shared_prefix(record.tokens, tokens)
             if maximum is not None:
                 shared = min(shared, int(maximum))
-            boundary = self._usable(record, shared, tokens, extra_hash, suffix_ok)
+            boundary = self._usable(
+                record, shared, tokens, extra_hash, suffix_ok, media
+            )
             if boundary > 0:
                 found.append(_Candidate(record, boundary))
         return sorted(found, key=_Candidate.key)
@@ -2487,8 +2683,14 @@ class SerialSlotPool:
         cold_retry=None,
         request_id: Any = None,
         chat_id: Optional[str] = None,
+        media: Sequence[MediaItem] = (),
+        uncached: Optional[str] = None,
     ):
         """Route one request; returns ``(restored_cache_or_None, prefix_len)``.
+
+        ``media``: the request's items, asked at every boundary (scope 5).
+        ``uncached``: why the request may neither use nor leave a record; it
+        is then routed cold, and the reason is in its memory line.
 
         The lease (``self.lease``) names the record the request writes.
         Probing changes nothing; every committing step re-checks the cancel
@@ -2503,22 +2705,33 @@ class SerialSlotPool:
         manager = self.manager
         is_cancelled = cancelled if cancelled is not None else (lambda: False)
         self._cancel_check = cancelled
-        lease = SerialLease(tokens=list(tokens), extra_hash=extra_hash, chat_id=chat_id)
+        lease = SerialLease(
+            tokens=list(tokens),
+            extra_hash=extra_hash,
+            chat_id=chat_id,
+            media=tuple(media),
+            uncached=uncached,
+        )
         self.lease = lease
         total = len(tokens)
         self._prefill_plan = (capacity, chunk_size, total)
         if self.windows is not None and self.windows.current_kind != "admission":
             self.windows.begin("admission")
+        if self.windows is not None:
+            self.windows.uncached = uncached
         if is_cancelled():
             return None, 0
         route = _Route(self, lease, tokens, capacity, chunk_size, report)
         if cold_retry is not None:
             return route.cold_retry(cold_retry, request_id)
+        if uncached is not None:
+            return route.cold(f"uncached:{uncached}")
         candidates = self._candidates(
             tokens,
             extra_hash=extra_hash,
             maximum=maximum,
             suffix_ok=suffix_is_text_only,
+            media=lease.media,
         )
         reason = "pressure" if candidates else "no_match"
         if candidates and not prime_rope():

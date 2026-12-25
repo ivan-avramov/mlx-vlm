@@ -487,6 +487,9 @@ def generate_step(
     # Fork (M87 s2, scope 1): optional checkpoint targets that add no cut: each
     # is taken at the last stop the prefill makes at or before it.
     serial_optional_checkpoints = kwargs.pop("_serial_optional_checkpoints", None)
+    # Fork (M87 s2, scope 10): the whole prompt's ids when a reused prefix
+    # left only the new ones in ``input_ids``; the processors' history.
+    penalty_history = kwargs.pop("_penalty_history", None)
 
     def _capture_prompt_end_point(offset):
         if serial_point_capture is not None:
@@ -576,6 +579,9 @@ def generate_step(
     # Processor history follows text IDs, independently of embedding chunks.
     # Visual prefixes can add embedding positions without corresponding IDs.
     tokens = input_ids.flatten()
+    if processors and penalty_history is not None:
+        # Fork (M87 s2, scope 10): built only when a processor reads it.
+        tokens = mx.array(penalty_history, dtype=tokens.dtype)
     target_sample_position = 0
 
     thinking_budget_criteria = kwargs.pop("thinking_budget_criteria", None)

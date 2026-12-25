@@ -690,13 +690,58 @@ class SessionRetention:
     the boundary (never at a token that the next request will not reproduce).
     ``canonical_suffix_fn(answer_text, prompt_ids)`` — ids of the history
     rendering of the generated turn FROM the boundary, or None.
+    ``text_ids`` (M87 s2, scope 5): set for a plan of a request with media,
+    whose boundary counts the render's text ids; ``in_positions`` maps it
+    through the admitted ids, where the processor expanded the media.
     """
 
-    __slots__ = ("boundary", "canonical_suffix_fn")
+    __slots__ = ("boundary", "canonical_suffix_fn", "text_ids")
 
-    def __init__(self, boundary: int, canonical_suffix_fn=None):
+    def __init__(self, boundary: int, canonical_suffix_fn=None, text_ids=None):
         self.boundary = int(boundary)
         self.canonical_suffix_fn = canonical_suffix_fn
+        self.text_ids = text_ids
+
+    def in_positions(self, ids, media_ids) -> Optional["SessionRetention"]:
+        """The plan in positions (itself when it has no ``text_ids``), or None
+        when the render does not map or the boundary is not after every
+        medium: such a turn gets no plan.  The replay is the text rendering
+        after the boundary, and never holds a placeholder."""
+        text = self.text_ids
+        if text is None:
+            return self
+        media_ids = {int(t) for t in media_ids}
+        boundary = text_offset_in_positions(text, ids, self.boundary, media_ids)
+        if boundary is None or any(int(t) in media_ids for t in ids[boundary:]):
+            return None
+        fn = self.canonical_suffix_fn
+
+        def positioned(answer_text, _prompt_ids):
+            out = fn(answer_text, text)
+            return None if out is None or media_ids & set(out) else out
+
+        return SessionRetention(boundary, positioned if fn is not None else None)
+
+
+def text_offset_in_positions(text_ids, ids, offset, media_ids) -> Optional[int]:
+    """Fork (M87 s2, scope 5): where ``offset`` into the text encoding of a
+    render lands in the admitted ``ids``, in which the processor expanded each
+    media placeholder.  Before the first placeholder the two agree; after the
+    last one they share their tail.  None when the render does not map there."""
+    text, ids = list(text_ids), list(ids)
+    media_ids = {int(t) for t in media_ids}
+    marks = [i for i, t in enumerate(text) if int(t) in media_ids]
+    if not marks:
+        return int(offset) if text == ids else None
+    if offset <= marks[0]:
+        return int(offset) if ids[:offset] == text[:offset] else None
+    tail = text[marks[-1] + 1 :]
+    start = len(ids) - len(tail)
+    if offset < marks[-1] + 1 or start < 1 or ids[start:] != tail:
+        return None
+    if int(ids[start - 1]) not in media_ids:
+        return None
+    return int(offset) + start - (marks[-1] + 1)
 
 
 def set_session_retain_prompt_end(enabled: bool) -> None:

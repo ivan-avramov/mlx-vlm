@@ -1265,6 +1265,10 @@ class GenerationArguments:
     serial_chat_id: Optional[str] = None
     serial_request_local: bool = False
     serial_cancel: Optional[Event] = None
+    # Fork (M87 s2, scope 5): ``(prompt, raw inputs)`` a streamed serial
+    # request's budget check prepared; its admission takes them, so the media
+    # are read once.
+    serial_prepared: Optional[tuple] = None
     emit_prompt_progress: bool = False
 
     def __post_init__(self):
@@ -2369,9 +2373,13 @@ class ResponseGenerator:
         # GPU work (vision encoder) stays deferred to the GPU thread.
         tokenizer_lock = getattr(self, "_tokenizer_lock", None)
         with tokenizer_lock if tokenizer_lock is not None else nullcontext():
-            raw_inputs = self._preprocess_request(
-                prompt, images, audio, videos, **args.preprocessing_kwargs()
-            )
+            prepared, args.serial_prepared = args.serial_prepared, None
+            if serial and prepared is not None and prepared[0] is prompt:
+                raw_inputs = prepared[1]  # Fork (M87 s2): media read once
+            else:
+                raw_inputs = self._preprocess_request(
+                    prompt, images, audio, videos, **args.preprocessing_kwargs()
+                )
             args.cache_checkpoint_len = 0
             if args.cache_prefix and not (images or audio or videos):
                 prefix_inputs = self._preprocess_request(args.cache_prefix)
@@ -2604,9 +2612,16 @@ class ResponseGenerator:
         ):
             return None
         if request is not None and (
-            request.args.tenant_id != tenant
-            or request.args.serial_request_local
-            or request.images
+            request.args.tenant_id != tenant or request.args.serial_request_local
+        ):
+            return None
+        if request is not None and self.__dict__.get("serial_pool") is not None:
+            # Fork (M87 s2, scope 5): the pool serves media by identity; an
+            # input it does not know makes the request uncached there, with
+            # the reason in its memory line.
+            return manager
+        if request is not None and (
+            request.images
             or request.audio
             or request.videos
             or any(
@@ -2762,6 +2777,9 @@ class ResponseGenerator:
             gen_kwargs["_serial_request_id"] = serial_request.request_id
             gen_kwargs["_serial_before_user"] = self.serial_before_user
             gen_kwargs["_serial_cancelled"] = serial_request.serial_cancel.is_set
+            # Fork (M87 s2, scope 5): generated from the inputs the admission
+            # counted; the media are not fetched or prepared again.
+            gen_kwargs["_serial_inputs"] = serial_request.raw_inputs
             if apc_manager is not None:
                 gen_kwargs["_serial_context_limit"] = get_configured_context_limit()
             if args.cache_prefix is not None:
@@ -4853,6 +4871,11 @@ class ResponseGenerator:
         raw_inputs = self._preprocess_request(
             prompt, images, audio, videos, **args.preprocessing_kwargs()
         )
+        if args.serial_prefix and (images or audio or videos):
+            # Fork (M87 s2, scope 5): the serial admission takes these,
+            # evaluated on the thread whose streams made them.
+            mx.eval(raw_inputs)
+            args.serial_prepared = (prompt, raw_inputs)
         # Floor-rejection check only; the real clamp mutates args in submit().
         # log_clamp=False: suppress the clamp WARNING here — it will be logged
         # at submit time when _apply_generation_budget runs on the streaming path.

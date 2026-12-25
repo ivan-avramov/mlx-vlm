@@ -3059,14 +3059,16 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
             )
             # Fork (M48): retention plan for this request — the token boundary the
             # next request will reproduce, plus a predictor of the client's echo of
-            # this turn. Media requests get no plan (their prompt ids carry expanded
-            # media tokens). Request-local evidence also gets no plan, because
-            # the client echoes its assistant turn without that temporary input.
+            # this turn. Media requests get no plan on the legacy route (their
+            # prompt ids carry expanded media tokens, C500); on the serial route
+            # the plan counts the render's text ids and the worker maps it
+            # through the admitted ids (M87 s2, scope 5). Request-local evidence
+            # also gets no plan, because the client echoes its assistant turn
+            # without that temporary input.
             session_retention = None
+            _media = bool(images or audio or videos)
             if not (
-                images
-                or audio
-                or videos
+                (_media and not serial_prefix)
                 or request.transient_context
                 or request.tool_result_context
             ):
@@ -3080,13 +3082,22 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     gen_args.thinking_start_token,
                     gen_args.thinking_end_token,
                 )
+                # Fork (M87 s2): the next turn's render holds the same media.
+                _media_kw = (
+                    dict(
+                        num_images=len(images),
+                        num_audios=len(audio),
+                        video=videos or None,
+                    )
+                    if _media
+                    else dict(num_images=0, num_audios=0)
+                )
                 _render = lambda msgs, **kw: apply_chat_template(  # noqa: E731
                     processor,
                     config,
                     msgs,
-                    num_images=0,
-                    num_audios=0,
                     tools=_tools,
+                    **_media_kw,
                     **kw,
                 )
                 try:
@@ -3154,7 +3165,9 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         )
 
                     session_retention = SessionRetention(
-                        _boundary, _canonical_suffix_fn
+                        _boundary,
+                        _canonical_suffix_fn,
+                        text_ids=_prompt_ids if _media else None,
                     )
             kwargs["session_retention"] = session_retention
 
