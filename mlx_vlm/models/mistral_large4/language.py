@@ -439,12 +439,19 @@ def _indexer_scores(q, k, weights, mask, scale):
         0,
     )
     scores = (scores * weights[..., None]).sum(axis=1)
-    return mx.where(mask[:, 0], scores, -float("inf"))
+    # Fork: (C498) the callers slice the mask; a compiled slice keeps the length of
+    # its first call and fails when the cache grows.
+    return mx.where(mask, scores, -float("inf"))
 
 
 # Cache length changes during decode. Keep the head-dependent scale explicit
 # so a shapeless trace can also be reused safely across model configurations.
-_compiled_indexer_scores = mx.compile(_indexer_scores, shapeless=True)
+_compiled_scores = mx.compile(_indexer_scores, shapeless=True)  # Fork: (C498)
+
+
+def _compiled_indexer_scores(q, k, weights, mask, scale):
+    # Fork: (C498) the slice stays outside the compiled function.
+    return _compiled_scores(q, k, weights, mask[:, 0], scale)
 
 
 class Indexer(nn.Module):
@@ -499,8 +506,12 @@ class Indexer(nn.Module):
                 axis=-1,
             )
         weights = weights.transpose(0, 2, 1).astype(mx.float32) * self.heads**-0.5
-        score_fn = _compiled_indexer_scores if t == 1 else _indexer_scores
-        scores = score_fn(q, k, weights, causal, self.dim**-0.5)
+        # Fork: (C498) the uncompiled function takes the sliced mask.
+        scores = (
+            _compiled_indexer_scores(q, k, weights, causal, self.dim**-0.5)
+            if t == 1
+            else _indexer_scores(q, k, weights, causal[:, 0], self.dim**-0.5)
+        )
         return mx.argpartition(-scores, kth=self.topk - 1, axis=-1)[..., : self.topk]
 
 
