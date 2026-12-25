@@ -581,3 +581,49 @@ In the same code, `_schedule_continuations` lets an exception from `engine.remov
 `BatchGenerator.discard` escape. Upstream's worker then ends; the fork's worker caught it
 and retried the same row forever, before it read the request queue. The fork ends that
 row's batch. Test: `test_failed_continuation_move_does_not_stall_the_worker`.
+
+## 20. A cached chat takes another image of the same size for its own
+
+`PromptCacheState.find_prefix_length` (`generate/common.py`) compares token ids and
+video timing only. An image is a run of equal placeholder ids, so when an earlier image
+is replaced by one of the same size, the cached part still matches and the answer is
+about the old image. Seen live on two served models (2026-12-24).
+
+**Patched here (C493):** the state keeps a hash of the request's media and matches only
+when it is equal. Tests: `tests/test_session_media_identity_fork.py`.
+
+## 21. The second turn of a video chat fails
+
+`apply_chat_template` (`prompt_utils.py`) gives every message of a chat every video, so
+from the second turn on there are more placeholders than videos ("index 1 is out of
+bounds"). Only `muse_glimmer` had an exception. Sounds all move to the newest user turn.
+In the same area: a message that is only a video gets HTTP 400
+(`_ensure_effective_input`), and the instruction of a forced tool call goes to an older
+turn when the newest one is a list (`_with_tool_choice_instruction`).
+
+**Patched here (C495):** media stay on the turn they came with. Tests:
+`tests/test_chat_route_media_fork.py`.
+
+## 22. The video mode of one image processor is shared by all threads
+
+`models/nemotron_h_nano_omni`: the processor sets `_is_video_mode` on the image processor
+while it reads a video. An image that another thread reads at that moment gets the size
+rules of a video. **Patched here (C495):** the mode belongs to the thread.
+
+## 23. A compiled slice in `mistral_large4` fails when the cache grows
+
+`_indexer_scores` is compiled with `shapeless=True` and slices its mask inside. If the
+first decode step after a load has a mask per head, the next one raises "Slice cannot
+infer output shapes". The parametrization `[True-255]` of
+`test_mistral_large4_decode_cache_matches_unfused_attention` shows it when it runs alone.
+
+**Patched here (C498):** the slice stays outside. Test:
+`tests/test_mistral_large4_mask_fork.py`. `mx.take` inside the compiled function is no
+way out: on mlx 0.32.4 it gives wrong scores once the cache grows.
+
+## 24. Penalties do not see the tokens of a reused prefix
+
+`generate_step` starts the history of the repetition, presence and frequency penalties
+from the ids it is given. After a cache hit these are the new tokens only, so a turn of
+fewer than 20 new tokens can be answered differently with and without the cache. Read in
+the code, not run. **Not patched yet (C497).**
