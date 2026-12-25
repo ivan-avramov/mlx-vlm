@@ -2,9 +2,10 @@
 decode admission and retire), R3 (infeasible capture / preservation, swap
 credit), R4 (window labels, setup-failure report), R5 (failed fence).
 
-Synthetic small fp16 caches on CPU drive ``SerialSlotPool`` with today's live
-probe / rewind and a real ``APCManager`` warm store; R1 uses a worker thread
-standing in for the GPU thread, R4's setup failure the tiny real CPU worker.
+Synthetic small fp16 caches on CPU drive ``SerialSlotPool``; R1 uses a worker
+thread standing in for the GPU thread, R4's setup failure the tiny real CPU
+worker.  M87 s2: a parked entry is a chat record compacted in place (scope 1),
+so the helpers build records instead of manager entries.
 """
 
 import asyncio
@@ -20,7 +21,6 @@ import pytest
 
 from mlx_vlm import apc
 from mlx_vlm import apc_serial as serial
-from mlx_vlm.generate import dispatch
 from mlx_vlm.generate.common import PromptCacheState
 from mlx_vlm.models import cache as lm
 from mlx_vlm.models.cache import cache_nbytes
@@ -94,10 +94,20 @@ def _pool(max_hot=2, *, limit=64 << 30, reader=None, floor_bytes=0, reserve=0):
 def _park(pool, state):
     pool.begin_request(None)
     pool.lease = serial.SerialLease(
-        slot=serial.HotSlot(state), route="live", written=True
+        slot=serial.ChatRecord(state), route="live", written=True, extra_hash=H
     )
     pool.end_request(True)
     return next(s for s in pool.slots if s.state is state)
+
+
+def _store_parked(pool, tokens):
+    """M87 s2: another chat's parked record (compacted in place)."""
+    record = serial.ChatRecord(
+        _state(tokens), extra_hash=H, last_used=pool._next_tick()
+    )
+    pool.records.append(record)
+    assert pool._compacted(record, release=True)
+    return record
 
 
 def _select(pool, tokens, **kw):
@@ -113,8 +123,6 @@ def _select(pool, tokens, **kw):
         report=lambda route, b, layers=0, reason="none", replay=0: reports.append(
             (route, b)
         ),
-        probe=dispatch._probe_live_prefix,
-        restore_live=dispatch._restore_live_prefix,
         **kw,
     )
     return restored, n, reports
@@ -125,8 +133,7 @@ def _losses(pool):
 
 
 def _warm(pool):
-    with pool.manager.lock:
-        return {len(e.token_ids): e.parked for e in pool.manager._exact_cache.values()}
+    return {r.boundary: True for r in pool.records if not r.hot and r.layers}
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +183,7 @@ def test_unload_whose_join_times_out_leaves_teardown_to_the_worker(
     thread clears nothing; unload reports that teardown is pending; the worker
     tears the pool down when it finishes, recording ``reset`` for the warm chat."""
     pool = _pool()
-    pool.manager.store_parked(OTHER[:16], _compact(16), extra_hash=H)
+    _store_parked(pool, OTHER[:16])
     release = threading.Event()
     host = _blocked_worker(pool, release)
     app_module = importlib.import_module("mlx_vlm.server.app")
@@ -217,7 +224,7 @@ def test_unload_waits_for_the_worker_teardown(monkeypatch, capfd):
     """R1: when the worker finishes within the teardown wait, unload completes
     after the worker tore down; the warm chat carries ``reset``."""
     pool = _pool()
-    pool.manager.store_parked(OTHER[:16], _compact(16), extra_hash=H)
+    _store_parked(pool, OTHER[:16])
     release = threading.Event()
     host = _blocked_worker(pool, release)
     app_module = importlib.import_module("mlx_vlm.server.app")
@@ -269,7 +276,7 @@ def test_reset_returns_the_worker_result_and_its_losses():
     """R1: a reset run by the worker returns its losses (recorded ``reset``)."""
     pool = _pool()
     a = _park(pool, _state(BASE[:32]))
-    pool.manager.store_parked(OTHER[:16], _compact(16), extra_hash=H)
+    _store_parked(pool, OTHER[:16])
     host = _queue_worker(pool)
     result = host.reset_serial_pool(timeout=5)
     host._thread.join(5)
@@ -282,7 +289,7 @@ def test_reset_returns_the_worker_result_and_its_losses():
 
 def test_reset_declined_by_a_stopping_worker_is_reported_as_declined():
     pool = _pool()
-    pool.manager.store_parked(OTHER[:16], _compact(16), extra_hash=H)
+    _store_parked(pool, OTHER[:16])
     host = _queue_worker(pool)
     host._stop = True
     result = host.reset_serial_pool(timeout=5)
@@ -338,14 +345,14 @@ def test_a_cancel_during_decode_admission_stops_the_next_compaction():
     _park(pool, _state(BASE[:64]))
     _park(pool, _state(OTHER[:64]))
     c = _park(pool, _state([7] * 8 + BASE[:56]))
-    pool.manager.store_parked(OTHER[50:66], _compact(16), extra_hash=H)
+    _store_parked(pool, OTHER[50:66])
     cancel = {"set": False}
     pool.begin_request(None)
     _, n, reports = _select(
         pool, [7] * 8 + BASE[:56] + [1, 2], cancelled=lambda: cancel["set"]
     )
     assert reports == [("live", 64)] and pool.lease.slot is c
-    real = pool.compact_slot
+    real = pool._compacted
     calls = []
 
     def compact_then_cancel(slot, **kw):
@@ -354,7 +361,7 @@ def test_a_cancel_during_decode_admission_stops_the_next_compaction():
         cancel["set"] = True  # the client disconnects during this conversion
         return ok
 
-    pool.compact_slot = compact_then_cancel
+    pool._compacted = compact_then_cancel
     # Decode needs room: a compaction's staging fits, the charge does not.
     resident["v"] = limit // 2 + 1
     assert not pool.admit_working_set(limit // 2)
@@ -370,23 +377,42 @@ def test_a_cancel_during_decode_admission_stops_the_next_compaction():
 # ---------------------------------------------------------------------------
 
 
-def test_a_capture_larger_than_the_warm_budget_evicts_nothing():
-    """R3: a capture that cannot fit even an empty warm store is skipped
-    before any warm entry is drained."""
-    small = cache_nbytes(_compact(16))
-    probe = _pool()
-    size = probe.manager.memory_plan.serial_snapshot_bytes(_layers(600), 600)
-    assert size > 2 * small
-    pool = _pool(limit=small + (size - small) // 2)
-    assert small <= pool.warm_budget < size
-    pool.manager.store_parked(OTHER[:16], _compact(16), extra_hash=H)
-    skips = pool.manager.stats.memory_skips
-    assert not pool.manager._store_serial_exact(
-        tuple(BASE[:600]), _layers(600), extra_hash=H, root=False
+class _Bytes:
+    """M87 s2: a scripted resident reader -- ``base`` + every record's bytes."""
+
+    def __init__(self, base=0):
+        self.base, self.pool = base, None
+
+    def __call__(self):
+        return self.base + sum(r.nbytes() for r in self.pool.records)
+
+
+def _hybrid(n):
+    layer = lm.ArraysCache(2)
+    layer.cache = [mx.ones((1, 64, 64), dtype=mx.float16), mx.zeros((1, 64, 64))]
+    return _layers(n) + [layer]
+
+
+def test_a_capture_larger_than_the_room_evicts_nothing():
+    """R3 (M87 s2: a capture is a rewind point): a point whose charge cannot
+    fit even with every other record dropped is skipped before any is drained."""
+    reader = _Bytes()
+    pool = _pool(limit=1 << 30, reader=reader)
+    reader.pool = pool
+    _store_parked(pool, OTHER[:16])
+    layers = _hybrid(32)
+    point = sum(cache_nbytes(leaf.state) for leaf in layers[1:])
+    reader.base = (1 << 30) - pool.records[0].nbytes() - point
+    lease = serial.SerialLease(
+        slot=serial.ChatRecord(_state(BASE[:32])), route="cold", extra_hash=H
     )
+    pool.begin_request(None)
+    pool.lease = lease
+    assert not pool.capture(32, layers, "interval")
+    assert lease.slot.points == {}
     assert _warm(pool) == {16: True}
     assert pool.log == []
-    assert pool.manager.stats.memory_skips == skips + 1
+    pool.end_request(False)
 
 
 def test_an_infeasible_preservation_copy_records_rewound_and_evicts_nothing():
@@ -403,7 +429,7 @@ def test_an_infeasible_preservation_copy_records_rewound_and_evicts_nothing():
     assert need <= limit < compact + stage + need - warm_small
     pool = _pool(limit=limit)
     _park(pool, _state(BASE[:64]))
-    pool.manager.store_parked(OTHER[:8], _compact(8), extra_hash=H)
+    _store_parked(pool, OTHER[:8])
     pool.begin_request(None)
     _, n, reports = _select(pool, BASE[:40] + [999, 998])
     assert reports == [("live", 40)]
@@ -420,51 +446,59 @@ def _swap_pool(**kw):
     # for A's expansion charge while the budget holds one compact chat.
     floor = cache_nbytes(_state(BASE[:256]).cache) + (1 << 20)
     one = cache_nbytes(_compact(256))
-    pool = _pool(max_hot=1, limit=floor + one + one // 2, floor_bytes=floor, **kw)
+    reader = _Bytes()
+    pool = _pool(
+        max_hot=1, limit=floor + one + one // 2, floor_bytes=floor, reader=reader
+    )
+    reader.pool = pool
     a = _park(pool, _state(BASE[:256]))
     assert pool._compact_plan(a)[0] == one
-    assert pool.compact_slot(a, release=True)
+    assert pool._compacted(a, release=True)
     _park(pool, _state(OTHER[:256]))
     assert _warm(pool) == {256: True} and pool.hot_count() == 1
-    assert pool._warm_bytes() <= pool.warm_budget < 2 * one
     return pool
 
 
-def test_a_swap_cancelled_after_its_credited_compaction_stays_within_budget():
+def _within_limit(pool):
+    # M87 s2: one threshold, no separate warm budget (scope 4).
+    return pool.resident() + pool.reserve_bytes <= pool.limit_bytes
+
+
+def test_a_swap_cancelled_after_its_credited_compaction_stays_within_the_limit():
     """R3: B is compacted on A's credit, then the request is cancelled.  The
     warm store never ends the request above its budget; no chat is lost
     without a reason."""
     pool = _swap_pool()
     cancel = {"set": False}
-    real = pool.compact_slot
+    real = pool._compacted
 
     def compact_then_cancel(slot, **kw):
         ok = real(slot, **kw)
         cancel["set"] = True
         return ok
 
-    pool.compact_slot = compact_then_cancel
+    pool._compacted = compact_then_cancel
     pool.begin_request(None)
     _select(pool, BASE[:256] + [1, 2], cancelled=lambda: cancel["set"])
     pool.end_request(False)
-    assert pool._warm_bytes() <= pool.warm_budget
-    held = pool.hot_count() + len(_warm(pool))
+    assert _within_limit(pool)
+    held = sum(1 for r in pool.records if r.layers)  # both chats are 256 long
     lost = [r for _, r in _losses(pool)]
     assert held + len(lost) == 2 and set(lost) <= {"evicted"}
 
 
-def test_a_swap_refused_after_its_credited_compaction_stays_within_budget():
+def test_a_swap_refused_after_its_credited_compaction_stays_within_the_limit():
     """R3: B is compacted on A's credit, then A's expansion is refused by the
     threshold: the warm store is settled back within its budget (``evicted``)."""
     pool = _swap_pool()
-    real = pool.compact_slot
+    real = pool._compacted
     state = {"compacted": False}
 
     def compact(slot, **kw):
         state["compacted"] = True
         return real(slot, **kw)
 
-    pool.compact_slot = compact
+    pool._compacted = compact
     pool.manager.serial_headroom = lambda n, **kw: not state["compacted"]
     pool.begin_request(None)
     try:
@@ -473,7 +507,7 @@ def test_a_swap_refused_after_its_credited_compaction_stays_within_budget():
         pass  # the cold fallback may be refused too
     pool.end_request(False)
     assert state["compacted"]
-    assert pool._warm_bytes() <= pool.warm_budget
+    assert _within_limit(pool)
     assert set(r for _, r in _losses(pool)) <= {"evicted"}
 
 
@@ -493,14 +527,14 @@ def test_a_compaction_during_decode_admission_resumes_the_decode_window():
     pool.lease = serial.SerialLease(slot=c, route="live", written=True)
     windows.begin("prefill")
     windows.begin("decode")
-    real = pool.compact_slot
+    real = pool._compacted
 
     def compact(slot, **kw):
         ok = real(slot, **kw)
         resident["v"] = 0  # the released floor made the room
         return ok
 
-    pool.compact_slot = compact
+    pool._compacted = compact
     resident["v"] = limit // 2 + 1
     assert pool.admit_working_set(limit // 2)
     assert windows.current_kind == "decode"
@@ -512,21 +546,18 @@ def test_a_compaction_during_decode_admission_resumes_the_decode_window():
 def test_a_failed_expansion_resumes_the_interrupted_window():
     pool = _pool(max_hot=2)
     a = _park(pool, _state(BASE[:64]))
-    assert pool.compact_slot(a, release=True)
+    assert pool._compacted(a, release=True)
     windows = serial.MemoryWindows("r4b")
     pool.begin_request(windows)
     windows.begin("prefill")
-    (candidate,) = pool.manager.probe_serial_exact(
-        BASE[:66],
-        extra_hash=H,
-        max_prefix_tokens=65,
-        capacity=FLOOR,
-        chunk_size=1024,
-    )
     serial.conversion_fault_hook = lambda kind, i: (_ for _ in ()).throw(
         MemoryError("injected")
     )
-    assert pool._expand(candidate, BASE[:66], FLOOR, H) is None
+    lease = serial.SerialLease(tokens=BASE[:66], extra_hash=H)
+    pool.lease = lease
+    route = serial._Route(pool, lease, BASE[:66], FLOOR, 1024, lambda *a, **k: None)
+    assert route.move(a, 64, rewound=False) is None
+    assert _losses(pool) == [(64, "conversion_failed")]
     assert windows.current_kind == "prefill"
     windows.close()
     pool.finish_request()
@@ -621,7 +652,7 @@ def test_a_conversion_whose_layer_fence_failed_is_a_failed_conversion(monkeypatc
     pool = _pool()
     a = _park(pool, _state(BASE[:64]))
     monkeypatch.setattr(serial, "sync_streams", lambda: False)
-    assert pool.compact_slot(a, release=True) is False
+    assert pool._compacted(a, release=True) is False
     assert a not in pool.slots and _warm(pool) == {}
     assert _losses(pool) == [(64, "conversion_failed")]
 

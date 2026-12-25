@@ -234,8 +234,13 @@ def test_a_cancel_on_either_side_of_the_first_write(monkeypatch, capfd, edge):
             assert slot in pool.slots and _slot_fingerprint(slot) == before
             assert "abnormal_exit" not in reasons
         else:
+            # M87 s2, scope 1: a cancel past the first write leaves the latest
+            # prompt end (here the chat's own retained state), never a part of
+            # the unfinished answer; nothing is lost.
             assert seen["written_at_cancel"] is True
-            assert slot not in pool.slots and "abnormal_exit" in reasons
+            assert slot in pool.slots and "abnormal_exit" not in reasons
+            assert _slot_fingerprint(slot)[0] == before[0]
+            assert _slot_fingerprint(slot)[2] == before[2]
         # Only the leased slot is ever touched.
         assert other in pool.slots and _slot_fingerprint(other) == other_before
 

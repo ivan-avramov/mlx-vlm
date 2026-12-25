@@ -481,6 +481,13 @@ def generate_step(
     # verify operation (the ``decode`` window opens there).
     serial_first_write = kwargs.pop("_serial_first_write", None)
     serial_decode_begin = kwargs.pop("_serial_decode_begin", None)
+    # Fork (M87 s2): ``(offset, cache, kind)``: the retention boundary's state
+    # becomes a rewind point of the serial record where it is captured.
+    serial_point_capture = kwargs.pop("_serial_point_capture", None)
+
+    def _capture_prompt_end_point(offset):
+        if serial_point_capture is not None:
+            serial_point_capture(int(offset), prompt_cache, "prompt_end")
 
     def _mark_first_write():
         nonlocal serial_first_write
@@ -893,6 +900,7 @@ def generate_step(
                 arrays_capture=prompt_end_arrays_capture,
                 anchor_offset_list=prompt_end_offset,
             )
+            _capture_prompt_end_point(initial_cache_offset)  # Fork (M87 s2)
             retain_done = True
 
         # Models requiring a single image prefill may still checkpoint at safe
@@ -1037,6 +1045,7 @@ def generate_step(
                             arrays_capture=prompt_end_arrays_capture,
                             anchor_offset_list=prompt_end_offset,
                         )
+                        _capture_prompt_end_point(cumulative_offset)  # Fork (M87 s2)
                         retain_done = True
 
                     inputs_embeds = inputs_embeds[:, n_to_process:]
@@ -1082,6 +1091,7 @@ def generate_step(
                 arrays_capture=prompt_end_arrays_capture,
                 anchor_offset_list=prompt_end_offset,
             )
+            _capture_prompt_end_point(_first_kv_offset(prompt_cache))  # Fork (M87 s2)
 
     mx.async_eval(y, logprobs)
 

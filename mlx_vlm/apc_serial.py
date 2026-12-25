@@ -1,12 +1,13 @@
-"""Hot / warm / cold policy for the serial text APC path (fork, M87 stage 1).
+"""Chat records for the serial APC path (fork, M87 stages 1 and 2).
 
-The serial worker keeps up to ``max_hot`` writable slots ("hot": a
-``PromptCacheState`` at the full preallocated floor with its own DeltaNet
-snapshot ring) and a byte-bounded warm store of compact exact entries inside
-the ``APCManager``: *parked* entries (a hot slot compacted at its retained
-boundary; expanding one moves it out of the store) and *interior checkpoints*
-(captured during prefill as before; expanding one copies it and leaves it
-warm).  Every conversion runs layer by layer so the transient beyond the
+The serial worker keeps one *chat record* per chat: its token ids, ONE KV
+backing -- a hot floor (a ``PromptCacheState`` at the full preallocated floor,
+writable; up to ``max_hot`` of them) or a compact copy -- and its *rewind
+points* (the recurrent state at a boundary, no KV).  A request starts from a
+record's retained boundary or one of its points; the chat's own record moves
+to the request and is cut there, any other record is copied from its prefix.
+Records are dropped whole, least recently used first, under one memory
+threshold.  Every conversion runs layer by layer so the transient beyond the
 committed state is one layer's source, destination staging and temporaries.
 
 Everything here runs on the generation worker's GPU thread.  The module has no
@@ -22,7 +23,7 @@ import os
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, List, Optional, Sequence
 
 import mlx.core as mx
@@ -39,9 +40,10 @@ logger = logging.getLogger("mlx_vlm.apc")
 #: expansion or a compaction (scope 4).
 REASON_CODES = ("evicted", "rewound", "conversion_failed", "abnormal_exit", "reset")
 
-#: The capture schedule's effective budget before stage 1 (the default
-#: ``APC_CHECKPOINT_ENTRIES`` of 2).  It no longer bounds residency.
-SERIAL_CAPTURE_BUDGET = 2
+#: A record's fixed total of rewind points (stage 2 scope 1; an internal
+#: constant, not a setting).  The capture schedule fills it.
+RECORD_POINTS = 8
+SERIAL_CAPTURE_BUDGET = RECORD_POINTS
 
 #: The allocator-cache allowance in force during a serial request: MLX's
 #: cache limit is lowered to it for the request (``begin_request``), so the
@@ -49,22 +51,6 @@ SERIAL_CAPTURE_BUDGET = 2
 #: Every admission charges it as resident (C462); it is not slack for a step's
 #: workspace, which each admission charges separately (``SerialStepWorkspace``).
 SERIAL_WORKING_SET_RESERVE_BYTES = 1 << 30
-
-#: Warm-store drop classes (scope 5, C464), dropped in this order: interval
-#: interior checkpoints (not at a request's prompt end), oldest first;
-#: entries of the requesting chat the current request supersedes (other than
-#: its restore source), oldest first; other chats by least-recent use (within
-#: a chat: older prompt-end interiors, the parked entry, the latest prompt-end
-#: interior); the requesting chat's remaining entries in the same within-chat
-#: order.  See ``SerialSlotPool.eviction_order``.
-WARM_CLASS_INTERVAL = 0
-WARM_CLASS_SUPERSEDED = 1
-WARM_CLASS_OTHER_CHAT = 2
-WARM_CLASS_REQUESTING = 3
-#: Within a chat (classes 2 and 3).
-_WITHIN_OLDER_PROMPT_END = 0
-_WITHIN_PARKED = 1
-_WITHIN_LATEST_PROMPT_END = 2
 
 DEFAULT_MAX_HOT = 2
 MAX_HOT_ENV = "MLX_VLM_APC_MAX_HOT"
@@ -1228,63 +1214,363 @@ def missing_drafter_dimensions(draft_model: Any, draft_kind: Any) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
-# The hot set
+# Rewind points (M87 stage 2, scope 1)
+# ---------------------------------------------------------------------------
+
+#: The retained states the legacy ring keeps at its default size
+#: (``snapshot.DEFAULT_RING_SIZE``); a record keeps as many.
+RETAINED_POINTS = 3
+#: What a point was captured as.  ``prompt_end`` is a request's guarded prompt
+#: end or its retention boundary; ``retained`` a finished turn's boundary.
+POINT_KINDS = ("retained", "anchor", "prompt_end", "divergence", "interval")
+#: The kinds a turn that did not finish may end at (scope 1).
+_END_KINDS = frozenset(("prompt_end", "retained"))
+
+
+def cache_leaves(cache: Any, path: str = ""):
+    """``(path, leaf)`` for every leaf cache, ``CacheList`` members included."""
+    from .models.cache import CacheList
+
+    if isinstance(cache, (list, tuple)):
+        for i, sub in enumerate(cache):
+            yield from cache_leaves(sub, f"{path}[{i}]")
+    elif isinstance(cache, CacheList):
+        for i, sub in enumerate(cache.caches):
+            yield from cache_leaves(sub, f"{path}.caches[{i}]")
+    else:
+        yield path, cache
+
+
+def _trimmable(leaf: Any) -> bool:
+    check = getattr(leaf, "is_trimmable", None)
+    return callable(check) and bool(check())
+
+
+def _recurrent(leaf: Any) -> bool:
+    from .models.cache import ArraysCache
+
+    return isinstance(leaf, ArraysCache)
+
+
+def needs_points(layers: Any) -> bool:
+    """Whether cutting ``layers`` needs a rewind point (a non-trimmable leaf)."""
+    return any(not _trimmable(leaf) for _, leaf in cache_leaves(layers))
+
+
+def cuttable(layers: Any) -> bool:
+    """Every leaf is cut by its own ``trim`` or restored from a point (A1).
+
+    Other non-trimmable leaves (a wrapped sliding window) are not covered by
+    A1: such a record is used only at its retained boundary.
+    """
+    return all(_trimmable(leaf) or _recurrent(leaf) for _, leaf in cache_leaves(layers))
+
+
+def _copy_tree(obj: Any, memo: dict) -> Any:
+    """New Python objects all the way down and a new buffer for every array,
+    so nothing a later step writes in place is aliased (A1).  The memo holds
+    the original so its id cannot be reused by a temporary."""
+    from .apc import _copy_mlx_array
+
+    key = id(obj)
+    hit = memo.get(key)
+    if hit is not None and hit[0] is obj:
+        return hit[1]
+    if isinstance(obj, mx.array):
+        out = _copy_mlx_array(obj)
+    elif isinstance(obj, tuple) and hasattr(obj, "_fields"):
+        out = type(obj)(*(_copy_tree(o, memo) for o in obj))
+    elif isinstance(obj, (tuple, list)):
+        out = type(obj)(_copy_tree(o, memo) for o in obj)
+    elif isinstance(obj, dict):
+        out = {k: _copy_tree(v, memo) for k, v in obj.items()}
+    elif hasattr(obj, "__dict__") and not isinstance(obj, type) and not callable(obj):
+        out = type(obj).__new__(type(obj))
+        memo[key] = (obj, out)
+        for name, value in vars(obj).items():
+            out.__dict__[name] = _copy_tree(value, memo)
+        return out
+    else:
+        out = obj
+    memo[key] = (obj, out)
+    return out
+
+
+def _tree_arrays(obj: Any, out: Optional[list] = None) -> list:
+    out = [] if out is None else out
+    if isinstance(obj, mx.array):
+        out.append(obj)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _tree_arrays(item, out)
+    elif isinstance(obj, dict):
+        for item in obj.values():
+            _tree_arrays(item, out)
+    elif hasattr(obj, "__dict__") and not isinstance(obj, type) and not callable(obj):
+        _tree_arrays(vars(obj), out)
+    return out
+
+
+@dataclass(eq=False)
+class RewindPoint:
+    """A boundary plus what a layer cannot get back by cutting its KV: every
+    non-trimmable leaf's whole state and metadata, nested leaves included.
+    It holds no KV; without recurrent leaves it holds nothing.  Immutable
+    once made, so records made from a prefix share it."""
+
+    boundary: int
+    states: dict = field(default_factory=dict)  # leaf path -> leaf __dict__ copy
+    types: dict = field(default_factory=dict)  # leaf path -> class name
+    nbytes: int = 0
+    kinds: frozenset = frozenset()
+    #: The last request that started from this boundary of another record (a
+    #: root's use, scope 4).
+    used: int = 0
+
+
+def capture_point(layers: Any, boundary: int, kind: str) -> RewindPoint:
+    """Capture the rewind point of ``layers`` at ``boundary`` (their offset)."""
+    if kind not in POINT_KINDS:
+        raise ValueError(f"unknown rewind point kind {kind!r}")
+    states, types = {}, {}
+    for path, leaf in cache_leaves(layers):
+        if _trimmable(leaf):
+            continue
+        if not _recurrent(leaf):
+            raise ConversionError(f"{path}: {type(leaf).__name__} cannot be rewound")
+        states[path] = _copy_tree(dict(vars(leaf)), {})
+        types[path] = type(leaf).__name__
+    arrays = _tree_arrays(states)
+    if arrays:
+        mx.eval(arrays)
+    return RewindPoint(
+        int(boundary), states, types, sum(int(a.nbytes) for a in arrays), {kind}
+    )
+
+
+def cut_layers(layers: Any, boundary: int, point: Optional[RewindPoint], *, path=""):
+    """Cut ``layers`` in place to ``boundary``: every trimmable leaf by its own
+    ``trim``, every recurrent leaf from ``point`` (A1: the result is the
+    checkpoint the same run would have stored at ``boundary``).  ``path`` is
+    the leaf-path prefix of a single layer (``"[i]"``).  Raises
+    ``ConversionError`` when a leaf cannot be cut there."""
+    restored = []
+    for name, leaf in cache_leaves(layers, path):
+        if _trimmable(leaf):
+            current = int(leaf.offset)
+            if current < boundary:
+                raise ConversionError(f"{name}: offset {current} below {boundary}")
+            if current > boundary:
+                leaf.trim(current - boundary)
+            if int(leaf.offset) != boundary:
+                raise ConversionError(f"{name}: trim left offset {leaf.offset}")
+            continue
+        if (
+            point is None
+            or point.boundary != boundary
+            or name not in point.states
+            or point.types[name] != type(leaf).__name__
+        ):
+            raise ConversionError(f"{name}: no rewind state at {boundary}")
+        state = _copy_tree(point.states[name], {})
+        leaf.__dict__.clear()
+        leaf.__dict__.update(state)
+        restored.append(state)
+    arrays = _tree_arrays(restored)
+    if arrays:
+        mx.eval(arrays)
+
+
+def prefix_layers(
+    layers: List[Any],
+    boundary: int,
+    point: Optional[RewindPoint],
+    *,
+    capacity: Optional[int] = None,
+    compact: bool = False,
+    kind: str = "restore",
+    windows: Optional[MemoryWindows] = None,
+) -> List[Any]:
+    """A new cache of the first ``boundary`` positions of ``layers`` (scope 2:
+    a floor at ``capacity``, or a ``compact`` copy), layer by layer; the
+    source is not changed.  Each layer is cloned, cut (``cut_layers``) and,
+    for a compact copy of a longer source, compacted again so only the used
+    rows stay -- never by way of a full-length floor."""
+    from . import apc as _apc
+
+    longer = _apc.serial_cache_boundary(layers) > boundary
+    clone_layer = _clone_layer(capacity, compact)
+    index = iter(range(len(layers)))
+
+    def clone(layer, targets):
+        i = next(index)
+        copied = clone_layer(layer, targets)
+        if copied is None or not longer:
+            return copied
+        if targets:
+            mx.eval(targets)
+            targets.clear()
+        cut_layers(copied, boundary, point, path=f"[{i}]")
+        return clone_layer(copied, targets) if compact else copied
+
+    return convert_layers(
+        list(layers), clone, release=False, kind=kind, windows=windows
+    )
+
+
+def kept_points(points: dict, boundary: int, roots=()) -> dict:
+    """The points a record of ``boundary`` keeps (scope 1): the legacy
+    cache's boundaries -- the last ``RETAINED_POINTS`` retained states, the
+    latest anchor and prompt end -- then the latest divergence, then interval
+    points newest first up to ``RECORD_POINTS``.  Points at ``roots`` stay
+    too: without them a root is not materialised (scope 3)."""
+    below = [p for b, p in points.items() if b <= boundary]
+    keep: dict = {}
+    retained = sorted((p for p in below if "retained" in p.kinds), key=_at)
+    for p in retained[-RETAINED_POINTS:]:
+        keep[p.boundary] = p
+    for kind in ("anchor", "prompt_end", "divergence"):
+        latest = max((p for p in below if kind in p.kinds), key=_at, default=None)
+        if latest is not None:
+            keep[latest.boundary] = latest
+    for p in below:
+        if p.boundary in roots:
+            keep[p.boundary] = p
+    for p in sorted(below, key=_at, reverse=True):
+        if len(keep) >= RECORD_POINTS:
+            break
+        keep.setdefault(p.boundary, p)
+    return dict(sorted(keep.items()))
+
+
+def _at(point: RewindPoint) -> int:
+    return point.boundary
+
+
+# ---------------------------------------------------------------------------
+# Chat records (M87 stage 2, scopes 1-4 and 6)
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class HotSlot:
-    state: Any
+@dataclass(eq=False)
+class ChatRecord:
+    """One chat's token ids, ONE KV backing and its rewind points (scope 1).
+
+    The backing is either a hot floor (``state.cache``: a writable
+    ``PromptCacheState`` at the full preallocated floor, labelled by
+    ``state.token_ids``) or a compact copy (``compact``, labelled by
+    ``label``).  ``points`` are keyed by boundary and immutable; records made
+    from this one's prefix share them.  ``chat_id`` is the id the record was
+    stored under (None: a chat without one, an old branch or a root);
+    ``roots`` the boundaries it shares with records made from it or it from
+    them (scope 3); ``last_used`` its recency in the drop order (scope 4).
+    """
+
+    state: Any = None
     last_used: int = 0
-    sid: int = 0
-    chat: int = 0  # the slot's lineage (C464; 0: not yet assigned)
+    label: tuple = ()
+    extra_hash: Optional[int] = None
+    compact: Optional[List[Any]] = None
+    points: dict = field(default_factory=dict)
+    chat_id: Optional[str] = None
+    superseded: bool = False
+    root: bool = False
+    roots: set = field(default_factory=set)
+
+    @property
+    def hot(self) -> bool:
+        return self.state is not None and self.state.cache is not None
+
+    @property
+    def tokens(self) -> tuple:
+        if self.hot:
+            return tuple(self.state.token_ids or ())
+        return self.label
 
     @property
     def boundary(self) -> int:
-        return len(self.state.token_ids or ())
+        if self.hot:
+            return len(self.state.token_ids or ())
+        return len(self.label)
+
+    @property
+    def layers(self) -> Optional[List[Any]]:
+        return self.state.cache if self.hot else self.compact
+
+    def kv_bytes(self) -> int:
+        return cache_nbytes(self.layers)
+
+    def point_bytes(self) -> int:
+        return sum(p.nbytes for p in self.points.values())
+
+    def nbytes(self) -> int:
+        return self.kv_bytes() + self.point_bytes()
+
+    def prompt_end(self) -> int:
+        """The latest prompt end (or retained state) it has a point at; its
+        boundary when it has none."""
+        ends = [b for b, p in self.points.items() if p.kinds & _END_KINDS]
+        return max(ends, default=self.boundary)
 
 
 @dataclass
 class SerialLease:
-    slot: Optional[HotSlot] = None
+    """What one request holds: the record it writes (``slot``) and how it got it."""
+
+    slot: Optional[ChatRecord] = None
     route: Optional[str] = None
     boundary: int = 0
     written: bool = False
+    #: Cancelled, failed or zero-token after the first write (scope 1).
+    unfinished: bool = False
+    #: ``slot`` is the chat's own record, moved to the request (scope 2).
+    moved: bool = False
+    #: A floor built for ``slot`` and not yet written.
     restored: Optional[List[Any]] = None
     tokens: Optional[List[int]] = None
     extra_hash: Optional[int] = None
-    origin: int = 0  # the leased chat's boundary when it was taken (0: cold)
-    # C464: the requesting chat (lineage) and what the request routes from,
-    # set per candidate before that candidate makes room.
-    chat: int = 0
-    request_tokens: Optional[tuple] = None
-    source_key: Optional[int] = None  # the warm restore source (None: hot / cold)
-    source_boundary: int = 0
+    chat_id: Optional[str] = None
+    #: The other record the request copies from (never dropped while leased).
+    source: Optional[ChatRecord] = None
+    #: The chat's own record kept whole as the old branch (scope 2).
+    branch: Optional[ChatRecord] = None
+    origin: int = 0  # the moved record's boundary when it was taken (0: none)
+    #: The cache the request writes (its floor; a cold one from its first
+    #: capture): what an unfinished turn is cut back from.
+    cache: Optional[List[Any]] = None
 
 
 @dataclass
 class _Candidate:
-    hot: bool
+    record: ChatRecord
     boundary: int
-    order: int
-    slot: Optional[HotSlot] = None
-    snapshot: Any = None
-    shared: int = 0
-    keeps_tail: bool = False
-    warm: Any = None  # APCExactCandidate
+
+    def key(self):
+        record = self.record
+        return (
+            -self.boundary,
+            0 if record.hot else 1,
+            0 if self.boundary >= record.boundary else 1,  # keeps its tail
+            -record.last_used,
+        )
 
 
-def _slot_bytes(state) -> int:
-    ring = getattr(state, "snapshot_ring", None)
-    snapshots = [s.states for s in getattr(ring, "_snapshots", ())]
-    return cache_nbytes([state.cache, snapshots])
+_CANCELLED = object()
+
+
+def _shared_prefix(a: Sequence[int], b: Sequence[int]) -> int:
+    n = min(len(a), len(b))
+    for i in range(n):
+        if a[i] != b[i]:
+            return i
+    return n
 
 
 class SerialSlotPool:
-    """Up to ``max_hot`` writable slots plus the manager's warm store.
+    """Chat records under one memory threshold, up to ``max_hot`` of them hot.
 
-    All methods run on the GPU thread; the manager lock guards the warm store
-    against the HTTP threads that read statistics.
+    All methods run on the GPU thread.  The pool owns its records; the
+    manager's warm store is not used on the serial path.
     """
 
     def __init__(
@@ -1314,19 +1600,14 @@ class SerialSlotPool:
         # Scope 5 (C462): each step's transient workspace bound; None charges
         # none (a model whose config names no text dimensions).
         self.workspace = workspace
-        # The routed request's prefill (capacity, chunk, total tokens): an
-        # interior capture inside it charges the rest of the prefill.
+        # The routed request's prefill (capacity, chunk, total tokens): a
+        # capture inside it charges the rest of the prefill.
         self._prefill_plan: Optional[tuple] = None
-        self.slots: List[HotSlot] = []
+        self.records: List[ChatRecord] = []
         self.lease: Optional[SerialLease] = None
         self.windows: Optional[MemoryWindows] = None
         self.log: List[dict] = []
         self._tick = 0
-        self._sid = 0
-        # C464: chat lineages and each chat's last use (a request routed to
-        # it, its slot parked), for the warm drop order.
-        self._chat_seq = 0
-        self._chat_used: dict = {}
         # The routed request's cancel check while it makes room (scope 4).
         self._cancel_check: Optional[Callable[[], bool]] = None
         self._saved_cache_limit: Optional[int] = None
@@ -1351,10 +1632,7 @@ class SerialSlotPool:
     @property
     def warm_budget(self) -> int:
         """The threshold less weights, one floor and the allocator-cache
-        allowance.  No step workspace is reserved (C464): each step's
-        workspace is charged when that step is admitted, dropping warm
-        entries then; load feasibility still counts one chunk's
-        (``check_feasible``)."""
+        allowance: what compact records can hold beside one hot floor."""
         return max(
             0,
             self.limit_bytes
@@ -1397,11 +1675,11 @@ class SerialSlotPool:
         return int(self.workspace.prefill_bytes(suffix, context, chunk))
 
     def capture_charge(self, size: int, prompt_cache: Any, boundary: int) -> int:
-        """The charge of an interior capture of ``size`` bytes at ``boundary``.
+        """The charge of a rewind point of ``size`` bytes captured at ``boundary``.
 
-        The copy and its transient (``2 * size``, as before) while the copy
-        runs; afterwards the copy stays resident while the rest of the
-        request's prefill runs (its next chunk's KV and floor growth plus its
+        The copy and its transient (``2 * size``) while the copy runs;
+        afterwards the point stays resident while the rest of the request's
+        prefill runs (its next chunk's KV and floor growth plus its
         workspace), so the larger of the two is charged on top of the copy.
         """
         size = max(0, int(size))
@@ -1443,56 +1721,58 @@ class SerialSlotPool:
         if self.windows is not None:
             self.windows.record_loss(boundary, reason)
 
+    def _cancelled(self) -> bool:
+        check = self._cancel_check
+        return bool(check is not None and check())
+
     # -- views ---------------------------------------------------------------
     @property
-    def leased_slot(self) -> Optional[HotSlot]:
+    def leased_slot(self) -> Optional[ChatRecord]:
         return None if self.lease is None else self.lease.slot
 
-    def mru_state(self):
-        slots = [s for s in self.slots if s.state.cache is not None]
-        if not slots:
-            return None
-        return max(slots, key=lambda s: s.last_used).state
+    @property
+    def slots(self) -> List[ChatRecord]:
+        """The hot records (read-only view)."""
+        return [r for r in self.records if r.hot]
 
-    def idle_slots(self, protect=()) -> List[HotSlot]:
-        leased = self.leased_slot
-        return sorted(
-            (
-                s
-                for s in self.slots
-                if s is not leased and s not in protect and s.state.cache is not None
-            ),
-            key=lambda s: s.last_used,
-        )
+    def mru_state(self):
+        hot = self.slots
+        if not hot:
+            return None
+        return max(hot, key=lambda r: r.last_used).state
 
     def hot_count(self) -> int:
-        return sum(1 for s in self.slots if s.state.cache is not None)
+        return sum(1 for r in self.records if r.hot)
+
+    def _in_use(self) -> set:
+        """Records the running request holds: never dropped or converted."""
+        lease = self.lease
+        if lease is None:
+            return set()
+        return {id(r) for r in (lease.slot, lease.source) if r is not None}
+
+    def idle_records(self, protect=()) -> List[ChatRecord]:
+        """Records no request holds, least recently used first."""
+        held = self._in_use() | {id(r) for r in protect}
+        return sorted(
+            (r for r in self.records if id(r) not in held and r.layers is not None),
+            key=lambda r: r.last_used,
+        )
 
     def snapshot(self) -> dict:
-        manager = self.manager
-        with manager.lock:
-            entries = list(manager._exact_cache.values())
-        hot = [s for s in self.slots if s.state.cache is not None]
-        parked = sum(cache_nbytes(e.prompt_cache) for e in entries if e.parked)
-        interior = sum(cache_nbytes(e.prompt_cache) for e in entries if not e.parked)
-        duplicate = 0
-        for entry in entries:
-            if entry.parked:
-                continue
-            n = len(entry.token_ids)
-            if any(
-                s.state.serial_apc_hash == entry.extra_hash
-                and len(s.state.token_ids or ()) >= n
-                and tuple(s.state.token_ids[:n]) == tuple(entry.token_ids)
-                for s in hot
-            ):
-                duplicate += cache_nbytes(entry.prompt_cache)
+        held = [r for r in self.records if r.layers is not None]
+        hot = [r for r in held if r.hot]
+        points = {id(p): p.nbytes for r in self.records for p in r.points.values()}
         return {
             "hot_count": len(hot),
-            "hot_bytes": sum(_slot_bytes(s.state) for s in hot),
-            "warm_parked_bytes": parked,
-            "warm_interior_bytes": interior,
-            "duplicate_bytes": duplicate,
+            "hot_bytes": sum(r.kv_bytes() for r in hot),
+            "warm_parked_bytes": sum(r.kv_bytes() for r in held if not r.hot),
+            # Stage 2: the interior checkpoints are rewind points (no KV), and
+            # no record's KV duplicates another's (scope 1).
+            "warm_interior_bytes": sum(points.values()),
+            "duplicate_bytes": 0,
+            "record_count": len(held),
+            "kv_backings": len({id(r.layers) for r in held}),
             "limit_bytes": self.limit_bytes,
         }
 
@@ -1513,478 +1793,274 @@ class SerialSlotPool:
             "losses": list(windows.losses),
         }
 
-    # -- warm store helpers --------------------------------------------------
-    def _warm_bytes(self) -> int:
-        with self.manager.lock:
-            return sum(
-                cache_nbytes(e.prompt_cache) for e in self.manager._exact_cache.values()
-            )
+    # -- conversions -----------------------------------------------------------
+    def _new_state(self):
+        state = self.state_factory()
+        # The record's points replace the session ring on the serial path.
+        state.snapshot_ring = None
+        return state
 
-    # -- chat lineage and the drop order (scope 5, C464) ----------------------
-    #
-    # "Chat" is the slot lineage the pool records: a cold request starts a new
-    # chat; a request routed to a hot slot continues that slot's chat; one
-    # restored from a warm entry continues the entry's chat.  A slot carries
-    # its chat while hot and into its parked entry; an interior captured
-    # during a request carries the request's chat.  "Prompt end": an interior
-    # captured at the request's guarded prompt end, i.e. at a boundary within
-    # ``exact_cache_guard_tokens`` of the request's prompt length (the
-    # prefill plan's total) -- the boundary ``checkpoint_len`` gives a
-    # text-only prompt; every other capture (interval boundaries, the stable
-    # anchor before the latest user turn, an observed divergence) is an
-    # interval interior for the drop order.
-
-    def _new_chat(self) -> int:
-        self._chat_seq += 1
-        return self._chat_seq
-
-    def _touch_chat(self, chat: int) -> None:
-        """Record a use of ``chat`` (a request routed to it, its slot parked)."""
-        if chat <= 0:
-            return
-        self._chat_used[chat] = self._next_tick()
-        if len(self._chat_used) > 4096:
-            live = {s.chat for s in self.slots}
-            with self.manager.lock:
-                live |= {
-                    getattr(e, "chat", 0) for e in self.manager._exact_cache.values()
-                }
-            self._chat_used = {
-                c: t for c, t in self._chat_used.items() if c in live or c == chat
-            }
-
-    def entry_tags(self, boundary: int, *, parked: bool, chat: Optional[int] = None):
-        """``(chat, prompt_end, used)`` for a warm entry being added.
-
-        A parked entry takes the compacted slot's chat (``chat``); an interior
-        capture the leased request's chat and whether ``boundary`` is the
-        request's guarded prompt end.  Without a request (or a chat) the
-        entry starts a chat of its own.
-        """
-        lease = self.lease
-        prompt_end = False
-        if chat is None or chat <= 0:
-            chat = lease.chat if (lease is not None and not parked) else 0
-        if not parked and lease is not None and self._prefill_plan is not None:
-            total = int(self._prefill_plan[2])
-            guard = max(1, int(getattr(self.manager, "exact_cache_guard_tokens", 1)))
-            prompt_end = total - guard <= int(boundary) < total
-        if chat <= 0:
-            chat = self._new_chat()
-            if lease is not None and not parked and lease.chat <= 0:
-                lease.chat = chat
-        used = self._next_tick()
-        self._chat_used.setdefault(chat, used)
-        return chat, prompt_end, used
-
-    def _supersedes(self, lease, entry) -> bool:
-        """Whether the request ``lease`` routes supersedes ``entry`` of its own
-        chat: the request does not extend the entry (its body left it: an
-        edit, a tool call, a fixed echo of the reply), or the entry lies
-        below the request's restore boundary (an older point of the chat)."""
-        tokens = lease.request_tokens
-        if tokens is None:
-            return False
-        n = len(entry.token_ids)
-        return tuple(tokens[:n]) != tuple(entry.token_ids) or n < lease.source_boundary
-
-    def _source_superseded(self, lease, entries) -> bool:
-        """Whether the request has stored a prompt-end interior of its own
-        chat beyond its restore boundary (one its tokens extend): its restore
-        source is then superseded (class 2).  The source is protected only
-        while its restore is in flight (designer, fix round 6 follow-up); once
-        the request retires there is no requesting chat at all."""
-        tokens = lease.request_tokens
-        if tokens is None or lease.source_key is None:
-            return False
-        for entry in entries:
-            n = len(entry.token_ids)
-            if (
-                not entry.parked
-                and getattr(entry, "prompt_end", False)
-                and getattr(entry, "chat", 0) == lease.chat
-                and n > lease.source_boundary
-                and tuple(tokens[:n]) == tuple(entry.token_ids)
-            ):
-                return True
-        return False
-
-    def _is_latest_prompt_end(self, entry) -> bool:
-        """Whether ``entry`` is its chat's latest prompt-end interior (by last
-        use, as the drop order counts it).  Caller holds the lock."""
-        if entry.parked or not getattr(entry, "prompt_end", False):
-            return False
-        chat = getattr(entry, "chat", 0)
-        used = getattr(entry, "used", 0)
-        return not any(
-            other is not entry
-            and not other.parked
-            and getattr(other, "prompt_end", False)
-            and getattr(other, "chat", 0) == chat
-            and getattr(other, "used", 0) > used
-            for other in self.manager._exact_cache.values()
-        )
-
-    def _drop_context(self, entries, adding: Optional[tuple] = None):
-        """The requesting chat's lease (or None), each chat's latest
-        prompt-end interior (``id`` of the entry, by last use), and whether
-        the request's restore source is superseded: the request has stored a
-        newer prompt end of its chat, or the entry being added (``adding``)
-        is that prompt end (``interior_rank`` of the requesting chat)."""
-        lease = self.lease
-        if lease is not None and lease.chat <= 0:
-            lease = None
-        entries = list(entries)
-        stale = lease is not None and (
-            (
-                adding is not None
-                and lease.source_key is not None
-                and tuple(adding[:2])
-                == (WARM_CLASS_REQUESTING, _WITHIN_LATEST_PROMPT_END)
-            )
-            or self._source_superseded(lease, entries)
-        )
-        latest: dict = {}
-        for entry in entries:
-            if entry.parked or not getattr(entry, "prompt_end", False):
-                continue
-            chat = getattr(entry, "chat", 0)
-            best = latest.get(chat)
-            if best is None or getattr(entry, "used", 0) >= best[0]:
-                latest[chat] = (getattr(entry, "used", 0), id(entry))
-        return lease, {chat: ident for chat, (_, ident) in latest.items()}, stale
-
-    def _drop_key(self, key, entry, lease, latest, stale=False) -> tuple:
-        used = int(getattr(entry, "used", 0))
-        chat = int(getattr(entry, "chat", 0))
-        if not entry.parked and not getattr(entry, "prompt_end", False):
-            # Follow-up 3: branch roots are the last members of class (1).
-            return (WARM_CLASS_INTERVAL, int(bool(entry.serial_root)), used)
-        if entry.parked:
-            within = _WITHIN_PARKED
-        elif latest.get(chat) == id(entry):
-            within = _WITHIN_LATEST_PROMPT_END
-        else:
-            within = _WITHIN_OLDER_PROMPT_END
-        if lease is not None and chat == lease.chat:
-            if key == lease.source_key:
-                # Protected only while its restore is in flight (follow-up).
-                if stale:
-                    return (WARM_CLASS_SUPERSEDED, used)
-            elif self._supersedes(lease, entry):
-                return (WARM_CLASS_SUPERSEDED, used)
-            return (WARM_CLASS_REQUESTING, within, used)
-        return (WARM_CLASS_OTHER_CHAT, self._chat_used.get(chat, used), within, used)
-
-    def warm_class(self, entry, key=None) -> int:
-        """The drop class of a warm entry for the current request (C464)."""
-        with self.manager.lock:
-            lease, latest, stale = self._drop_context(
-                self.manager._exact_cache.values()
-            )
-        return self._drop_key(key, entry, lease, latest, stale)[0]
-
-    def interior_rank(
-        self, chat: int, prompt_end: bool, used: int, root: bool = False
-    ) -> tuple:
-        """The drop rank of an interior capture being added (``entry_tags``):
-        an interval interior is the newest of class (1) -- of its non-root
-        part, or, for a branch root (``root``), of its root part; a prompt-end
-        capture is the requesting chat's latest prompt end (the last of all)."""
-        if not prompt_end:
-            return (WARM_CLASS_INTERVAL, int(bool(root)), used)
-        lease = self.lease
-        if lease is not None and chat == lease.chat:
-            return (WARM_CLASS_REQUESTING, _WITHIN_LATEST_PROMPT_END, used)
-        return (
-            WARM_CLASS_OTHER_CHAT,
-            self._chat_used.get(chat, used),
-            _WITHIN_LATEST_PROMPT_END,
-            used,
-        )
-
-    def parked_rank(self, slot: HotSlot) -> tuple:
-        """The drop rank the parked entry of ``slot`` would take if added now."""
-        used = self._tick + 1
-        lease = self.lease
-        chat = slot.chat
-        if lease is not None and lease.chat > 0 and chat == lease.chat:
-            tokens = lease.request_tokens
-            ids = tuple(slot.state.token_ids or ())
-            superseded = tokens is not None and (
-                tuple(tokens[: len(ids)]) != ids or len(ids) < lease.source_boundary
-            )
-            if superseded:
-                return (WARM_CLASS_SUPERSEDED, used)
-            return (WARM_CLASS_REQUESTING, _WITHIN_PARKED, used)
-        return (
-            WARM_CLASS_OTHER_CHAT,
-            self._chat_used.get(chat, slot.last_used),
-            _WITHIN_PARKED,
-            used,
-        )
-
-    def eviction_order(self, items, adding: Optional[tuple] = None) -> list:
-        """``(key, entry)`` pairs in drop order (scope 5, C464).
-
-        (1) interval interiors, oldest first -- non-root ones, then branch
-        roots (``serial_root``), each oldest first; (2) the requesting chat's
-        entries the request supersedes, oldest first -- its restore source
-        only once the request has stored a newer prompt-end interior of the
-        chat or is adding one (the source is protected only while its restore
-        is in flight; after retire there is no requesting chat); (3) other chats by least-recent use, within a chat its older
-        prompt-end interiors, its parked entry, then its latest prompt-end
-        interior; then the requesting chat's remaining entries in the same
-        within-chat order.  With ``adding`` (the rank of an entry being
-        added: ``interior_rank`` / ``parked_rank``) only the entries ranked
-        before it are listed: an addition never displaces an entry worth
-        more than itself.  Caller holds the lock.
-        """
-        items = list(items)
-        lease, latest, stale = self._drop_context((entry for _, entry in items), adding)
-        ranked = sorted(
-            (
-                (self._drop_key(key, entry, lease, latest, stale), key, entry)
-                for key, entry in items
-            ),
-            key=lambda item: item[0],
-        )
-        return [
-            (key, entry)
-            for rank, key, entry in ranked
-            if adding is None or rank < adding
-        ]
-
-    def _drop_lru_warm(self, protect_keys=(), adding: Optional[tuple] = None) -> bool:
-        """Drop the first eligible warm entry in the drop order (``evicted``)."""
-        manager = self.manager
-        with manager.lock:
-            victim = next(
-                (
-                    (key, entry)
-                    for key, entry in self.eviction_order(
-                        manager._exact_cache.items(), adding
-                    )
-                    if key not in protect_keys
-                    and id(entry) not in manager._exact_leases
-                ),
-                None,
-            )
-            if victim is None:
-                return False
-            key, entry = victim
-            del manager._exact_cache[key]
-            manager.stats.evictions += 1
-            manager.stats.memory_evictions += 1
-        self.record_loss(len(entry.token_ids), "evicted")
-        del entry
-        mx.clear_cache()
-        return True
-
-    def _evictable_warm_bytes(
-        self, protect_keys=(), adding: Optional[tuple] = None
-    ) -> int:
-        manager = self.manager
-        with manager.lock:
-            return sum(
-                cache_nbytes(entry.prompt_cache)
-                for key, entry in self.eviction_order(
-                    manager._exact_cache.items(), adding
-                )
-                if key not in protect_keys and id(entry) not in manager._exact_leases
-            )
-
-    def _warm_room_feasible(
-        self,
-        cost: int,
-        protect_keys=(),
-        credit: int = 0,
-        adding: Optional[tuple] = None,
-    ) -> bool:
-        """Whether drops (never of ``protect_keys``; with ``adding``, only of
-        entries ranked before the addition) can make the warm room."""
-        need = self._warm_bytes() + cost - max(0, int(credit)) - self.warm_budget
-        return need <= 0 or self._evictable_warm_bytes(protect_keys, adding) >= need
-
-    def _warm_room(
-        self,
-        cost: int,
-        protect_keys=(),
-        credit: int = 0,
-        adding: Optional[tuple] = None,
-    ) -> bool:
-        """Make warm room for ``cost`` bytes by drops in the drop order, never
-        of ``protect_keys`` and, for an addition of rank ``adding``, never of
-        an entry ranked at or after it.
-
-        ``credit`` is the bytes of a protected parked source that leaves the
-        warm store in the same swap (it is moved out right after), so the
-        swap is not refused for room that source itself returns.  Nothing is
-        dropped unless dropping every eligible entry would make the room.
-        """
-        if not self._warm_room_feasible(cost, protect_keys, credit, adding):
-            return False
-        while self._warm_bytes() + cost - max(0, int(credit)) > self.warm_budget:
-            if self._cancelled() or not self._drop_lru_warm(protect_keys, adding):
-                return False
-        return True
-
-    def _settle_warm_budget(self) -> None:
-        """Bring the warm store back within its budget (LRU drops, ``evicted``).
-
-        Runs only when a swap's credited compaction stands but its parked
-        source did not move out (a refusal, an invalidated source or a cancel
-        with no room left): the credit is void, and completing the committed
-        swap's accounting is not a further reclamation step, so a cancel does
-        not stop it.
-        """
-        while self._warm_bytes() > self.warm_budget:
-            if not self._drop_lru_warm():
-                return
-
-    def _cancelled(self) -> bool:
-        check = self._cancel_check
-        return bool(check is not None and check())
-
-    # -- slots ---------------------------------------------------------------
-    def _remove_slot(self, slot: HotSlot) -> None:
-        if slot in self.slots:
-            self.slots.remove(slot)
-
-    def drop_slot(self, slot: HotSlot, reason: str) -> None:
-        boundary = slot.boundary
-        self._remove_slot(slot)
-        had = slot.state.cache is not None
-        slot.state.clear()
-        if had:
-            self.record_loss(boundary, reason)
-        mx.clear_cache()
-
-    def _compact_plan(self, slot: HotSlot):
-        from .apc_coordinator import PrefillMemoryPlan
-
-        state = slot.state
-        plan = PrefillMemoryPlan()
-        compact = plan.serial_snapshot_bytes(state.cache, slot.boundary)
-        from .apc_adapters import cache_memory_components
-
-        components = cache_memory_components(state.cache, slot.boundary)
-        stage = max(
-            (
-                c.footprint(slot.boundary) if c.window_size is None else c.source_bytes
-                for c in components
-            ),
-            default=0,
-        )
-        return compact, stage, _slot_bytes(state)
-
-    def compact_slot(self, slot: HotSlot, *, release: bool) -> bool:
-        """Compact ``slot`` at its retained boundary into a parked entry.
-
-        ``release`` moves the slot out of the hot set (its floor is released
-        layer by layer); otherwise the slot keeps its floor (scope 2).
-        Returns False when the conversion raised (the chat is dropped).
-        """
-        from . import apc as _apc
-
-        manager = self.manager
-        state = slot.state
-        tokens = tuple(int(t) for t in state.token_ids or ())
-        extra = state.serial_apc_hash
-        if not tokens or _apc.serial_cache_boundary(state.cache or ()) != len(tokens):
-            self.drop_slot(slot, "conversion_failed")
-            return False
-        if manager.has_serial_exact(tokens, extra_hash=extra):
-            # An identical exact entry already holds this state.
-            if release:
-                self._remove_slot(slot)
-                state.clear()
-                mx.clear_cache()
-            return True
-        if release:
-            self._remove_slot(slot)
-            layers = state.cache
-            state.clear()
-        else:
-            layers = list(state.cache)
+    def _convert(self, kind: str, run: Callable[[], Any], boundary: int):
+        """Run one conversion in its own window; None when it raised."""
         windows = self.windows
         resume = None
         if windows is not None:
             # The interrupted window (admission, prefill, decode, retire)
             # resumes after the conversion.
             resume = windows.current_kind or "admission"
-            windows.begin("compact")
+            windows.begin(kind)
         try:
-            compacted = compact_layers(layers, release=release, windows=windows)
+            return run()
         except Exception as error:
-            del layers
             logger.warning(
-                "Serial APC compaction failed at boundary %d: %s", len(tokens), error
+                "Serial APC %s failed at boundary %d: %s", kind, boundary, error
             )
             if windows is not None:
                 windows.mark("failed", "conversion_failed")
-            if not release:
-                self._remove_slot(slot)
-                state.clear()
-            self.record_loss(len(tokens), "conversion_failed")
+            return None
+        finally:
             mx.clear_cache()
             if windows is not None:
                 windows.begin(resume)
-            return False
-        del layers
-        if slot.chat <= 0:
-            slot.chat = self._new_chat()
-        manager.store_parked(tokens, compacted, extra_hash=extra, chat=slot.chat)
-        del compacted
-        if release:
-            mx.clear_cache()
-        if windows is not None:
-            windows.begin(resume)
-        return True
 
-    def _evict_hot(
-        self, slot: HotSlot, *, room_driven: bool, protect_keys=(), credit: int = 0
-    ) -> bool:
-        """Leave the hot set by compaction where admissible, else by a drop.
+    def _forget(self, record: ChatRecord) -> None:
+        if record in self.records:
+            self.records.remove(record)
+        if record.state is not None:
+            record.state.clear()
+        record.compact = None
 
-        The caller has released the allocator cache.  The compaction's own
-        cost is charged first: its staging layer against the threshold, then
-        the warm bytes it adds (drops in the drop order, never of
-        ``protect_keys``, and only of entries ranked before the parked entry
-        it would add: C464); its saving (the released floor) counts only
-        after it ran.  A cancel seen while making the warm room leaves the
-        slot as it was.  When the parked entry cannot be held without
-        displacing entries worth more, a count-driven exit drops the slot
-        (``evicted``) instead.
+    def _drop(self, record: ChatRecord, reason: str, *, charge: int = 0) -> None:
+        """Drop a whole record (its points with it), leaving its root behind."""
+        self._leave_root(record, charge=charge)
+        boundary = record.boundary
+        self._forget(record)
+        self.record_loss(boundary, reason)
+        mx.clear_cache()
+
+    def _compact_plan(self, record: ChatRecord):
+        """``(compact bytes, staging layer, current KV bytes)`` of compacting a
+        hot record at its boundary."""
+        from .apc_adapters import cache_memory_components
+        from .apc_coordinator import PrefillMemoryPlan
+
+        boundary = record.boundary
+        compact = PrefillMemoryPlan().serial_snapshot_bytes(record.layers, boundary)
+        components = cache_memory_components(record.layers, boundary)
+        stage = max(
+            (
+                c.footprint(boundary) if c.window_size is None else c.source_bytes
+                for c in components
+            ),
+            default=0,
+        )
+        return compact, stage, record.kv_bytes()
+
+    def _valid(self, record: ChatRecord) -> bool:
+        from . import apc as _apc
+
+        layers = record.layers
+        return bool(layers) and _apc.serial_cache_boundary(layers) == record.boundary
+
+    def _compacted(self, record: ChatRecord, *, release: bool):
+        """Compact a hot record at its boundary (scope 3 of stage 1).
+
+        ``release``: the record itself becomes compact, its floor released
+        layer by layer (it keeps its points and recency); False when the
+        conversion raised, and the chat is then dropped (``conversion_failed``).
+        Without ``release``: a new compact record of the whole chat, a chat of
+        its own (the old branch, scope 2), or None; the record is unchanged.
         """
-        compact, stage, floor = self._compact_plan(slot)
-        if room_driven and floor - compact <= 0:
-            return False  # the saving does not cover the compaction's cost
-        if self.fits(stage):
-            if self._warm_room(
-                compact, protect_keys, credit, adding=self.parked_rank(slot)
-            ):
-                self.compact_slot(slot, release=True)
-                return True
-            if self._cancelled():
-                return False
-        if room_driven:
+        boundary, tokens = record.boundary, record.tokens
+        if not self._valid(record):
+            if release:
+                self._drop(record, "conversion_failed")
+            return False if release else None
+        if release:
+            layers, record.state = record.state.cache, None
+            record.label, record.compact = tokens, None
+        else:
+            layers = list(record.state.cache)
+        compacted = self._convert(
+            "compact",
+            lambda: compact_layers(layers, release=release, windows=self.windows),
+            boundary,
+        )
+        del layers
+        if compacted is None:
+            if release:
+                self._forget(record)
+                self.record_loss(boundary, "conversion_failed")
+            return False if release else None
+        if release:
+            record.compact = compacted
+            return True
+        branch = ChatRecord(
+            label=tokens,
+            extra_hash=record.extra_hash,
+            compact=compacted,
+            points=dict(record.points),
+            roots=set(record.roots),
+            last_used=record.last_used,  # a compaction does not renew recency
+        )
+        self.records.append(branch)
+        return branch
+
+    def _holds(self, record: ChatRecord, boundary: int, prefix: tuple) -> bool:
+        return (
+            record.layers is not None
+            and record.boundary >= boundary
+            and (boundary in record.points or boundary == record.boundary)
+            and record.tokens[:boundary] == prefix
+        )
+
+    def _leave_root(self, record: ChatRecord, *, below=None, charge=0) -> None:
+        """Scope 3: when ``record`` is dropped (or cut below ``below``) and it
+        is the last record holding a materialised root, the root stays as a
+        compact record, if it fits without dropping another chat (and
+        without the room ``charge`` is being made for).  Ranked like a chat
+        from then on, at the root's last use: leaving it renews nothing."""
+        from .apc_adapters import cache_memory_components
+
+        if record.layers is None or not cuttable(record.layers):
+            return
+        tokens = record.tokens
+        unheld = [
+            r
+            for r in record.roots
+            if r in record.points
+            and r < record.boundary
+            and (below is None or r > below)
+            and not any(
+                self._holds(other, r, tokens[:r])
+                for other in self.records
+                if other is not record
+            )
+        ]
+        if not unheld:
+            return
+        boundary = max(unheld)
+        point = record.points[boundary]
+        components = cache_memory_components(record.layers, boundary)
+        cost = sum(c.source_bytes for c in components) + max(
+            (c.source_bytes for c in components), default=0
+        )
+        mx.clear_cache()
+        if not self.fits(cost + max(0, int(charge))):
+            return
+        layers = self._convert(
+            "compact",
+            lambda: prefix_layers(
+                record.layers,
+                boundary,
+                point,
+                compact=True,
+                kind="compact",
+                windows=self.windows,
+            ),
+            boundary,
+        )
+        if layers is None:
+            return
+        self.records.append(
+            ChatRecord(
+                label=tokens[:boundary],
+                extra_hash=record.extra_hash,
+                compact=layers,
+                points={b: p for b, p in record.points.items() if b <= boundary},
+                root=True,
+                roots={r for r in record.roots if r < boundary},
+                last_used=point.used,
+            )
+        )
+
+    # -- the drop order (scope 4) ------------------------------------------
+    def _own_old(self, record: ChatRecord) -> bool:
+        """The requesting chat's own old record: dropped only last of all."""
+        lease = self.lease
+        return (
+            lease is not None
+            and lease.chat_id is not None
+            and record.chat_id == lease.chat_id
+        )
+
+    def _drop_order(self, protect=(), older_than=None) -> List[ChatRecord]:
+        """(d): whole records, chats and roots alike, least recently used
+        first, hot or compact; the requesting chat's own old record last."""
+        order = [
+            r
+            for r in self.idle_records(protect)
+            if older_than is None or r.last_used < older_than
+        ]
+        return sorted(order, key=lambda r: (self._own_old(r), r.last_used))
+
+    def _room_feasible(self, charge, protect, older_than, drops) -> bool:
+        reclaimable = 0
+        droppable = (
+            {id(r) for r in self._drop_order(protect, older_than)} if drops else set()
+        )
+        for record in self.idle_records(protect):
+            if id(record) in droppable or (drops and record.superseded):
+                reclaimable += record.nbytes()
+            elif record.hot:
+                compact, _, floor = self._compact_plan(record)
+                reclaimable += max(0, floor - compact)
+        return (
+            self.resident() - reclaimable + max(0, int(charge)) + self.reserve_bytes
+            <= self.limit_bytes
+        )
+
+    def make_room(
+        self, charge: int, *, protect=(), older_than=None, drops: bool = True
+    ) -> bool:
+        """Make room for ``charge`` in scope 4's order, the one operation every
+        allocation the threshold covers goes through:
+
+        (a) release the allocator cache; (b) drop superseded records, least
+        recently used first; (c) compact idle hot chats, least recently used
+        first, where that saves memory; (d) drop whole records, least
+        recently used first (``_drop_order``).  The running request's record
+        and restore source and ``protect`` are never touched; rewind points
+        are never dropped alone.  ``older_than``: (d) drops only records last
+        used before it.  ``drops=False``: no record is dropped (room "without
+        dropping another chat").  Nothing is changed when even all of that
+        could not make the charge fit; a cancel stops between committed steps.
+        """
+        mx.clear_cache()
+        if self.fits(charge):
+            return True
+        if not self._room_feasible(charge, protect, older_than, drops):
             return False
-        self.drop_slot(slot, "evicted")
-        return True
+        if drops:
+            for record in self.idle_records(protect):
+                if self.fits(charge) or self._cancelled():
+                    return self.fits(charge)
+                if record.superseded:
+                    self._drop(record, "evicted", charge=charge)
+        for record in self.idle_records(protect):
+            if self.fits(charge) or self._cancelled():
+                return self.fits(charge)
+            if record.hot:
+                compact, stage, floor = self._compact_plan(record)
+                if floor - compact > 0 and self.fits(stage):
+                    self._compacted(record, release=True)
+        if drops:
+            for record in self._drop_order(protect, older_than):
+                if self.fits(charge) or self._cancelled():
+                    break
+                self._drop(record, "evicted", charge=charge)
+        return self.fits(charge)
 
-    def evict_for_count(
-        self,
-        protect=(),
-        *,
-        keep: Optional[int] = None,
-        protect_keys=(),
-        credit: int = 0,
-    ) -> None:
-        """Leave at most ``keep`` hot slots (default: room for one more).
+    def ensure_room(self, charge: int, *, protect=()) -> bool:
+        return self.make_room(charge, protect=protect)
 
-        The allocator cache is released first; ``protect_keys`` (the selected
-        warm source) is never dropped to make the compaction's warm room.
+    def evict_for_count(self, protect=(), *, keep: Optional[int] = None) -> None:
+        """Leave at most ``keep`` hot records (default: room for one more).
+
+        Scope 4: the least recently used idle hot chat is compacted; room for
+        the compaction is made in the drop order, but never at the cost of a
+        record used more recently than that chat -- then the chat is dropped
+        itself (``evicted``).
         """
         keep = self.max_hot - 1 if keep is None else keep
         if self.hot_count() <= keep:
@@ -1993,66 +2069,19 @@ class SerialSlotPool:
         while self.hot_count() > keep:
             if self._cancelled():
                 return
-            idle = self.idle_slots(protect)
+            idle = [r for r in self.idle_records(protect) if r.hot]
             if not idle:
                 return
-            if not self._evict_hot(
-                idle[0], room_driven=False, protect_keys=protect_keys, credit=credit
+            victim = idle[0]
+            _, stage, _ = self._compact_plan(victim)
+            if self.make_room(
+                stage, protect=(*protect, victim), older_than=victim.last_used
             ):
-                return  # cancelled while making room: nothing more is changed
-
-    def _room_feasible(
-        self, charge: int, protect=(), protect_keys=(), adding: Optional[tuple] = None
-    ) -> bool:
-        """Upper bound of what ``ensure_room`` can reclaim, against the charge.
-
-        A room-driven compaction can release at most its slot's bytes (its
-        parked copy can be dropped later in the same pass); a warm drop its
-        entry's bytes.  A slot whose saving does not cover its cost is never
-        compacted for room, so it counts nothing.
-        """
-        reclaimable = self._evictable_warm_bytes(protect_keys, adding)
-        for slot in self.idle_slots(protect):
-            compact, _, floor = self._compact_plan(slot)
-            if floor - compact > 0:
-                reclaimable += floor
-        return (
-            self.resident() - reclaimable + max(0, int(charge)) + self.reserve_bytes
-            <= self.limit_bytes
-        )
-
-    def ensure_room(
-        self,
-        charge: int,
-        *,
-        protect=(),
-        protect_keys=(),
-        adding: Optional[tuple] = None,
-    ) -> bool:
-        """Make room for ``charge`` in the admission order (scope 5).
-
-        Release the allocator cache; compact idle hot slots (LRU first) whose
-        net saving covers their cost; drop warm entries in the drop order
-        (``eviction_order``, C464; never ``protect_keys`` or a leased entry;
-        for a charge that adds a warm entry of rank ``adding`` -- a capture
-        -- only entries ranked before it).  A cancel between these committed
-        steps stops making room (the steps already taken stand).  Nothing is
-        converted or dropped when even reclaiming every eligible slot and
-        entry could not make the charge fit.
-        """
-        mx.clear_cache()
-        if self.fits(charge):
-            return True
-        if not self._room_feasible(charge, protect, protect_keys, adding):
-            return False
-        for slot in list(self.idle_slots(protect)):
-            if self.fits(charge) or self._cancelled():
-                return self.fits(charge)
-            self._evict_hot(slot, room_driven=True, protect_keys=protect_keys)
-        while not self.fits(charge):
-            if self._cancelled() or not self._drop_lru_warm(protect_keys, adding):
-                break
-        return self.fits(charge)
+                self._compacted(victim, release=True)
+            elif self._cancelled():
+                return
+            else:
+                self._drop(victim, "evicted")
 
     # -- request lifecycle ---------------------------------------------------
     def begin_request(self, windows: Optional[MemoryWindows]) -> None:
@@ -2081,241 +2110,313 @@ class SerialSlotPool:
         if previous is not None:
             mx.set_cache_limit(previous)
 
-    def end_request(self, completed: bool) -> None:
+    def mark_written(self) -> None:
+        """Scope 4 of stage 1: the leased record's first write starts now."""
+        lease = self.lease
+        if lease is not None and lease.slot is not None:
+            lease.written = True
+
+    def mark_unfinished(self) -> None:
+        """The request ends without its answer (cancel, error, no token)."""
+        if self.lease is not None:
+            self.lease.unfinished = True
+
+    def capture(self, boundary: int, prompt_cache: Any, kind: str) -> bool:
+        """Scope 1: a capture is a rewind point on the leased record.
+
+        Points at one boundary are one point (its kinds merge).  A point's
+        copy is charged against the threshold first (``capture_charge``);
+        one that cannot be admitted is skipped.
+        """
         from . import apc as _apc
 
-        self._cancel_check = None  # parking is not a step of the request
+        lease = self.lease
+        if lease is None or lease.slot is None or self._cancelled():
+            return False
+        record, boundary = lease.slot, int(boundary)
+        if _apc.serial_cache_boundary(prompt_cache) != boundary:
+            return False
+        lease.cache = prompt_cache
+        existing = record.points.get(boundary)
+        if existing is not None:
+            record.points[boundary] = replace(existing, kinds=existing.kinds | {kind})
+            return True
+        if not cuttable(prompt_cache):
+            return False
+        size = sum(
+            cache_nbytes(leaf.state)
+            for _, leaf in cache_leaves(prompt_cache)
+            if not _trimmable(leaf)
+        )
+        if size and not self.make_room(
+            self.capture_charge(size, prompt_cache, boundary)
+        ):
+            return False
+        record.points[boundary] = capture_point(prompt_cache, boundary, kind)
+        return True
+
+    def end_request(self, completed: bool) -> None:
+        """Store what the request leaves (scope 1, "what a turn leaves")."""
+        from . import apc as _apc
+
+        self._cancel_check = None  # storing is not a step of the request
         lease, self.lease = self.lease, None
         if lease is None or lease.slot is None:
             return
-        slot, state = lease.slot, lease.slot.state
+        record, state = lease.slot, lease.slot.state
         if not lease.written:
-            # Committed but never written: park the leased slot intact.
-            if state.cache is None and lease.restored is not None:
-                state.update(list(lease.tokens), lease.restored)
+            # Committed but never written: nothing changes.  A moved record
+            # goes back intact; a copy that was never written is discarded.
+            if lease.moved and state.cache is None and lease.restored is not None:
+                state.update(list(record.label), lease.restored)
                 state.serial_apc_hash = lease.extra_hash
             lease.restored = None
-            if state.cache is None:
-                self._remove_slot(slot)
-                return
-            self._park(slot)
+            if lease.moved and not record.hot:
+                self._forget(record)
             return
         lease.restored = None
-        published = (
+        # Only a finished turn publishes its cache on the state.
+        layers = state.cache if state.cache is not None else lease.cache
+        if (
             completed
-            and state.cache is not None
+            and not lease.unfinished
+            and layers is not None
             and state.token_ids
-            and _apc.serial_cache_boundary(state.cache) == len(state.token_ids)
-        )
-        if published:
-            self._park(slot)
+            and _apc.serial_cache_boundary(layers) == len(state.token_ids)
+        ):
+            self._store(record, lease, retained=True)
             return
-        self._remove_slot(slot)
-        held = state.cache is not None
-        state.clear()
+        # A turn that did not finish leaves its latest prompt end, never a
+        # part of the unfinished answer; with no such state the record goes.
+        ended = False
+        if layers is not None and lease.tokens is not None and cuttable(layers):
+            offsets = [
+                int(leaf.offset) for _, leaf in cache_leaves(layers) if _trimmable(leaf)
+            ]
+            reach = min(offsets, default=0)
+            ends = [
+                p
+                for b, p in record.points.items()
+                if p.kinds & _END_KINDS and b <= reach
+            ]
+            point = max(ends, key=_at, default=None)
+            if point is not None:
+                try:
+                    cut_layers(layers, point.boundary, point)
+                    state.update(list(lease.tokens[: point.boundary]), layers)
+                    state.serial_apc_hash = lease.extra_hash
+                    ended = True
+                except ConversionError as error:
+                    logger.warning("Serial APC: cannot end at a prompt end: %s", error)
+        if ended:
+            self._store(record, lease, retained=False)
+            return
+        held = layers is not None
+        self._forget(record)
         if lease.origin > 0:
-            # The chat the lease took from the hot set or the warm store is
-            # gone; a cold lease held no chat yet.
+            # The chat's own record was moved to the request and is gone.
             self.record_loss(lease.origin, "abnormal_exit")
         if held:
             # A cold attempt's allocator cache funds its own replay; keep it.
             mx.clear_cache()
 
-    def _park(self, slot: HotSlot) -> None:
-        if slot.chat <= 0:
-            slot.chat = self._new_chat()
-        self._touch_chat(slot.chat)
-        slot.last_used = self._next_tick()
-        if slot not in self.slots:
-            self._sid += 1
-            slot.sid = self._sid
-            self.slots.append(slot)
+    def _store(self, record: ChatRecord, lease: SerialLease, *, retained: bool):
+        """The record is the chat's current one from now: its old one is
+        superseded at this moment, not before (scope 2)."""
+        state = record.state
+        state.snapshot_ring = None
+        boundary = record.boundary
+        if retained:
+            self._capture_retained(record)
+        record.roots = {r for r in record.roots if r <= boundary}
+        record.points = kept_points(record.points, boundary, record.roots)
+        record.extra_hash = lease.extra_hash
+        record.superseded = False
+        if record not in self.records:
+            self.records.append(record)
+        if lease.branch is not None:
+            # The whole old record stays as a chat of its own (scope 2).
+            lease.branch.chat_id = None
+            lease.branch.superseded = False
+        if lease.chat_id is not None:
+            record.chat_id = lease.chat_id
+            for other in self.records:
+                if other is not record and other.chat_id == lease.chat_id:
+                    other.superseded = True
+        record.last_used = self._next_tick()
         if self.floor_bytes <= 0:
-            self.floor_bytes = cache_nbytes(slot.state.cache)
-        # Parking copies no KV.  A slot over the count leaves by compaction.
-        self.evict_for_count(protect=(slot,), keep=self.max_hot)
+            self.floor_bytes = cache_nbytes(state.cache)
+        # Storing copies no KV.  A record over the count leaves by compaction.
+        self.evict_for_count(protect=(record,), keep=self.max_hot)
+        # Measuring a leaf (``cache_nbytes``) may leave a lazy view of its state
+        # (a TurboQuant leaf caches one); settle it on this thread's stream.
+        if record.layers is not None:
+            arrays = _tree_arrays(
+                [leaf.state for _, leaf in cache_leaves(record.layers)]
+            )
+            if arrays:
+                mx.eval(arrays)
+
+    def _capture_retained(self, record: ChatRecord) -> None:
+        """The retained state of a finished turn (the legacy ring's capture)."""
+        layers, boundary = record.layers, record.boundary
+        if not cuttable(layers):
+            return
+        if boundary in record.points:
+            point = record.points[boundary]
+            record.points[boundary] = replace(point, kinds=point.kinds | {"retained"})
+            return
+        size = sum(
+            cache_nbytes(leaf.state)
+            for _, leaf in cache_leaves(layers)
+            if not _trimmable(leaf)
+        )
+        if size and not self.make_room(2 * size, protect=(record,), drops=False):
+            return
+        record.points[boundary] = capture_point(layers, boundary, "retained")
+
+    def retire_turn(
+        self,
+        cache,
+        ids,
+        boundary,
+        *,
+        canonical_ids=None,
+        canonical_prefill=None,
+        video_timing=(),
+    ) -> Optional[int]:
+        """Scope 1: a turn with a retention plan ends at its planned boundary.
+
+        The leased record is cut to the request's prompt end (its point,
+        captured in this run) and the canonical echo replayed on it; a replay
+        that fails is cut back.  None when no point exists there: the turn
+        then ends as an unfinished one (the best point below it).
+        """
+        lease = self.lease
+        record = None if lease is None else lease.slot
+        point = None if record is None else record.points.get(int(boundary))
+        if record is None or (point is None and needs_points(cache)):
+            self.mark_unfinished()
+            return None
+        try:
+            cut_layers(cache, boundary, point)
+        except ConversionError as error:
+            logger.warning("Prompt-end retention: %s; the turn did not finish.", error)
+            self.mark_unfinished()
+            return None
+        stored = list(ids[:boundary])
+        if canonical_ids:
+            canonical = [int(t) for t in canonical_ids]
+            try:
+                canonical_prefill(canonical)
+                stored += canonical
+            except Exception as error:  # the optional part never costs the turn
+                logger.warning(
+                    "Prompt-end retention: canonical prefill failed (%s: %s); "
+                    "retiring at prompt end %d.",
+                    type(error).__name__,
+                    error,
+                    boundary,
+                )
+                cut_layers(cache, boundary, point)
+        record.state.update(stored, cache, video_timing=video_timing)
+        return len(stored)
 
     def clear(self, reason: str = "reset") -> List[dict]:
-        """Clear every slot and warm entry (GPU thread, no lease out).
+        """Clear every record (GPU thread, no lease out).
 
-        Returns the losses recorded (one per chat, with ``reason``) so the
+        Returns the losses recorded (one per record, with ``reason``) so the
         caller can publish them.
         """
         losses: List[dict] = []
-        for slot in list(self.slots):
-            if slot.state.cache is not None:
-                self.record_loss(slot.boundary, reason)
-                losses.append({"chat_boundary": slot.boundary, "reason": reason})
-            slot.state.clear()
-        self.slots.clear()
-        manager = self.manager
-        with manager.lock:
-            lost = [len(e.token_ids) for e in manager._exact_cache.values()]
-        for boundary in lost:
-            self.record_loss(boundary, reason)
-            losses.append({"chat_boundary": int(boundary), "reason": reason})
-        manager.clear()
-        self._chat_used.clear()
+        for record in list(self.records):
+            if record.layers is not None:
+                self.record_loss(record.boundary, reason)
+                losses.append({"chat_boundary": record.boundary, "reason": reason})
+            self._forget(record)
+        self.records.clear()
+        self.manager.clear()
         mx.clear_cache()
         return losses
 
-    # -- selection (scopes 1, 2, 4, 5) ------------------------------------------
-    def _candidates(
-        self, tokens, *, extra_hash, maximum, capacity, chunk_size, suffix_ok, probe
-    ) -> List[_Candidate]:
-        from . import apc as _apc
+    # -- routing (scopes 2 and 6) -----------------------------------------------
+    def divergence(self, tokens: Sequence[int], extra_hash: int) -> int:
+        """The longest prefix ``tokens`` share with a record they then leave:
+        where this request's divergence point goes (scope 1)."""
+        best = 0
+        for record in self.records:
+            if record.layers is None or record.extra_hash != extra_hash:
+                continue
+            ids = record.tokens
+            shared = _shared_prefix(ids, tokens)
+            if shared < min(len(ids), len(tokens)):
+                best = max(best, shared)
+        return best
 
-        found: List[_Candidate] = []
-        for slot in self.slots:
-            state = slot.state
-            if (
-                state.cache is None
-                or state.serial_apc_hash != extra_hash
-                or _apc.serial_cache_boundary(state.cache) != slot.boundary
+    def identical_below(
+        self, record: ChatRecord, tokens: Sequence[int], extra_hash, boundary: int
+    ) -> bool:
+        """Identity, asked per boundary: everything the model read to compute
+        the rows below ``boundary`` is equal (tokens and the request's salt;
+        the media part is scope 5's)."""
+        return record.extra_hash == extra_hash and record.tokens[:boundary] == tuple(
+            tokens[:boundary]
+        )
+
+    def _usable(self, record, shared, tokens, extra_hash, suffix_ok) -> int:
+        """The longest boundary ``record`` can serve below ``shared``: its
+        retained boundary, a point, or -- without recurrent state -- any cut."""
+        from .generate.common import _rotating_rewind_safe
+
+        layers = record.layers
+        options = {b for b in record.points if b <= shared}
+        if shared >= record.boundary:
+            options.add(record.boundary)
+        elif not needs_points(layers):
+            options.add(shared)
+        for boundary in sorted(options, reverse=True):
+            if boundary <= 0:
+                break
+            if boundary < record.boundary and not (
+                cuttable(layers) and _rotating_rewind_safe(layers, boundary)
             ):
                 continue
-            live, snapshot, shared = probe(
-                state,
-                tokens,
-                video_timing=(),
-                maximum=maximum,
-                suffix_is_text_only=suffix_ok,
-            )
-            if live > 0:
-                found.append(
-                    _Candidate(
-                        hot=True,
-                        boundary=live,
-                        order=-slot.last_used,
-                        slot=slot,
-                        snapshot=snapshot,
-                        shared=shared,
-                        keeps_tail=live >= slot.boundary,
-                    )
-                )
-        warm = self.manager.probe_serial_exact(
-            tokens,
-            extra_hash=extra_hash,
-            max_prefix_tokens=maximum,
-            capacity=capacity,
-            chunk_size=chunk_size,
-        )
-        for index, candidate in enumerate(warm):
-            if suffix_ok(candidate.prefix_len):
-                found.append(
-                    _Candidate(
-                        hot=False,
-                        boundary=candidate.prefix_len,
-                        order=index,
-                        warm=candidate,
-                    )
-                )
-        found.sort(
-            key=lambda c: (
-                -c.boundary,
-                0 if c.hot else 1,
-                (0 if c.keeps_tail else 1) if c.hot else 0,
-                c.order,
-            )
-        )
-        return found
-
-    def _expand(self, candidate, tokens, capacity, extra_hash):
-        from . import apc as _apc
-
-        manager = self.manager
-        with manager.lock:
-            entry = manager._exact_cache.get(candidate.key)
-            if (
-                entry is None
-                or id(entry) != candidate.version
-                or entry.extra_hash != extra_hash
-                or len(entry.token_ids) != candidate.prefix_len
-                or entry.token_ids != tuple(tokens[: candidate.prefix_len])
-                or id(entry) in manager._exact_leases
+            if suffix_ok(boundary) and self.identical_below(
+                record, tokens, extra_hash, boundary
             ):
-                return None
-            parked = bool(entry.parked)
-            if parked:
-                # The moved entry leaves the store before its first layer.
-                del manager._exact_cache[candidate.key]
-                layers = entry.prompt_cache
-                entry.prompt_cache = []
-            else:
-                manager._exact_leases.add(id(entry))
-                layers = list(entry.prompt_cache)
-        windows = self.windows
-        resume = None
-        if windows is not None:
-            resume = windows.current_kind or "admission"
-            windows.begin("restore")
-        try:
-            restored = expand_layers(layers, capacity, move=parked, windows=windows)
-            if _apc.serial_cache_boundary(restored) != candidate.prefix_len:
-                raise ConversionError("restored boundary differs from the entry")
-        except Exception as error:
-            restored = None
-            logger.warning(
-                "Serial APC expansion failed at boundary %d: %s",
-                candidate.prefix_len,
-                error,
-            )
-            if windows is not None:
-                windows.mark("failed", "conversion_failed")
-            with manager.lock:
-                manager._exact_leases.discard(id(entry))
-                if not parked and manager._exact_cache.get(candidate.key) is entry:
-                    del manager._exact_cache[candidate.key]
-            del layers, entry
-            self.record_loss(candidate.prefix_len, "conversion_failed")
-            mx.clear_cache()
-            if windows is not None:
-                windows.begin(resume)
-            return None
-        with manager.lock:
-            manager._exact_leases.discard(id(entry))
-            if not parked and manager._exact_cache.get(candidate.key) is entry:
-                manager._exact_cache.move_to_end(candidate.key)
-                entry.used = self._next_tick()  # C464: a restore is a use
-            manager.stats.exact_hits += 1
-            manager.stats.hits += 1
-            manager.stats.matched_tokens += candidate.prefix_len
-            manager.stats.restored_tokens += candidate.prefix_len
-        del layers, entry
-        if parked:
-            mx.clear_cache()
-        if windows is not None:
-            windows.begin(resume)
-        return restored
+                return boundary
+        return 0
 
-    def select(self, tokens: Sequence[int], **options):
-        """Route one request; returns ``(restored_cache_or_None, prefix_len)``.
+    def _candidates(self, tokens, *, extra_hash, maximum, suffix_ok):
+        """Every record's longest usable boundary; probing changes nothing.
+        The longest wins, then a hot record, then one whose tail the use
+        keeps, then the most recently used (stage 1's ties)."""
+        found = []
+        for record in self.records:
+            if record.layers is None or not self._valid(record):
+                continue
+            shared = _shared_prefix(record.tokens, tokens)
+            if maximum is not None:
+                shared = min(shared, int(maximum))
+            boundary = self._usable(record, shared, tokens, extra_hash, suffix_ok)
+            if boundary > 0:
+                found.append(_Candidate(record, boundary))
+        return sorted(found, key=_Candidate.key)
 
-        See ``_select``.  The request's cancel check stays active for every
-        later reclamation step of the request (captures, decode admission,
-        retire's working set) until ``end_request`` / ``finish_request``: a
-        cancel stops further compactions and drops after the current
-        conversion.
-        """
-        return self._select(tokens, **options)
+    def owns(self, record: ChatRecord, chat_id: Optional[str], boundary: int) -> bool:
+        """Scope 6: whether ``record`` is the requesting chat's own.  It is
+        when it was stored under the request's id; for a request without an
+        id, by stage 1's lineage rule (a record without an id, used hot or at
+        or above its latest prompt end).  The id never makes a match."""
+        if record.root:
+            return False
+        if chat_id is not None:
+            return record.chat_id == chat_id
+        return record.chat_id is None and (
+            record.hot or boundary >= record.prompt_end()
+        )
 
-    def _discard_parked(self, tokens, extra_hash) -> None:
-        """Remove the parked copy just made of a slot that stays hot (no loss)."""
-        manager = self.manager
-        tokens = tuple(int(t) for t in tokens)
-        with manager.lock:
-            for key, entry in list(manager._exact_cache.items()):
-                if (
-                    entry.parked
-                    and entry.token_ids == tokens
-                    and entry.extra_hash == extra_hash
-                    and id(entry) not in manager._exact_leases
-                ):
-                    del manager._exact_cache[key]
-                    break
-        mx.clear_cache()
-
-    def _select(
+    def select(
         self,
         tokens: Sequence[int],
         *,
@@ -2326,334 +2427,79 @@ class SerialSlotPool:
         suffix_is_text_only: Callable[[int], bool],
         prime_rope: Callable[[], bool],
         report: Callable[..., None],
-        probe: Callable,
-        restore_live: Callable,
         cancelled: Optional[Callable[[], bool]] = None,
         cold_retry=None,
         request_id: Any = None,
+        chat_id: Optional[str] = None,
     ):
-        """The lease (``self.lease``) records the slot the request writes.
+        """Route one request; returns ``(restored_cache_or_None, prefix_len)``.
 
-        Probing changes nothing; every committing step re-checks cancellation
-        first, and room-making re-checks it between its committed steps.
+        The lease (``self.lease``) names the record the request writes.
+        Probing changes nothing; every committing step re-checks the cancel
+        first, and room-making re-checks it between its committed steps.  The
+        request's cancel check stays active for every later reclamation step
+        (captures, decode admission, retire) until ``end_request``.
 
-        Every route's charge (scope 5, C462) is its allocation (floor growth,
-        the chunk's KV, a conversion's destination and staging) plus the
-        prefill's chunk workspace at the request's context
-        (``prefill_workspace``); the allocator-cache allowance is charged by
-        ``fits``.  No room is reserved for the prefill's interior captures:
-        each is charged when it is made (``capture_charge``: the copy and
-        the remaining prefill), dropping warm entries then or skipped.
+        Every route's charge (scope 5 of stage 1, C462) is its allocation
+        (floor growth, the chunk's KV, a conversion's destination and staging)
+        plus the prefill's chunk workspace at the request's context.
         """
-        from . import apc as _apc
-        from .apc_adapters import cache_memory_components
-
         manager = self.manager
-        memory = manager.memory_plan
         is_cancelled = cancelled if cancelled is not None else (lambda: False)
-        # Room-making loops re-check it between their committed steps, here
-        # and through decode admission and retire (cleared by end_request).
         self._cancel_check = cancelled
-        lease = SerialLease(
-            tokens=list(tokens),
-            extra_hash=extra_hash,
-            request_tokens=tuple(int(t) for t in tokens),
-        )
+        lease = SerialLease(tokens=list(tokens), extra_hash=extra_hash, chat_id=chat_id)
         self.lease = lease
-
-        def route_from(chat, source_key=None, source_boundary=0):
-            # C464: the requesting chat and its source, before this route
-            # makes room (the drop order reads them).
-            lease.chat = chat if chat > 0 else self._new_chat()
-            lease.source_key = source_key
-            lease.source_boundary = int(source_boundary)
-            return lease.chat
-
         total = len(tokens)
         self._prefill_plan = (capacity, chunk_size, total)
         if self.windows is not None and self.windows.current_kind != "admission":
             self.windows.begin("admission")
         if is_cancelled():
             return None, 0
-
-        def workspace_from(boundary):
-            return self.prefill_workspace(total - boundary, total, chunk_size)
-
-        def take_cold(reason):
-            if is_cancelled():
-                return None, 0
-            route_from(0)  # a cold request starts a new chat
-            self.evict_for_count()
-            if is_cancelled():
-                return None, 0
-            required = (
-                memory.serial_bytes(None, 0, capacity, min(chunk_size, total))
-                if memory.has_serial_layout()
-                else 0
-            )
-            workspace = workspace_from(0)
-            charge = max(required, self.floor_bytes) + workspace
-            if not self.ensure_room(charge):
-                if is_cancelled():
-                    return None, 0
-                # The new floor cannot fit under the threshold: today's
-                # rejection (retryable once the attempt unwinds).
-                report("rejected", 0, reason="pressure")
-                raise _apc.APCColdCapacityError(
-                    "Insufficient memory for serial prefill",
-                    stage="known_layout",
-                    required_bytes=charge,
-                )
-            admitted = manager.prepare_serial_cold(
-                required + workspace if required > 0 else 0
-            )
-            if is_cancelled():
-                return None, 0
-            if not admitted:
-                report("rejected", 0, reason="pressure")
-                if required > 0:
-                    raise _apc.APCColdCapacityError(
-                        "Insufficient memory for serial prefill",
-                        stage="known_layout",
-                        required_bytes=required + workspace,
-                    )
-                raise _apc.APCAdmissionError("Insufficient memory for serial prefill")
-            lease.slot = HotSlot(self.state_factory(), chat=lease.chat)
-            lease.route = "cold"
-            self._touch_chat(lease.chat)
-            report("cold", 0, reason=reason)
-            return None, 0
-
+        route = _Route(self, lease, tokens, capacity, chunk_size, report)
         if cold_retry is not None:
-            stage, required = cold_retry
-            from .generate.dispatch import _check_serial_cold_replay
-
-            workspace = workspace_from(0)
-            if stage == "known_layout":
-                required = max(
-                    required,
-                    memory.serial_bytes(None, 0, capacity, min(chunk_size, total))
-                    + workspace,
-                )
-                if not _check_serial_cold_replay(manager, required, request_id, stage):
-                    report("rejected", 0, reason="pressure")
-                    raise _apc.APCColdCapacityError(
-                        "Insufficient memory for serial prefill",
-                        stage=stage,
-                        required_bytes=required,
-                    )
-            elif not manager.serial_headroom(workspace):
-                report("rejected", 0, reason="pressure")
-                raise _apc.APCColdCapacityError(
-                    "Insufficient memory for serial prefill",
-                    stage="reserve",
-                    required_bytes=0,
-                )
-            route_from(0)
-            lease.slot = HotSlot(self.state_factory(), chat=lease.chat)
-            lease.route = "cold"
-            self._touch_chat(lease.chat)
-            report("cold", 0, reason="capacity_retry")
-            return None, 0
-
+            return route.cold_retry(cold_retry, request_id)
         candidates = self._candidates(
             tokens,
             extra_hash=extra_hash,
             maximum=maximum,
-            capacity=capacity,
-            chunk_size=chunk_size,
             suffix_ok=suffix_is_text_only,
-            probe=probe,
         )
         reason = "pressure" if candidates else "no_match"
         if candidates and not prime_rope():
-            return take_cold("rope")
-
-        def promote_branch_points():
-            for slot in self.slots:
-                state = slot.state
-                if state.cache is None or state.serial_apc_hash != extra_hash:
-                    continue
-                shared = state.find_prefix_length(list(tokens))
-                if 0 < shared < min(slot.boundary, len(tokens)):
-                    for c in candidates:
-                        if not c.hot and c.warm.prefix_len == shared:
-                            manager.promote_serial_root(c.warm)
-
+            return route.cold("rope")
         for candidate in candidates:
             if is_cancelled():
                 return None, 0
-            if candidate.hot:
-                slot = candidate.slot
-                if slot not in self.slots or slot.state.cache is None:
-                    continue
-                state = slot.state
-                boundary = candidate.boundary
-                if slot.chat <= 0:
-                    slot.chat = self._new_chat()
-                route_from(slot.chat, None, boundary)
-                need = memory.serial_bytes(
-                    state.cache,
-                    boundary,
-                    capacity,
-                    min(chunk_size, len(tokens) - boundary),
-                    live=True,
-                )
-                need += workspace_from(boundary)
-                if not (
-                    self.ensure_room(need, protect=(slot,))
-                    and manager.serial_headroom(need)
-                ):
-                    continue  # the slot is left as it was
-                if is_cancelled():
-                    return None, 0
-                retained = slot.boundary
-                kept = True
-                if not candidate.keeps_tail:
-                    # Scope 2: the retained tail is compacted before the
-                    # in-place use, or its loss is recorded once the use
-                    # actually discards it.
-                    compact, stage, _ = self._compact_plan(slot)
-                    retained_tokens = tuple(state.token_ids)
-                    kept = manager.has_serial_exact(
-                        retained_tokens, extra_hash=extra_hash
-                    )
-                    copied = False
-                    # The copy's place in the drop order (C464): it displaces
-                    # only entries ranked before it.
-                    rank = self.parked_rank(slot)
-                    # Feasibility first: an infeasible copy evicts nothing
-                    # (the tail is then recorded ``rewound``).
-                    if not kept and (
-                        self._warm_room_feasible(compact, adding=rank)
-                        and self.ensure_room(
-                            compact + stage + need, protect=(slot,), adding=rank
-                        )
-                        and self._warm_room(compact, adding=rank)
-                    ):
-                        if is_cancelled():
-                            return None, 0  # before the copy: the slot is unchanged
-                        kept = self.compact_slot(slot, release=False)
-                        if not kept:
-                            continue  # dropped conversion_failed; next candidate
-                        copied = True
-                    if is_cancelled():
-                        # The slot stays hot and intact; the copy just made of
-                        # it is discarded, so the chat is held once.
-                        if copied:
-                            self._discard_parked(retained_tokens, extra_hash)
-                        return None, 0
-                promote_branch_points()
-                lease.slot, lease.route, lease.boundary = slot, "live", boundary
-                lease.origin = retained
-                self._touch_chat(lease.chat)
-                # Scope 4: the first write is the first mutation of the slot.  A
-                # trim below the retained boundary or a recurrent rewind is one;
-                # a continuation at exactly the retained boundary mutates
-                # nothing, and its first write is the first prefill chunk
-                # (``mark_written``, called by generate_step).
-                mutates = not (
-                    candidate.snapshot is None
-                    and boundary == retained
-                    and _apc.serial_cache_boundary(state.cache) == boundary
-                )
-                # Marked as the trim / rewind starts (it runs to completion with
-                # no cancellation point inside), so a raise inside it counts too.
-                lease.written = mutates
-                restored = restore_live(state, boundary, candidate.snapshot)
-                if not kept and boundary < retained:
-                    self.record_loss(retained, "rewound")
-                report(
-                    "live", boundary, len(restored), replay=candidate.shared - boundary
-                )
-                return restored, boundary
-            warm = candidate.warm
+            record = candidate.record
+            if record not in self.records or record.layers is None:
+                continue
+            if self.owns(record, chat_id, candidate.boundary):
+                result = route.own(record, candidate.boundary)
+            else:
+                result = route.copy(record, candidate.boundary)
+            if result is _CANCELLED:
+                return None, 0
+            if result is not None:
+                return result
             with manager.lock:
-                entry = manager._exact_cache.get(warm.key)
-                if entry is None or id(entry) != warm.version:
-                    continue
-                parked = bool(entry.parked)
-                stored = cache_nbytes(entry.prompt_cache) if parked else 0
-                components = cache_memory_components(
-                    entry.prompt_cache, warm.prefix_len
-                )
-                chat = int(getattr(entry, "chat", 0))
-                if chat <= 0:
-                    chat = entry.chat = self._new_chat()
-                # Follow-up 2 (checker F1): a restore continues the entry's
-                # lineage only from its parked entry or its chat's latest
-                # prompt-end interior; any other interior (a shared system
-                # prompt, an edit below the prompt end) starts a new lineage
-                # -- a branch, whose source chat ranks as another chat.
-                if not (parked or self._is_latest_prompt_end(entry)):
-                    chat = 0
-            route_from(chat, warm.key, warm.prefix_len)
-            floor = sum(c.footprint(capacity) for c in components)
-            source = sum(c.source_bytes for c in components)
-            stage = max((c.source_bytes for c in components), default=0)
-            chunk_kv = sum(
-                c.footprint(min(chunk_size, len(tokens) - warm.prefix_len))
-                for c in components
-            )
-            charge = (
-                (floor - source + 2 * stage if parked else floor + stage)
-                + chunk_kv
-                + workspace_from(warm.prefix_len)
-            )
-            del entry, components
-            # One admission plan (scope 5): release the allocator cache, make
-            # count room, then threshold room, the selected source protected
-            # throughout (a parked source credits the warm room it returns).
-            if is_cancelled():
-                return None, 0
-            self.evict_for_count(protect_keys=(warm.key,), credit=stored)
-            # A compaction admitted on the parked source's credit holds the
-            # warm store above its budget until that source moves out: the
-            # move is the rest of the same committed swap, so a cancel is
-            # honoured after it (the leased slot is then parked intact).  When
-            # the move cannot happen the credit is void and the store is
-            # settled back within its budget.
-            swapped = stored > 0 and self._warm_bytes() > self.warm_budget
-            if is_cancelled() and not swapped:
-                return None, 0
-            if not (
-                self.ensure_room(charge, protect_keys=(warm.key,))
-                and manager.serial_headroom(charge)
-            ):
-                if swapped:
-                    self._settle_warm_budget()
-                with manager.lock:
-                    manager.stats.memory_skips += 1
-                continue
-            if is_cancelled() and not swapped:
-                return None, 0  # committed steps stand; the entry is not moved
-            restored = self._expand(warm, tokens, capacity, extra_hash)
-            if restored is None:
-                if swapped:
-                    self._settle_warm_budget()
-                reason = "restore_invalidated"
-                continue
-            promote_branch_points()
-            lease.slot = HotSlot(self.state_factory(), chat=lease.chat)
-            self._touch_chat(lease.chat)
-            lease.route, lease.boundary = "apc", warm.prefix_len
-            lease.origin = warm.prefix_len
-            lease.restored = restored
-            lease.tokens = list(tokens[: warm.prefix_len])
-            report("apc", warm.prefix_len, len(restored))
-            return restored, warm.prefix_len
-        return take_cold(reason)
-
-    def mark_written(self) -> None:
-        """Scope 4: the leased slot's first write (a prefill forward) starts now."""
-        lease = self.lease
-        if lease is not None and lease.slot is not None:
-            lease.written = True
+                manager.stats.memory_skips += 1
+        return route.cold(reason)
 
     def admit_working_set(self, charge: int) -> bool:
-        """Charge a working-set allocation on the leased slot (e.g. canonical replay)."""
-        leased = self.leased_slot
-        return self.ensure_room(charge, protect=() if leased is None else (leased,))
+        """Charge a working-set allocation on the leased record (e.g. a replay)."""
+        return self.make_room(charge)
+
+    def admit_replay(
+        self, replay_end: int, write_limit: Optional[int], charge: Callable[[], int]
+    ) -> bool:
+        """Scope 8: a canonical replay checks its write limit before it makes
+        room, so an over-long replay drops no chat; where the limit cannot be
+        determined (``None``: a nested layout) there is no replay.  Otherwise
+        the replay is a working-set allocation (``charge()``, its chunk KV and
+        workspace) on the leased record."""
+        if write_limit is None or int(replay_end) > int(write_limit):
+            return False
+        return self.admit_working_set(charge())
 
     def admit_decode(
         self,
@@ -2692,7 +2538,7 @@ class SerialSlotPool:
             rows, int(offset) + rows, verify=True, verify_rows=verify_rows
         )
         if drafter and self.drafter is not None:
-            # The MTP drafter's own cache (outside the slot and the plan).
+            # The MTP drafter's own cache (outside the record and the plan).
             block = rows if verify_rows is None else verify_rows
             charge += self.drafter.request_bytes(offset, capacity, block, budget)
         if not self.admit_working_set(charge):
@@ -2700,6 +2546,343 @@ class SerialSlotPool:
                 "Insufficient memory for the serial decode / verify working set"
             )
         return charge
+
+
+class _Route:
+    """One request's routing steps (``SerialSlotPool.select``)."""
+
+    def __init__(self, pool, lease, tokens, capacity, chunk_size, report):
+        self.pool, self.lease, self.tokens = pool, lease, tokens
+        self.capacity, self.chunk_size, self.report = capacity, chunk_size, report
+
+    def cancelled(self) -> bool:
+        return self.pool._cancelled()
+
+    def workspace(self, boundary: int) -> int:
+        total = len(self.tokens)
+        return self.pool.prefill_workspace(total - boundary, total, self.chunk_size)
+
+    def _new_record(self, boundary: int, **fields) -> ChatRecord:
+        pool = self.pool
+        return ChatRecord(
+            state=pool._new_state(),
+            label=tuple(int(t) for t in self.tokens[:boundary]),
+            extra_hash=self.lease.extra_hash,
+            chat_id=self.lease.chat_id,
+            last_used=pool._next_tick(),
+            **fields,
+        )
+
+    def _below_prompt_end(self, record: ChatRecord, boundary: int) -> bool:
+        """An edit or a regenerate: a cut at or below the latest prompt end."""
+        return boundary < record.boundary and boundary <= record.prompt_end()
+
+    def _cut_to(self, record: ChatRecord, layers, boundary: int) -> bool:
+        """Cut ``layers`` (the record's) to ``boundary``; a cut that raises
+        leaves a half-cut cache, so the record is dropped."""
+        pool = self.pool
+        try:
+            cut_layers(layers, boundary, record.points.get(boundary))
+        except Exception as error:
+            logger.warning("Serial APC cut to %d failed: %s", boundary, error)
+            pool._forget(record)
+            pool.record_loss(record.boundary, "conversion_failed")
+            return False
+        record.points = {b: p for b, p in record.points.items() if b <= boundary}
+        record.roots = {r for r in record.roots if r <= boundary}
+        return True
+
+    # A hot record of the chat: taken in place.
+    def own(self, record: ChatRecord, boundary: int):
+        pool, lease = self.pool, self.lease
+        below = self._below_prompt_end(record, boundary)
+        if not record.hot:
+            if below and self._branch_fits(record, boundary):
+                return self.copy(record, boundary, branch=record)
+            return self.move(record, boundary, rewound=below)
+        memory = pool.manager.memory_plan
+        need = memory.serial_bytes(
+            record.state.cache,
+            boundary,
+            self.capacity,
+            min(self.chunk_size, len(self.tokens) - boundary),
+            live=True,
+        ) + self.workspace(boundary)
+        lease.source = record  # protected while the room is made
+        admitted = pool.make_room(need) and pool.manager.serial_headroom(need)
+        lease.source = None
+        if not admitted:
+            return None  # the record is left as it was
+        if self.cancelled():
+            return _CANCELLED
+        kept = not below
+        if below:
+            # Scope 2: the whole old record is first kept as a compact copy,
+            # a chat of its own, if that drops no other chat.
+            compact, stage, _ = pool._compact_plan(record)
+            lease.source = record
+            room = pool.make_room(compact + stage + need, drops=False)
+            lease.source = None
+            if self.cancelled():
+                return _CANCELLED
+            branch = pool._compacted(record, release=False) if room else None
+            if self.cancelled():
+                if branch is not None:
+                    pool._forget(branch)  # the chat stays held once
+                return _CANCELLED
+            kept = branch is not None
+        retained = record.boundary
+        pool._leave_root(record, below=boundary)
+        lease.slot, lease.route, lease.boundary = record, "live", boundary
+        lease.moved, lease.origin, lease.cache = True, retained, record.state.cache
+        # A cut is the first write (stage 1 scope 4); a continuation at the
+        # retained boundary writes first with its first prefill chunk.
+        lease.written = boundary < retained
+        if boundary < retained:
+            if not self._cut_to(record, record.state.cache, boundary):
+                lease.slot = None
+                lease.moved = lease.written = False
+                return None
+            record.state.token_ids = list(self.tokens[:boundary])
+            if not kept:
+                pool.record_loss(retained, "rewound")
+        record.last_used = pool._next_tick()
+        self.report("live", boundary, len(record.state.cache))
+        return record.state.cache, boundary
+
+    def _branch_fits(self, record: ChatRecord, boundary: int) -> bool:
+        """Whether a prefix copy fits while the compact record stays whole,
+        without dropping another chat."""
+        lease = self.lease
+        lease.source = record
+        try:
+            return self.pool.make_room(self._copy_charge(record, boundary), drops=False)
+        finally:
+            lease.source = None
+
+    def _copy_charge(self, record: ChatRecord, boundary: int) -> int:
+        from .apc_adapters import cache_memory_components
+
+        components = cache_memory_components(record.layers, boundary)
+        floor = sum(c.footprint(self.capacity) for c in components)
+        stage = max((c.source_bytes for c in components), default=0)
+        chunk_kv = sum(
+            c.footprint(min(self.chunk_size, len(self.tokens) - boundary))
+            for c in components
+        )
+        return floor + stage + chunk_kv + self.workspace(boundary)
+
+    # A compact record of the chat: moved to a floor (it leaves the store).
+    def move(self, record: ChatRecord, boundary: int, *, rewound: bool):
+        from .apc_adapters import cache_memory_components
+
+        pool, lease = self.pool, self.lease
+        components = cache_memory_components(record.layers, record.boundary)
+        floor = sum(c.footprint(self.capacity) for c in components)
+        source = sum(c.source_bytes for c in components)
+        stage = max((c.source_bytes for c in components), default=0)
+        chunk_kv = sum(
+            c.footprint(min(self.chunk_size, len(self.tokens) - boundary))
+            for c in components
+        )
+        charge = floor - source + 2 * stage + chunk_kv + self.workspace(boundary)
+        lease.source = record
+        pool.evict_for_count()
+        admitted = (
+            not self.cancelled()
+            and pool.make_room(charge)
+            and pool.manager.serial_headroom(charge)
+        )
+        lease.source = None
+        if self.cancelled():
+            return _CANCELLED
+        if not admitted:
+            return None
+        retained = record.boundary
+        pool._leave_root(record, below=boundary)
+        layers, record.compact = record.compact, None
+        restored = pool._convert(
+            "restore",
+            lambda: self._expanded(layers, retained),
+            retained,
+        )
+        del layers
+        if restored is None:
+            pool._forget(record)
+            pool.record_loss(retained, "conversion_failed")
+            return None
+        record.state = pool._new_state()
+        if boundary < retained:
+            if not self._cut_to(record, restored, boundary):
+                return None
+            if rewound:
+                pool.record_loss(retained, "rewound")
+        record.label = tuple(int(t) for t in self.tokens[:boundary])
+        with pool.manager.lock:
+            pool.manager.stats.exact_hits += 1
+            pool.manager.stats.hits += 1
+            pool.manager.stats.matched_tokens += boundary
+            pool.manager.stats.restored_tokens += boundary
+        lease.slot, lease.route, lease.boundary = record, "apc", boundary
+        lease.moved, lease.origin, lease.restored = True, retained, restored
+        lease.cache = restored
+        record.last_used = pool._next_tick()
+        self.report("apc", boundary, len(restored))
+        return restored, boundary
+
+    def _expanded(self, layers, boundary):
+        from . import apc as _apc
+
+        restored = expand_layers(
+            layers, self.capacity, move=True, windows=self.pool.windows
+        )
+        if _apc.serial_cache_boundary(restored) != boundary:
+            raise ConversionError("restored boundary differs from the record")
+        return restored
+
+    # Any other record: a new record is made from its prefix.
+    def copy(self, source: ChatRecord, boundary: int, *, branch=None):
+        from . import apc as _apc
+
+        pool, lease = self.pool, self.lease
+        charge = self._copy_charge(source, boundary)
+        lease.source = source  # stays as it was, whatever happens here
+        pool.evict_for_count()
+        admitted = (
+            not self.cancelled()
+            and pool.make_room(charge)
+            and pool.manager.serial_headroom(charge)
+        )
+        if self.cancelled() or not admitted:
+            lease.source = None
+            return _CANCELLED if self.cancelled() else None
+
+        def build():
+            layers = prefix_layers(
+                source.layers,
+                boundary,
+                source.points.get(boundary),
+                capacity=self.capacity,
+                windows=pool.windows,
+            )
+            if _apc.serial_cache_boundary(layers) != boundary:
+                raise ConversionError("copied boundary differs from the cut")
+            return layers
+
+        restored = pool._convert("restore", build, boundary)
+        if restored is None:
+            lease.source = None
+            return None  # nothing half done is reachable; the source is intact
+        tick = pool._next_tick()
+        source.last_used = tick  # the source's recency is renewed
+        roots = {r for r in source.roots if r <= boundary}
+        if boundary < source.boundary:
+            source.roots.add(boundary)
+            roots.add(boundary)
+            point = source.points.get(boundary)
+            if point is not None:
+                point.used = tick  # a root is used when a request starts from it
+        lease.slot = self._new_record(
+            boundary,
+            points={b: p for b, p in source.points.items() if b <= boundary},
+            roots=roots,
+        )
+        lease.route, lease.boundary, lease.restored = "copy", boundary, restored
+        lease.cache = restored
+        lease.branch = branch
+        with pool.manager.lock:
+            pool.manager.stats.exact_hits += 1
+            pool.manager.stats.hits += 1
+            pool.manager.stats.matched_tokens += boundary
+            pool.manager.stats.restored_tokens += boundary
+        self.report("copy", boundary, len(restored))
+        return restored, boundary
+
+    def cold(self, reason: str):
+        from . import apc as _apc
+
+        pool, lease = self.pool, self.lease
+        manager, memory, total = (
+            pool.manager,
+            pool.manager.memory_plan,
+            len(self.tokens),
+        )
+        if self.cancelled():
+            return None, 0
+        pool.evict_for_count()
+        if self.cancelled():
+            return None, 0
+        required = (
+            memory.serial_bytes(None, 0, self.capacity, min(self.chunk_size, total))
+            if memory.has_serial_layout()
+            else 0
+        )
+        workspace = self.workspace(0)
+        charge = max(required, pool.floor_bytes) + workspace
+        if not pool.make_room(charge):
+            if self.cancelled():
+                return None, 0
+            # The new floor cannot fit under the threshold: today's
+            # rejection (retryable once the attempt unwinds).
+            self.report("rejected", 0, reason="pressure")
+            raise _apc.APCColdCapacityError(
+                "Insufficient memory for serial prefill",
+                stage="known_layout",
+                required_bytes=charge,
+            )
+        admitted = manager.prepare_serial_cold(
+            required + workspace if required > 0 else 0
+        )
+        if self.cancelled():
+            return None, 0
+        if not admitted:
+            self.report("rejected", 0, reason="pressure")
+            if required > 0:
+                raise _apc.APCColdCapacityError(
+                    "Insufficient memory for serial prefill",
+                    stage="known_layout",
+                    required_bytes=required + workspace,
+                )
+            raise _apc.APCAdmissionError("Insufficient memory for serial prefill")
+        lease.slot, lease.route = self._new_record(0), "cold"
+        self.report("cold", 0, reason=reason)
+        return None, 0
+
+    def cold_retry(self, cold_retry, request_id):
+        from . import apc as _apc
+        from .generate.dispatch import _check_serial_cold_replay
+
+        pool, lease = self.pool, self.lease
+        manager, memory, total = (
+            pool.manager,
+            pool.manager.memory_plan,
+            len(self.tokens),
+        )
+        stage, required = cold_retry
+        workspace = self.workspace(0)
+        if stage == "known_layout":
+            required = max(
+                required,
+                memory.serial_bytes(None, 0, self.capacity, min(self.chunk_size, total))
+                + workspace,
+            )
+            if not _check_serial_cold_replay(manager, required, request_id, stage):
+                self.report("rejected", 0, reason="pressure")
+                raise _apc.APCColdCapacityError(
+                    "Insufficient memory for serial prefill",
+                    stage=stage,
+                    required_bytes=required,
+                )
+        elif not manager.serial_headroom(workspace):
+            self.report("rejected", 0, reason="pressure")
+            raise _apc.APCColdCapacityError(
+                "Insufficient memory for serial prefill",
+                stage="reserve",
+                required_bytes=0,
+            )
+        lease.slot, lease.route = self._new_record(0), "cold"
+        self.report("cold", 0, reason="capacity_retry")
+        return None, 0
 
 
 def print_memory_line(request_id: Any, report: dict) -> None:
@@ -2727,15 +2910,21 @@ __all__ = [
     "APCSerialConfigError",
     "APCSerialFeasibilityError",
     "APC_BATCHED_ONLY_INPUTS",
+    "ChatRecord",
     "MemoryWindows",
+    "RECORD_POINTS",
+    "RewindPoint",
     "REASON_CODES",
     "SERIAL_CAPACITY_INPUTS",
     "SerialSlotPool",
     "SerialDrafterCache",
     "SerialStepWorkspace",
+    "capture_point",
     "compact_layers",
     "convert_layers",
+    "cut_layers",
     "expand_layers",
+    "prefix_layers",
     "measure_conversion",
     "process_peak_memory",
     "missing_drafter_dimensions",

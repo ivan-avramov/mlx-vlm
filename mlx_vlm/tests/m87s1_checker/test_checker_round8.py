@@ -19,6 +19,10 @@ retained boundary (what it returns for a non-trimmable cache whose snapshot ring
 the cut).  Every turn is driven as a served request: ``select``, the prefill's captures
 (``_store_serial_exact``: the interval boundary and the guarded prompt end), the slot retaining prompt
 + served reply, ``end_request``.
+
+M87 stage 2: (a) and (d) are retired -- scope 4 replaces stage 1's classes (C464) and scope 1 its
+interior checkpoints (a capture is a rewind point on the chat's record); ``test_m87s2_records.py``
+pins the new routing and drop order.  (b) and (c) stand, driven through the record pool.
 """
 
 import mlx.core as mx
@@ -26,7 +30,6 @@ import pytest
 
 from mlx_vlm import apc
 from mlx_vlm import apc_serial as serial
-from mlx_vlm.generate import dispatch
 from mlx_vlm.generate.common import PromptCacheState
 from mlx_vlm.models import cache as lm
 
@@ -91,11 +94,7 @@ class _Bytes:
         self.pool = None
 
     def __call__(self):
-        pool = self.pool
-        hot = sum(
-            serial._slot_bytes(s.state) for s in pool.slots if s.state.cache is not None
-        )
-        return WEIGHTS + hot + pool._warm_bytes()
+        return WEIGHTS + sum(r.nbytes() for r in self.pool.records)
 
 
 def _pool(budget, max_hot=2):
@@ -103,7 +102,7 @@ def _pool(budget, max_hot=2):
     manager = apc.APCManager(num_blocks=2, block_size=16)
     manager._working_set_bytes = None
     reader = _Bytes()
-    floor = serial._slot_bytes(_state(A[:16]))
+    floor = lm.cache_nbytes(_state(A[:16]).cache)
     pool = serial.SerialSlotPool(
         manager,
         max_hot=max_hot,
@@ -120,13 +119,6 @@ def _pool(budget, max_hot=2):
     return pool
 
 
-def _gated_probe(state, tokens, **kw):
-    live, snapshot, shared = dispatch._probe_live_prefix(state, tokens, **kw)
-    if live < len(state.token_ids or ()):
-        return 0, None, shared
-    return live, snapshot, shared
-
-
 def _select(pool, tokens):
     reports = []
     restored, n = pool.select(
@@ -140,16 +132,13 @@ def _select(pool, tokens):
         report=lambda route, b, layers=0, reason="none", replay=0: reports.append(
             (route, b)
         ),
-        probe=_gated_probe,
-        restore_live=dispatch._restore_live_prefix,
     )
     return restored, n, reports
 
 
 def _capture(pool, prefix):
-    return pool.manager._store_serial_exact(
-        tuple(prefix), _layers(len(prefix)), extra_hash=H, root=False
-    )
+    """M87 s2: a capture is a rewind point on the leased record (scope 1)."""
+    return pool.capture(len(prefix), _layers(len(prefix)), "interval")
 
 
 def _turn(pool, tokens, served):
@@ -169,132 +158,18 @@ def _turn(pool, tokens, served):
     return reports
 
 
-def _warm(pool):
-    with pool.manager.lock:
-        return {
-            (e.token_ids[0], len(e.token_ids)): e.parked
-            for e in pool.manager._exact_cache.values()
-        }
-
-
 def _losses(pool):
     return [(e["chat_boundary"], e["reason"]) for e in pool.log]
 
 
-PE = 1800 - 1
-
-
-# ---------------------------------------------------------------------------
-# (a) continuation reuse
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("budget", [740_000, 800_000, 900_000, 1_000_000, 1_200_000])
-def test_two_full_chats_each_return_from_their_own_prompt_end(budget):
-    """The run's `two/*` shape: A and B (about full chats) both hot at max_hot 2, a budget that holds
-    three prompt ends and then some.  Turn 2 of each carries a fixed echo, not the served reply, so
-    the hot slot cannot rewind and the parked form cannot serve it: each returns from its own
-    prompt-end interior (not cold)."""
-    pool = _pool(budget, max_hot=2)
-    assert _turn(pool, A[:1800], REPLY["A"][:100]) == [("cold", 0)]
-    assert _turn(pool, B[:1800], REPLY["B"][:100]) == [("cold", 0)]
-    a2 = A[:1800] + ECHO["A"][:100] + USER["A"][:50]
-    assert _turn(pool, a2, REPLY["A"][:50]) == [("apc", PE)], _losses(pool)
-    b2 = B[:1800] + ECHO["B"][:100] + USER["B"][:50]
-    assert _turn(pool, b2, REPLY["B"][:50]) == [("apc", PE)], _losses(pool)
-
-
-@pytest.mark.parametrize("budget", [450_000, 600_000, 800_000, 1_100_000])
-def test_an_agentic_chat_rewinds_every_tool_turn_and_the_warm_chat_still_returns(
-    budget,
-):
-    """An agentic chat A (body = previous prompt + a tool call + the result: the served reply is not
-    retained, so each turn rewinds to the previous prompt end) runs three tool turns beside a warm
-    chat B (max_hot 1).  Every tool turn restores A's previous prompt end, and B, returning with a
-    diverging body, still restores its own prompt end."""
-    pool = _pool(budget, max_hot=1)
-    _turn(pool, B[:1500], REPLY["B"][:100])
-    prompt = A[:1000]
-    assert _turn(pool, prompt, REPLY["A"][:60]) == [("cold", 0)]
-    routes = []
-    for k in range(3):
-        prompt = (
-            prompt
-            + ECHO["A"][100 * k : 100 * k + 60]
-            + USER["A"][100 * k : 100 * k + 100]
-        )
-        routes.append(_turn(pool, prompt, REPLY["A"][:60]))
-    assert routes == [[("apc", 999)], [("apc", 1159)], [("apc", 1319)]], _losses(pool)
-    b2 = B[:1500] + ECHO["B"][:100] + USER["B"][:50]
-    assert _turn(pool, b2, REPLY["B"][:50]) == [("apc", 1499)], (
-        _warm(pool),
-        _losses(pool),
-    )
-
-
-@pytest.mark.parametrize("budget", [600_000, 800_000, 1_200_000])
-def test_a_canonical_continuation_restores_the_parked_entry(budget):
-    """B's chat is compacted when A arrives (max_hot 1).  B's next turn is the canonical continuation
-    (prompt + the served reply + a new user turn): it restores the parked entry at the retained
-    boundary, past B's prompt end."""
-    pool = _pool(budget, max_hot=1)
-    _turn(pool, B[:1500], REPLY["B"][:100])
-    _turn(pool, A[:1500], REPLY["A"][:100])
-    b2 = B[:1500] + REPLY["B"][:100] + USER["B"][:60]
-    assert _turn(pool, b2, REPLY["B"][:30]) == [("apc", 1600)], (
-        _warm(pool),
-        _losses(pool),
-    )
-
-
-def test_a_fresh_chats_interval_capture_does_not_take_another_chats_prompt_end():
-    """A and B are warm (each a prompt-end interior; B also an interval interior).  A fresh third chat
-    C starts and its interval capture needs room: it may displace an interval interior, never another
-    chat's prompt end."""
-    pool = _pool(720_000, max_hot=2)
-    _turn(pool, A[:1800], REPLY["A"][:100])
-    _turn(pool, B[:1800], REPLY["B"][:100])
-    assert (A[0], PE) in _warm(pool) and (B[0], PE) in _warm(pool)
-    pool.begin_request(None)
-    _select(pool, C[:1800])
-    assert _capture(pool, C[:INTERVAL])
-    warm = _warm(pool)
-    assert (A[0], PE) in warm and (B[0], PE) in warm, (warm, _losses(pool))
-    pool.end_request(False)
-    pool.finish_request()
-
-
-def test_the_managers_idle_eviction_takes_an_interval_interior_before_a_prompt_end():
-    """The manager's own eviction path (`_evict_idle_locked`, used by prepare_serial_cold /
-    _make_room) follows the value order: with the oldest entry a hot chat's prompt end and a newer
-    one an interval interior, the interval interior goes."""
-    pool = _pool(2_000_000, max_hot=2)
-    _turn(pool, A[:1000], REPLY["A"][:100])  # A: its prompt end only (the OLDEST entry)
-    _turn(pool, B[:1800], REPLY["B"][:100])  # B: interval + prompt end
-    before = _warm(pool)
-    assert (A[0], 999) in before
-    with pool.manager.lock:
-        pool.manager._evict_idle_locked()
-    gone = set(before) - set(_warm(pool))
-    assert gone and all(length == INTERVAL for _, length in gone), gone
-
-
-def test_the_manager_capture_victim_loop_takes_an_interval_interior_before_a_prompt_end():
-    """The manager's capture path over the warm budget evicts an interval interior, not the hot chats'
-    prompt ends."""
-    pool = _pool(2_000_000, max_hot=2)
-    _turn(pool, A[:1000], REPLY["A"][:100])  # the oldest entry is A's prompt end
-    _turn(pool, B[:1800], REPLY["B"][:100])
-    pool.begin_request(None)
-    _select(pool, C[:1800])
-    with pool.manager.lock:
-        resident = pool.manager._resident_bytes_locked()
-    pool.manager.memory_max_bytes = resident + INTERVAL * TOKEN - 1  # one drop needed
-    assert _capture(pool, C[:INTERVAL])
-    warm = _warm(pool)
-    assert (A[0], 999) in warm and (B[0], PE) in warm, (warm, _losses(pool))
-    pool.end_request(False)
-    pool.finish_request()
+# (a) retired (M87 s2): test_two_full_chats_each_return_from_their_own_prompt_end,
+# test_an_agentic_chat_rewinds_every_tool_turn_and_the_warm_chat_still_returns,
+# test_a_canonical_continuation_restores_the_parked_entry,
+# test_a_fresh_chats_interval_capture_does_not_take_another_chats_prompt_end,
+# test_the_managers_idle_eviction_takes_an_interval_interior_before_a_prompt_end,
+# test_the_manager_capture_victim_loop_takes_an_interval_interior_before_a_prompt_end
+# -- scope 4, "This replaces stage 1's classes (C464)", and scope 1, "Every capture becomes a
+# rewind point ... instead of a checkpoint with its own KV".
 
 
 # ---------------------------------------------------------------------------
@@ -373,11 +248,11 @@ def test_a_prefills_workspace_is_still_charged_at_admission_without_the_budget_r
 
         pool.workspace = _Ws()
         _turn(pool, A[:1800], REPLY["A"][:100])
-        pool.manager.store_parked(
-            B[:1500],
-            apc._clone_prompt_cache_for_apc(_layers(1500), compact=True),
-            extra_hash=H,
+        parked = serial.ChatRecord(
+            _state(B[:1500]), extra_hash=H, last_used=pool._next_tick()
         )
+        pool.records.append(parked)  # another chat's parked record (M87 s2)
+        assert pool._compacted(parked, release=True)
         reader = pool.reader
         pool.limit_bytes = (
             reader() + pool.floor_bytes + pool.reserve_bytes + limit_extra
@@ -494,37 +369,6 @@ def test_a_conversion_record_carries_an_ordinal_of_zero():
     assert record["ordinal"] == 0
 
 
-# ---------------------------------------------------------------------------
-# (d) limits of the chat attribution
-# ---------------------------------------------------------------------------
-
-
-def test_a_new_chat_sharing_a_prefix_does_not_cost_the_sharing_chat_its_rewind_point():
-    """FINDING F1 (delivery 8), fixed by follow-up 2: the strict-xfail marker is removed (delivery 9);
-    on the fix-6 candidate this test failed (xfail), on the final candidate it passes.
-
-    Chats C (older), then A; a new chat N starts with A's first 1100 tokens (a shared system prompt)
-    and diverges.  N restores from A's interval interior at 1024.  A, more recently used than C, must
-    not lose its prompt end while C's prompt end (less recently used) is still warm."""
-    pool = _pool(900_000, max_hot=1)
-    _turn(pool, C[:1800], REPLY["C"][:100])
-    _turn(pool, A[:1800], REPLY["A"][:100])
-    shared = A[:1100] + X[:700]
-    pool.begin_request(None)
-    _, n, reports = _select(pool, shared)
-    assert reports == [
-        ("apc", INTERVAL)
-    ], reports  # N restored from A's interval interior
-    assert _capture(pool, shared[: len(shared) - pool.manager.exact_cache_guard_tokens])
-    with pool.manager.lock:
-        stored = {e.token_ids for e in pool.manager._exact_cache.values()}
-    losses = _losses(pool)
-    pool.end_request(False)
-    pool.finish_request()
-    a_pe, c_pe = tuple(A[:PE]), tuple(
-        C[:PE]
-    )  # by tokens: N's own prompt end also starts with A's tokens
-    assert not (a_pe not in stored and c_pe in stored), (
-        sorted(map(len, stored)),
-        losses,
-    )
+# (d) retired (M87 s2): test_a_new_chat_sharing_a_prefix_does_not_cost_the_sharing_chat_its_rewind_point
+# -- scope 2: a request from another chat's record copies its prefix and leaves the source as it
+# was; scope 4 replaces the chat attribution of C464.

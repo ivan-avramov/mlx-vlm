@@ -162,13 +162,14 @@ def test_parked_entry_tokens_and_offset_agree_on_the_consumed_boundary():
         baseline_bytes=0,
         reader=lambda: 0,
     )
-    slot = serial.HotSlot(state)
-    pool.slots.append(slot)
-    assert pool.compact_slot(slot, release=True)
-    (entry,) = manager._exact_cache.values()
-    assert entry.parked and len(entry.token_ids) == consumed
-    assert apc.serial_cache_boundary(entry.prompt_cache) == consumed
-    assert entry.token_ids == tuple(sampled[:consumed])
+    # M87 s2: the parked entry is the chat's record, compacted in place.
+    record = serial.ChatRecord(state, extra_hash=7)
+    pool.records.append(record)
+    assert pool._compacted(record, release=True)
+    assert pool.records == [record] and not record.hot
+    assert record.boundary == consumed
+    assert apc.serial_cache_boundary(record.compact) == consumed
+    assert record.tokens == tuple(sampled[:consumed])
 
 
 # ---------------------------------------------------------------------------

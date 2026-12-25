@@ -2967,6 +2967,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         gen_args.serial_cancel = Event() if serial_prefix else None
         if serial_prefix:
             chat_id, prompt_cache_state = _resolve_chat_id(http_request, request), None
+            gen_args.serial_chat_id = chat_id  # Fork (M87 s2): reaches the pool
         elif not active_continuation:
             chat_id, prompt_cache_state, _ = _resolve_session(http_request, request)
         else:

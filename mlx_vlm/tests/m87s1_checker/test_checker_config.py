@@ -188,7 +188,11 @@ def test_disk_is_refused_whenever_the_serial_path_is_requested_on_any_layout(
 
 def test_duplicate_bytes_counts_interior_prefixes_of_hot_chats_not_parked_entries():
     """NEW (scope 7): duplicate_bytes = interior checkpoints whose tokens prefix a hot slot; a
-    parked entry is never a duplicate; hot/warm bytes are disjoint."""
+    parked entry is never a duplicate; hot/warm bytes are disjoint.
+
+    Changed (M87 s2, scope 1: "a chat holds its KV once"; captures are rewind points): the
+    capture at 32 is a point on the hot record, so nothing duplicates; one KV backing per record.
+    """
     mx_stream = mx.cpu
     with mx.stream(mx_stream):
         manager = apc.APCManager(num_blocks=2, block_size=16)
@@ -217,19 +221,20 @@ def test_duplicate_bytes_counts_interior_prefixes_of_hot_chats_not_parked_entrie
         state.serial_apc_hash = 11
         pool.begin_request(None)
         pool.lease = serial.SerialLease(
-            slot=serial.HotSlot(state), route="live", written=True
+            slot=serial.ChatRecord(state), route="live", written=True, extra_hash=11
         )
         pool.end_request(True)
-        assert manager._store_serial_exact(
-            tuple(tokens[:32]), layers(32), extra_hash=11, root=False
-        )
-        other = list(range(2000, 2040))
-        manager.store_parked(other, layers(40), extra_hash=11)
+        (hot,) = pool.records
+        pool.lease = serial.SerialLease(slot=hot, route="live", written=True)
+        assert pool.capture(32, layers(32), "interval")
+        pool.lease = None
+        other = PromptCacheState(rewind_enabled=True)
+        other.update(list(range(2000, 2040)), layers(40))
+        parked = serial.ChatRecord(other, extra_hash=11, last_used=pool._next_tick())
+        pool.records.append(parked)
+        assert pool._compacted(parked, release=True)
         snap = pool.snapshot()
-        with manager.lock:
-            stored = [e for e in manager._exact_cache.values() if not e.parked]
-        assert len(stored) == 1
-        interior = lm.cache_nbytes(stored[0].prompt_cache)
-        assert interior > 0
-        assert snap["duplicate_bytes"] == snap["warm_interior_bytes"] == interior
+        assert sorted(hot.points) == [32, 64]  # points, no KV of their own
+        assert snap["duplicate_bytes"] == snap["warm_interior_bytes"] == 0
         assert snap["warm_parked_bytes"] > 0 and snap["hot_count"] == 1
+        assert snap["kv_backings"] == snap["record_count"] == 2

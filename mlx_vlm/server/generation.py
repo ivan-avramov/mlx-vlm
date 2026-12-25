@@ -1260,6 +1260,9 @@ class GenerationArguments:
     # Fork: only the ordinary chat endpoint opts into the worker's serial plan.
     serial_prefix: bool = False
     serial_request_id: Optional[str] = None
+    # Fork (M87 s2): the chat id resolved for the request (header, body,
+    # metadata); on the serial pool it says whose record a match is.
+    serial_chat_id: Optional[str] = None
     serial_request_local: bool = False
     serial_cancel: Optional[Event] = None
     emit_prompt_progress: bool = False
@@ -2779,6 +2782,7 @@ class ResponseGenerator:
                 serial_windows.begin("admission")
                 gen_kwargs["prompt_cache_state"] = None
                 gen_kwargs["_serial_pool"] = serial_pool
+                gen_kwargs["_serial_chat_id"] = args.serial_chat_id  # M87 s2
             audio, videos = serial_request.audio, serial_request.videos
         if audio:
             gen_kwargs["audio"] = audio

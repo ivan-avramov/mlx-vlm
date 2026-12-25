@@ -7,7 +7,6 @@ import pytest
 
 from mlx_vlm import apc
 from mlx_vlm import apc_serial as serial
-from mlx_vlm.generate import dispatch
 from mlx_vlm.generate.common import PromptCacheState
 from mlx_vlm.models import cache as lm
 from mlx_vlm.models.cache import cache_nbytes
@@ -66,7 +65,7 @@ def _pool(max_hot=2, *, limit=1 << 40, reader=None, reserve=0, floor_bytes=0):
 def _park(pool, state):
     pool.begin_request(None)
     pool.lease = serial.SerialLease(
-        slot=serial.HotSlot(state), route="live", written=True
+        slot=serial.ChatRecord(state), route="live", written=True, extra_hash=H
     )
     pool.end_request(True)
     return next(s for s in pool.slots if s.state is state)
@@ -77,11 +76,20 @@ def _held(pool):
     for s in pool.slots:
         if s.state.cache is not None:
             total += cache_nbytes(s.state.cache)
-    with pool.manager.lock:
-        total += sum(
-            cache_nbytes(e.prompt_cache) for e in pool.manager._exact_cache.values()
-        )
+    # M87 s2: the pool's compact records (the manager's store is unused).
+    total += sum(cache_nbytes(r.compact) for r in pool.records if not r.hot)
     return total
+
+
+def _store_parked(pool, tokens, layers=None):
+    """Another chat's parked record (M87 s2: a record compacted in place)."""
+    state = PromptCacheState(rewind_enabled=True)
+    state.update(list(tokens), layers or _layers(len(tokens)))
+    state.serial_apc_hash = H
+    record = serial.ChatRecord(state, extra_hash=H, last_used=pool._next_tick())
+    pool.records.append(record)
+    assert pool._compacted(record, release=True)
+    return record
 
 
 def _select(pool, tokens, **kw):
@@ -94,8 +102,6 @@ def _select(pool, tokens, **kw):
         suffix_is_text_only=lambda n: True,
         prime_rope=lambda: True,
         report=lambda *a, **k: None,
-        probe=dispatch._probe_live_prefix,
-        restore_live=dispatch._restore_live_prefix,
         **kw,
     )
 
@@ -112,17 +118,17 @@ def test_r3_an_infeasible_charge_evicts_and_compacts_nothing():
     _park(pool, _state(BASE[:64]))
     _park(pool, _state(BASE[:32] + [7] * 40))
     for i in range(2):
-        pool.manager.store_parked([6000 + i] * 40, _layers(40), extra_hash=H)
+        _store_parked(pool, [6000 + i] * 40)
     pool.limit_bytes = 10_000 + _held(pool) + 1000
     slots = list(pool.slots)
     before = (
-        len(pool.manager._exact_cache),
+        len(pool.records),
         _held(pool),
         [id(s.state.cache) for s in slots],
     )
     assert pool.ensure_room(10 * _held(pool)) is False
     assert (
-        len(pool.manager._exact_cache),
+        len(pool.records),
         _held(pool),
         [id(s.state.cache) for s in slots],
     ) == before
@@ -130,17 +136,26 @@ def test_r3_an_infeasible_charge_evicts_and_compacts_nothing():
 
 
 def test_r3_a_capture_larger_than_the_warm_budget_evicts_nothing():
-    """R3: a serial capture bigger than the whole warm budget is skipped without dropping entries."""
+    """R3: a serial capture bigger than the whole warm budget is skipped without dropping entries.
+
+    M87 s2: a capture is a rewind point on the leased record (scope 1); one whose charge cannot
+    fit even with every other record dropped is skipped."""
     pool = _pool(limit=100_000)
-    mgr = pool.manager
     for i in range(2):
-        mgr.store_parked([5000 + i] * 40, _layers(40), extra_hash=H)
-    n_before = len(mgr._exact_cache)
+        _store_parked(pool, [5000 + i] * 40)
+    n_before = len(pool.records)
     assert n_before == 2
-    big = _layers(1000)
-    mgr._store_serial_exact(tuple(range(9000, 10000)), big, extra_hash=H, root=False)
-    assert len(mgr._exact_cache) == n_before
+    recurrent = lm.ArraysCache(2)
+    recurrent.cache = [mx.ones((1, 60, 500), dtype=mx.float16)]  # a 60 KB point
+    big = _layers(1000) + [recurrent]
+    pool.begin_request(None)
+    pool.lease = serial.SerialLease(
+        slot=serial.ChatRecord(_state(BASE[:10])), route="cold", extra_hash=H
+    )
+    assert not pool.capture(1000, big, "interval")
+    assert len(pool.records) == n_before
     assert pool.log == []
+    pool.end_request(False)
 
 
 # ---- R2: the cancel check stays through decode admission -----------------------------------------
@@ -190,7 +205,7 @@ def test_r4_a_compaction_resumes_the_interrupted_window_kind():
     windows = serial.MemoryWindows("r4")
     pool.begin_request(windows)
     windows.begin("prefill")
-    assert pool.compact_slot(a, release=True)
+    assert pool._compacted(a, release=True)
     assert windows.current_kind == "prefill"
     windows.close()
     pool.finish_request()

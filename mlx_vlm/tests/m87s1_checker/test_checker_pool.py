@@ -9,7 +9,6 @@ import pytest
 
 from mlx_vlm import apc
 from mlx_vlm import apc_serial as serial
-from mlx_vlm.generate import dispatch
 from mlx_vlm.generate.common import PromptCacheState
 from mlx_vlm.models import cache as lm
 from mlx_vlm.models.cache import cache_nbytes
@@ -71,7 +70,7 @@ def _pool(
 def _park(pool, state):
     pool.begin_request(None)
     pool.lease = serial.SerialLease(
-        slot=serial.HotSlot(state), route="live", written=True
+        slot=serial.ChatRecord(state), route="live", written=True, extra_hash=H
     )
     pool.end_request(True)
     return next(s for s in pool.slots if s.state is state)
@@ -90,8 +89,6 @@ def _select(pool, tokens, **kw):
         report=lambda route, b, layers=0, reason="none", replay=0: reports.append(
             (route, b)
         ),
-        probe=dispatch._probe_live_prefix,
-        restore_live=dispatch._restore_live_prefix,
         **kw,
     )
     return restored, n, reports
@@ -140,12 +137,12 @@ def test_threshold_never_crossed_on_a_scripted_three_chat_schedule():
             st = pool.lease.slot.state
             if st.cache is not None and pool.lease.slot not in pool.slots:
                 total += cache_nbytes(st.cache)
-            if pool.lease.restored is not None:
+            # M87 s2: once written the state holds the restored floor itself
+            # (the copy route); count those arrays once.
+            if pool.lease.restored is not None and pool.lease.restored is not st.cache:
                 total += cache_nbytes(pool.lease.restored)
-        with pool.manager.lock:
-            total += sum(
-                cache_nbytes(e.prompt_cache) for e in pool.manager._exact_cache.values()
-            )
+        # M87 s2: the pool's compact records (the manager's store is unused).
+        total += sum(cache_nbytes(r.compact) for r in pool.records if not r.hot)
         return total
 
     floor = cache_nbytes(_state(BASE[:96]).cache)
@@ -278,8 +275,8 @@ def test_d4_admit_decode_charges_exactly_against_the_threshold_and_refuses_witho
     tight = pool_with(resident + charge - 1)
     tight.begin_request(None)  # the request's own slot is leased and protected
     tight.lease = serial.SerialLease(slot=tight.slots[0], route="live", written=True)
-    before = (len(tight.slots), len(tight.manager._exact_cache))
+    before = (len(tight.slots), len(tight.records))
     with pytest.raises(apc.APCAdmissionError):
         tight.admit_decode(state.cache, 64, cap, 1)
-    assert (len(tight.slots), len(tight.manager._exact_cache)) == before
+    assert (len(tight.slots), len(tight.records)) == before
     assert state.cache is not None

@@ -7,7 +7,7 @@
     allocator-cache allowance <= threshold.  Otherwise the pool must refuse.  The bound used here
     is the checker's own, never the candidate's; it is a floor of the true transient, so a pool
     that passes it has not shown the bound is sufficient, only that it charges something.
-(b) Class order of the manager's own eviction paths and the pool's.
+(b) Retired (M87 s2): class order -- scope 4 replaces stage 1's classes (C464).
 (c) The served pool refuses a model whose text dimensions are not derivable.
 (d) ``elapsed_s`` on every window kind and every place windows are published.
 """
@@ -19,7 +19,6 @@ import pytest
 
 from mlx_vlm import apc
 from mlx_vlm import apc_serial as serial
-from mlx_vlm.generate import dispatch
 from mlx_vlm.generate.common import PromptCacheState
 from mlx_vlm.models import cache as lm
 
@@ -96,18 +95,16 @@ class _Bytes:
 
     def __call__(self):
         pool = self.pool
-        hot = sum(
-            serial._slot_bytes(s.state) for s in pool.slots if s.state.cache is not None
-        )
-        total = hot + pool._warm_bytes()
+        # M87 s2: every record of the pool (hot floors and compact copies).
+        total = sum(r.nbytes() for r in pool.records)
         lease = pool.lease
         if (
             lease is not None
             and lease.slot is not None
-            and lease.slot not in pool.slots
+            and lease.slot not in pool.records
         ):
             if lease.slot.state.cache is not None:
-                total += serial._slot_bytes(lease.slot.state)
+                total += lm.cache_nbytes(lease.slot.state.cache)
         return total
 
 
@@ -139,7 +136,7 @@ def _pool(*, max_hot=2, limit=1 << 40):
         state_factory=PromptCacheState,
         baseline_bytes=0,
         reserve_bytes=ALLOWANCE,
-        floor_bytes=serial._slot_bytes(_state(A[:16])),
+        floor_bytes=lm.cache_nbytes(_state(A[:16]).cache),
         reader=reader,
         **kwargs,
     )
@@ -156,16 +153,21 @@ def _limit(pool, limit):
 def _park(pool, state):
     pool.begin_request(None)
     pool.lease = serial.SerialLease(
-        slot=serial.HotSlot(state), route="live", written=True
+        slot=serial.ChatRecord(state), route="live", written=True, extra_hash=H
     )
     pool.end_request(True)
     return next(s for s in pool.slots if s.state is state)
 
 
-def _interior(pool, tokens):
-    assert pool.manager._store_serial_exact(
-        tuple(tokens), _layers(len(tokens)), extra_hash=H, root=False
-    )
+def _store_parked(pool, tokens, layers=None):
+    """Another chat's parked record (M87 s2: a record compacted in place)."""
+    state = PromptCacheState(rewind_enabled=True)
+    state.update(list(tokens), layers or _layers(len(tokens)))
+    state.serial_apc_hash = H
+    record = serial.ChatRecord(state, extra_hash=H, last_used=pool._next_tick())
+    pool.records.append(record)
+    assert pool._compacted(record, release=True)
+    return record
 
 
 def _select(pool, tokens):
@@ -181,8 +183,6 @@ def _select(pool, tokens):
         report=lambda route, b, layers=0, reason="none", replay=0: reports.append(
             (route, b)
         ),
-        probe=dispatch._probe_live_prefix,
-        restore_live=dispatch._restore_live_prefix,
     )
     return restored, n, reports
 
@@ -192,11 +192,11 @@ def _losses(pool):
 
 
 def _warm(pool):
-    with pool.manager.lock:
-        return {
-            (e.token_ids[0], len(e.token_ids)): e.parked
-            for e in pool.manager._exact_cache.values()
-        }
+    return {
+        (r.tokens[0], r.boundary): True
+        for r in pool.records
+        if not r.hot and r.layers is not None
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -205,27 +205,22 @@ def _warm(pool):
 
 
 def _shape_two_A():
-    """two/A/t2: two hot chats at (nearly) full floor, a warm store with an old parked entry and the
-    hot chat B's interior checkpoints; a cold request for a new chat."""
+    """two/A/t2: two hot chats at (nearly) full floor, an old parked chat (M87 s2: no interior
+    checkpoints, scope 1); a cold request for a new chat."""
     pool, reader = _pool()
+    _store_parked(pool, D[:1500])
     _park(pool, _state(A))
     _park(pool, _state(B))
-    pool.manager.store_parked(D[:1500], _compact(1500), extra_hash=H)
-    _interior(pool, B[:1024])
-    _interior(pool, B[:2000])
     return pool, reader, C[:2000]
 
 
 def _shape_two_B():
-    """two/B/t2: the returning chat's parked entry is restored while two short chats are hot and
-    their interior checkpoints fill the warm store."""
+    """two/B/t2: the returning chat's parked record is restored while two short chats are hot
+    (M87 s2: no interior checkpoints, scope 1)."""
     pool, reader = _pool()
-    pool.manager.store_parked(D[:400], _compact(400), extra_hash=H)
+    _store_parked(pool, D[:400])
     _park(pool, _state(A[:300]))
-    _interior(pool, A[:200])
     _park(pool, _state(B[:300]))
-    _interior(pool, B[:200])
-    _interior(pool, B[:250])
     return pool, reader, D[:400] + N[:1200]
 
 
@@ -233,11 +228,8 @@ def _shape_three_C():
     """three/C/t2: a third chat arrives at max_hot 2; the LRU hot chat is compacted for the count."""
     pool, reader = _pool(max_hot=2)
     _park(pool, _state(A[:300]))
-    _interior(pool, A[:200])
     _park(pool, _state(B[:300]))
-    _interior(pool, B[:200])
-    _interior(pool, B[:250])
-    pool.manager.store_parked(D[:900], _compact(900), extra_hash=H)
+    _store_parked(pool, D[:900])
     return pool, reader, C[:2000]
 
 
@@ -264,11 +256,7 @@ def _sweep(shape):
             pool.end_request(False)
             continue
         slot = pool.lease.slot
-        grow = (
-            serial._slot_bytes(PromptCacheState())
-            if slot.state.cache is not None
-            else 0
-        )
+        grow = 0  # an empty state's floor (M87 s2: no ``_slot_bytes``)
         # A cold slot is allocated at its floor by the first chunk: charge it if not yet resident.
         pending = pool.floor_bytes if slot.state.cache is None else grow
         after = reader() + pending + staged + pool.reserve_bytes
@@ -349,7 +337,10 @@ def test_an_mtp_verify_step_is_admitted_only_with_its_staged_rows_and_both_heads
 def test_a_capture_inside_a_prefill_is_charged_with_the_prefill_that_follows_it():
     """INVARIANT (scope 5, captures): a capture made while a request prefills is skipped or makes
     room such that, with the copy resident, the rest of the prefill's chunk logits and the
-    allowance still fit (the old charge was 2 x the copy only)."""
+    allowance still fit (the old charge was 2 x the copy only).
+
+    M87 s2: the capture is a rewind point on the leased record (scope 1), its copy the recurrent
+    leaf's state, sized as stage 1's interior of 200 rows."""
     violations, stored = [], 0
     size = 200 * 128  # the copy's bytes
     staged = 4 * CHUNK * VOCAB
@@ -359,16 +350,20 @@ def test_a_capture_inside_a_prefill_is_charged_with_the_prefill_that_follows_it(
         pool.begin_request(None)
         _limit(pool, reader() + 2 * size + pool.reserve_bytes + slack)
         pool.lease = serial.SerialLease(
-            slot=serial.HotSlot(PromptCacheState()), route="cold", written=True
+            slot=serial.ChatRecord(PromptCacheState()),
+            route="cold",
+            written=True,
+            extra_hash=H,
         )
         pool._prefill_plan = (
             (FLOOR, CHUNK, 1500) if hasattr(pool, "_prefill_plan") else None
         )
-        before = len(pool.manager._exact_cache)
-        ok = pool.manager._store_serial_exact(
-            tuple(N[:200]), _layers(200), extra_hash=H, root=False
-        )
-        if ok and len(pool.manager._exact_cache) > before:
+        recurrent = lm.ArraysCache(1)
+        recurrent.cache = [mx.ones((1, 100, 128), dtype=mx.float16)]  # size bytes
+        layers = _layers(200) + [recurrent]
+        before = len(pool.lease.slot.points)
+        ok = pool.capture(200, layers, "interval")
+        if ok and len(pool.lease.slot.points) > before:
             stored += 1
             after = reader() + staged + pool.reserve_bytes
             if after > pool.limit_bytes:
@@ -383,71 +378,11 @@ def test_a_capture_inside_a_prefill_is_charged_with_the_prefill_that_follows_it(
 # ---------------------------------------------------------------------------
 
 
-def test_the_pools_drop_takes_a_hot_chats_interior_before_an_older_parked_entry():
-    """NEW (scope 5): the oldest warm entry is a parked one; the youngest is an interior checkpoint
-    of a hot chat.  The interior (a duplicate of the slot) is dropped first."""
-    pool, _ = _pool(limit=1 << 40)
-    pool.manager.store_parked(D[:100], _compact(100), extra_hash=H)  # oldest
-    _park(pool, _state(B[:400]))
-    _interior(pool, B[:300])
-    assert pool._drop_lru_warm()
-    assert _warm(pool) == {(D[0], 100): True}
-    assert _losses(pool) == [(300, "evicted")]
-
-
-def test_the_managers_idle_eviction_takes_a_hot_chats_interior_first():
-    """NEW (scope 5, the manager's own path): ``_evict_idle_locked`` follows the class order."""
-    pool, _ = _pool(limit=1 << 40)
-    pool.manager.store_parked(D[:100], _compact(100), extra_hash=H)
-    _park(pool, _state(B[:400]))
-    _interior(pool, B[:300])
-    with pool.manager.lock:
-        pool.manager._evict_idle_locked()
-    assert _warm(pool) == {(D[0], 100): True}
-
-
-def test_the_capture_victim_loop_takes_a_hot_chats_interior_first():
-    """NEW (scope 5, the manager's capture path): over the warm budget a capture evicts the hot
-    chat's interior, not the older parked entry."""
-    pool, _ = _pool(limit=1 << 40)
-    pool.manager.store_parked(D[:100], _compact(100), extra_hash=H)
-    _park(pool, _state(B[:400]))
-    _interior(pool, B[:300])
-    pool.manager.memory_max_bytes = pool.manager._resident_bytes_locked() + 50 * 128 - 1
-    _interior(pool, C[:50])
-    warm = _warm(pool)
-    assert (D[0], 100) in warm and (B[0], 300) not in warm and (C[0], 50) in warm
-
-
-def test_a_third_chat_does_not_cost_the_returning_chat_its_parked_entry_while_interiors_remain():
-    """NEW (the run's scenario at scale): two hot chats each with interiors, a returning chat's
-    parked entry (oldest), a third chat arrives cold under pressure that needs a few drops: every
-    interior goes before the parked entry; each loss carries `evicted` and its boundary.
-    """
-    pool, reader = _pool(max_hot=3)  # room for the new chat by count: only bytes press
-    pool.manager.store_parked(
-        C[:1800], _compact(1800), extra_hash=H
-    )  # the returning chat
-    _park(pool, _state(A))
-    _interior(pool, A[:1024])
-    _park(pool, _state(B))
-    _interior(pool, B[:1024])
-    _interior(pool, B[:2000])
-    # Pressure the old order resolves by dropping the oldest entry (the parked one, 230 KB) and the
-    # fixed order resolves from the interiors (518 KB in all, of which the hot chat B's are 387 KB).
-    required = pool.manager.memory_plan.serial_bytes(None, 0, FLOOR, CHUNK)
-    cold = max(required, pool.floor_bytes)
-    _limit(pool, reader() + pool.reserve_bytes + cold - 100_000)
-    pool.begin_request(None)
-    try:
-        _select(pool, N[:2000])
-    except (apc.APCAdmissionError, apc.APCColdCapacityError):
-        pytest.fail("the request was refused although droppable interiors remained")
-    warm = _warm(pool)
-    assert (
-        warm.get((C[0], 1800)) is True
-    ), f"the returning chat's parked entry was dropped: {warm}"
-    assert all(reason == "evicted" for _, reason in _losses(pool))
+# Retired (M87 s2, scope 4: "This replaces stage 1's classes (C464)"; scope 1: no interior
+# checkpoints): test_the_pools_drop_takes_a_hot_chats_interior_before_an_older_parked_entry,
+# test_the_managers_idle_eviction_takes_a_hot_chats_interior_first,
+# test_the_capture_victim_loop_takes_a_hot_chats_interior_first,
+# test_a_third_chat_does_not_cost_the_returning_chat_its_parked_entry_while_interiors_remain.
 
 
 # ---------------------------------------------------------------------------

@@ -317,10 +317,13 @@ class APCCoordinator:
         budget = self.manager._exact_cache_max or (2 if self.manager.disk else 1)
         from .apc_serial import SERIAL_CAPTURE_BUDGET, SerialSlotPool
 
-        if isinstance(getattr(self.manager, "serial_pool", None), SerialSlotPool):
-            # Fork (M87 s1): bytes bound residency now; the capture schedule
-            # keeps the effective budget it had before the slot pool.
+        pool = getattr(self.manager, "serial_pool", None)
+        if isinstance(pool, SerialSlotPool):
+            # Fork (M87 s1, s2): bytes bound residency; the schedule fills a
+            # record's fixed total of rewind points.
             budget = SERIAL_CAPTURE_BUDGET
+        else:
+            pool = None
         if interval <= 0 or budget <= 1:
             return [final]
         from .apc import adjust_prefix_to_text_suffix_boundary
@@ -332,7 +335,11 @@ class APCCoordinator:
         lengths = {final}
         # Prefer the observed stable prefix over positions inside a changing
         # suffix. The final checkpoint still serves exact prompt extensions.
-        stable = self.manager.checkpoint_prefix_length(token_ids, extra_hash=extra_hash)
+        stable = (
+            self.manager.checkpoint_prefix_length(token_ids, extra_hash=extra_hash)
+            if pool is None
+            else pool.divergence(token_ids, extra_hash)
+        )
         candidates = [stable_prefix_len, stable] + list(
             range(last, first - 1, -interval)
         )

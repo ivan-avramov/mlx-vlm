@@ -1418,6 +1418,8 @@ def stream_generate(
     # Fork (M87 s1): the hot / warm / cold slot pool, when the server runs it.
     serial_pool = kwargs.pop("_serial_pool", None)
     serial_windows = serial_pool.windows if serial_pool is not None else None
+    # Fork (M87 s2): the resolved chat id says whose record a match is.
+    serial_chat_id = kwargs.pop("_serial_chat_id", None)
     if serial_cancelled is not None and serial_cancelled():
         return
     apc_manager: Optional[_apc.APCManager] = kwargs.pop("apc_manager", None)
@@ -1680,8 +1682,8 @@ def stream_generate(
             chunk_size = kwargs.get("prefill_step_size", DEFAULT_PREFILL_STEP_SIZE)
             chunk_size = chunk_size or original_prompt_length
             if serial_pool is not None:
-                # Fork (M87 s1): one routing order over the hot set and the
-                # warm store; the lease names the slot this request writes.
+                # Fork (M87 s1, s2): one routing order over the chat records;
+                # the lease names the record this request writes.
                 restored, prefix_len = serial_pool.select(
                     full_input_ids_list,
                     extra_hash=apc_extra_hash,
@@ -1695,11 +1697,10 @@ def stream_generate(
                     report=_serial_route_reporter(
                         serial_request_id, len(full_input_ids_list)
                     ),
-                    probe=_probe_live_prefix,
-                    restore_live=_restore_live_prefix,
                     cancelled=serial_cancelled,
                     cold_retry=cold_retry,
                     request_id=serial_request_id,
+                    chat_id=serial_chat_id,
                 )
                 lease = serial_pool.lease
                 if lease is not None and lease.slot is not None:
@@ -2079,6 +2080,15 @@ def stream_generate(
             ]
             if exact_checkpoint_lengths:
                 exact_checkpoint_len = exact_checkpoint_lengths[-1]
+            # Fork (M87 s2): under the pool a capture is a rewind point on the
+            # leased record, of the kind its boundary was scheduled as.
+            point_kinds = {}
+            if serial_pool is not None and checkpoints:
+                point_kinds[
+                    serial_pool.divergence(full_input_ids_list, apc_extra_hash)
+                ] = "divergence"
+                point_kinds[checkpoint_options.get("stable_prefix_len", 0)] = "anchor"
+                point_kinds[max(checkpoints)] = "prompt_end"
 
             def exact_checkpoint(prefix_len: int, prompt_cache: List[Any]) -> None:
                 boundary = reused_prefix_len + prefix_len
@@ -2087,15 +2097,22 @@ def stream_generate(
                     or _apc.serial_cache_boundary(prompt_cache) != boundary
                 ):
                     return
-                options = (
-                    {"serial_root": boundary == checkpoints[0]} if serial_apc else {}
-                )
-                stored = apc_coordinator.store_checkpoint(
-                    full_input_ids_list[:boundary],
-                    prompt_cache,
-                    extra_hash=apc_extra_hash,
-                    **options,
-                )
+                if serial_pool is not None:
+                    stored = serial_pool.capture(
+                        boundary, prompt_cache, point_kinds.get(boundary, "interval")
+                    )
+                else:
+                    options = (
+                        {"serial_root": boundary == checkpoints[0]}
+                        if serial_apc
+                        else {}
+                    )
+                    stored = apc_coordinator.store_checkpoint(
+                        full_input_ids_list[:boundary],
+                        prompt_cache,
+                        extra_hash=apc_extra_hash,
+                        **options,
+                    )
                 if serial_apc:
                     print(
                         f"SABLE_APC request={serial_request_id} store={int(stored)} "
@@ -2116,6 +2133,8 @@ def stream_generate(
             if serial_cancelled is not None and serial_cancelled():
                 return
             kwargs["_serial_first_write"] = serial_pool.mark_written
+            # Fork (M87 s2): the retention boundary's state is a rewind point.
+            kwargs["_serial_point_capture"] = serial_pool.capture
             # Scope 5: the decode / verify working set (MTP verify included) is
             # charged against the threshold before generate_step's first step.
             kwargs["_serial_decode_admission"] = _serial_decode_admitter(
@@ -2151,7 +2170,10 @@ def stream_generate(
         rotating_snapshots: List[Any] = []
         for n, (token, logprobs) in enumerate(gen):
             if serial_cancelled is not None and serial_cancelled():
-                if prompt_cache_state is not None:
+                if serial_pool is not None:
+                    # Fork (M87 s2): the record ends at its latest prompt end.
+                    serial_pool.mark_unfinished()
+                elif prompt_cache_state is not None:
                     prompt_cache_state.clear()
                 return
             if n == 0:
@@ -2225,12 +2247,10 @@ def stream_generate(
             # Fork (P369 round-4 F10): the warm session's cache was extended by
             # this request's prefill but nothing is published for it; retire it so
             # the next turn re-prefills (identical for every draft kind).
-            # Fork (M87 s1): a pooled lease that was never written keeps its chat.
-            if prompt_cache_state is not None and not (
-                serial_pool is not None
-                and serial_pool.lease is not None
-                and not serial_pool.lease.written
-            ):
+            # Fork (M87 s1, s2): a pooled record ends at its latest prompt end.
+            if serial_pool is not None:
+                serial_pool.mark_unfinished()
+            elif prompt_cache_state is not None:
                 prompt_cache_state.clear()
             prompt_time = time.perf_counter() - tic
             prompt_tps = total_prompt_tokens / prompt_time if prompt_time > 0 else 0.0
@@ -2251,7 +2271,9 @@ def stream_generate(
             return
 
         if serial_cancelled is not None and serial_cancelled():
-            if prompt_cache_state is not None:
+            if serial_pool is not None:
+                serial_pool.mark_unfinished()  # Fork (M87 s2)
+            elif prompt_cache_state is not None:
                 prompt_cache_state.clear()
             return
         detokenizer.finalize()
@@ -2345,7 +2367,10 @@ def stream_generate(
                     retain_boundary,
                     prefill_len,
                 )
-                prompt_cache_state.clear()
+                if serial_pool is not None:
+                    serial_pool.mark_unfinished()  # Fork (M87 s2): best point below
+                else:
+                    prompt_cache_state.clear()
                 mx.clear_cache()
                 return
             if is_asymmetric_rendering and prompt_end_offset:
@@ -2384,34 +2409,32 @@ def stream_generate(
                         context_limit=retention_context_limit,
                         serial_admission=serial_apc and apc_coordinator is not None,
                     )
-                    if (
-                        # Fork (M87 s1): replay is a working-set allocation on
-                        # the leased slot, charged against the threshold with
-                        # its prefill chunk's workspace (C462).
-                        serial_pool is not None
-                        and not serial_pool.admit_working_set(
-                            apc_manager.memory_plan.serial_bytes(
-                                tracked_cache,
-                                prompt_end_offset[0],
-                                replay_end,
-                                len(canonical_ids),
-                                live=True,
-                            )
-                            + serial_pool.prefill_workspace(
-                                len(canonical_ids),
-                                replay_end,
-                                kwargs.get("prefill_step_size"),
-                            )
+                    if serial_pool is not None and not serial_pool.admit_replay(
+                        # Fork (M87 s2, scope 8): a refused replay leaves the
+                        # turn at its prompt end (scope 1).
+                        replay_end,
+                        write_limit,
+                        lambda: apc_manager.memory_plan.serial_bytes(
+                            tracked_cache,
+                            prompt_end_offset[0],
+                            replay_end,
+                            len(canonical_ids),
+                            live=True,
                         )
+                        + serial_pool.prefill_workspace(
+                            len(canonical_ids),
+                            replay_end,
+                            kwargs.get("prefill_step_size"),
+                        ),
                     ):
                         logger.info(
-                            "Prompt-end retention: dropping session; canonical "
-                            "replay does not fit the APC memory threshold."
+                            "Prompt-end retention: no canonical replay to %d "
+                            "(write limit %s); retiring at prompt end.",
+                            replay_end,
+                            write_limit,
                         )
-                        prompt_cache_state.clear()
-                        mx.clear_cache()
-                        return
-                    if write_limit is not None and replay_end > write_limit:
+                        canonical_ids = None
+                    elif write_limit is not None and replay_end > write_limit:
                         # A prompt-only live slot could resume the next turn
                         # from different recurrent state than a fresh worker.
                         # Independently stored exact checkpoints remain valid.
@@ -2425,28 +2448,43 @@ def stream_generate(
                         mx.clear_cache()
                         return
 
-                retired = _retire_asymmetric_session(
-                    prompt_cache_state,
-                    tracked_cache,
-                    full_input_ids_list,
-                    anchor_rotating=mid_prefill_rotating_capture,
-                    anchor_arrays=mid_prefill_arrays_capture,
-                    anchor_offset=mid_prefill_anchor_offset,
-                    prompt_end_rotating=prompt_end_rotating_capture,
-                    prompt_end_arrays=prompt_end_arrays_capture,
-                    prompt_end_offset=prompt_end_offset,
-                    canonical_ids=canonical_ids,
-                    canonical_prefill=lambda ids: _prefill_canonical_suffix(
+                def canonical_prefill(ids):
+                    _prefill_canonical_suffix(
                         model,
                         tracked_cache,
                         full_input_ids_list[:retain_boundary],
                         ids,
                         kwargs,
-                    ),
-                    boundary=retain_boundary,
-                    anchor_target=snapshot_at_offset,
-                    video_timing=video_timing,
-                )
+                    )
+
+                if serial_pool is not None:
+                    # Fork (M87 s2): the record is cut to its prompt end leaf
+                    # by leaf (nested recurrent state included) by its point.
+                    retired = serial_pool.retire_turn(
+                        tracked_cache,
+                        full_input_ids_list,
+                        retain_boundary,
+                        canonical_ids=canonical_ids,
+                        canonical_prefill=canonical_prefill,
+                        video_timing=video_timing,
+                    )
+                else:
+                    retired = _retire_asymmetric_session(
+                        prompt_cache_state,
+                        tracked_cache,
+                        full_input_ids_list,
+                        anchor_rotating=mid_prefill_rotating_capture,
+                        anchor_arrays=mid_prefill_arrays_capture,
+                        anchor_offset=mid_prefill_anchor_offset,
+                        prompt_end_rotating=prompt_end_rotating_capture,
+                        prompt_end_arrays=prompt_end_arrays_capture,
+                        prompt_end_offset=prompt_end_offset,
+                        canonical_ids=canonical_ids,
+                        canonical_prefill=canonical_prefill,
+                        boundary=retain_boundary,
+                        anchor_target=snapshot_at_offset,
+                        video_timing=video_timing,
+                    )
                 if retired is None:
                     logger.warning("Prompt-end retention: session dropped (see above).")
                 else:
@@ -2538,6 +2576,8 @@ def stream_generate(
                     prompt_cache_state.update(
                         all_ids[:consumed], tracked_cache, video_timing=video_timing
                     )
+                elif serial_pool is not None:
+                    serial_pool.mark_unfinished()  # Fork (M87 s2)
                 else:
                     prompt_cache_state.clear()
 
@@ -2549,7 +2589,11 @@ def stream_generate(
             retained = prompt_cache_state.token_ids or []
             consumed = _apc.serial_cache_boundary(prompt_cache_state.cache or [])
             if len(retained) != consumed:
-                prompt_cache_state.clear()
+                if serial_pool is not None:
+                    # Fork (M87 s2): the record ends at its latest prompt end.
+                    serial_pool.mark_unfinished()
+                else:
+                    prompt_cache_state.clear()
                 retained, consumed = [], 0
             # An advancing canonical history can make a reusable anchor even
             # when the warm suffix was too short for an intermediate capture.
