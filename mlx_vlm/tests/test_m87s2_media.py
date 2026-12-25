@@ -601,8 +601,10 @@ class _Processor:
                 continue
             _, seed, count, _ = LINKS[next(clips)]
             ids += [sound] * count
+            # 8 channels of 4 buckets (the tiny model's table): an id past the
+            # table is no error in MLX, it reads whatever memory follows.
             frames.append(
-                mx.random.randint(0, 8, (1, count, 8), key=mx.random.key(seed))
+                mx.random.randint(0, 4, (1, count, 8), key=mx.random.key(seed))
             )
         out = {"input_ids": mx.array([ids]), "attention_mask": mx.ones((1, len(ids)))}
         if frames:
