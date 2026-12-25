@@ -481,6 +481,47 @@ def test_superseded_records_are_dropped_first():
     assert old[0] not in pool.records and _chat(pool, "A") in pool.records
 
 
+def _three_chats_and_a_branch():
+    """X is edited last, with room to keep its old version: the branch is the
+    most recently used idle record but X itself."""
+    pool = _pool(max_hot=4)
+    for i, chat in enumerate("ABX"):
+        prompt = _user(40, 200 * (i + 1)) + _user(10, 5)
+        _turn(pool, prompt, chat=chat, points={30: "anchor"})
+    x = _chat(pool, "X")
+    _turn(pool, list(x.tokens[:30]) + _user(20, 900), chat="X", points={})
+    (branch,) = [r for r in pool.records if r.branch]
+    assert _losses(pool) == [] and len(pool.records) == 4
+    return pool, branch
+
+
+def test_a_kept_old_branch_goes_before_any_chat():
+    """Scope 4 (d), v0.8: what an edit left behind never costs a chat its place."""
+    pool, branch = _three_chats_and_a_branch()
+    chats = [_chat(pool, c) for c in "ABX"]
+    assert branch.last_used > chats[0].last_used  # newer than the oldest chat
+    for r in chats:
+        assert pool._compacted(r, release=True)
+    need = pool.limit_bytes - pool.resident() + branch.nbytes()
+    assert pool.make_room(need)
+    assert branch not in pool.records and all(r in pool.records for r in chats)
+
+    # Compaction still comes first: with enough of it the branch stays.
+    pool, branch = _three_chats_and_a_branch()
+    assert pool.make_room(pool.limit_bytes - pool.resident() + 1)
+    assert branch in pool.records and _losses(pool) == []
+
+
+def test_a_slot_is_made_from_a_newer_old_branch_before_the_chat_is_dropped():
+    pool, branch = _three_chats_and_a_branch()
+    a = _chat(pool, "A")
+    assert a.hot and branch.last_used > a.last_used
+    _, stage, _ = pool._compact_plan(a)
+    pool.limit_bytes = pool.resident() + stage - 1  # the staging just does not fit
+    pool.evict_for_count(keep=2)
+    assert branch not in pool.records and a in pool.records and not a.hot
+
+
 @pytest.mark.parametrize("fails", ["move", "copy"])
 @pytest.mark.parametrize("layer", [0, 1, 2])
 def test_a_failed_conversion_at_any_layer(fails, layer):

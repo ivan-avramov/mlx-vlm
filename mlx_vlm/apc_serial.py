@@ -2231,14 +2231,17 @@ class SerialSlotPool:
         )
 
     def _drop_order(self, protect=(), older_than=None) -> List[ChatRecord]:
-        """(d): whole records, chats and roots alike, least recently used
-        first, hot or compact; the requesting chat's own old record last."""
+        """(d): whole records, least recently used first, hot or compact: old
+        branches kept after an edit first, however recent, then chats and
+        roots alike; the requesting chat's own old record last."""
         order = [
             r
             for r in self.idle_records(protect)
-            if older_than is None or r.last_used < older_than
+            if older_than is None or r.branch or r.last_used < older_than
         ]
-        return sorted(order, key=lambda r: (self._own_old(r), r.last_used))
+        return sorted(
+            order, key=lambda r: (self._own_old(r), not r.branch, r.last_used)
+        )
 
     def _room_feasible(self, charge, protect, older_than, drops) -> bool:
         need = self.resident() + self.pending() + max(0, int(charge))
@@ -2268,11 +2271,11 @@ class SerialSlotPool:
 
         (a) release the allocator cache; (b) drop superseded records, least
         recently used first; (c) compact idle hot chats, least recently used
-        first, where that saves memory; (d) drop whole records, least
-        recently used first (``_drop_order``).  The running request's record
+        first, where that saves memory; (d) drop whole records, old branches
+        first, then least recently used first (``_drop_order``).  The running request's record
         and restore source and ``protect`` are never touched; rewind points
-        are never dropped alone.  ``older_than``: (d) drops only records last
-        used before it.  ``drops=False``: no record is dropped (room "without
+        are never dropped alone.  ``older_than``: (d) drops only old
+        branches and records last used before it.  ``drops=False``: no record is dropped (room "without
         dropping another chat").  Nothing is changed when even all of that
         could not make the charge fit; a cancel stops between committed steps.
         """
@@ -2309,7 +2312,7 @@ class SerialSlotPool:
 
         Scope 4: the least recently used idle hot chat is compacted; room for
         the compaction is made in the drop order, but never at the cost of a
-        record used more recently than that chat -- then the chat is dropped
+        chat used more recently than that chat -- then the chat is dropped
         itself (``evicted``).
         """
         keep = self.max_hot - 1 if keep is None else keep
