@@ -1283,6 +1283,10 @@ class TestServerGenerationLogging:
                 ("_process_serial_request", "_request_log_id"): 1,
                 # Fork (M87 s1): the zero-budget serial reply names its request in its memory report.
                 ("_serial_zero_budget_report", "_request_log_id"): 1,
+                # Fork (M87 s2): work outside the pool and a serial turn that waits
+                # for room are charged under the request's name.
+                ("_admit_outside_pool", "_request_log_id"): 1,
+                ("_serial_turn", "_request_log_id"): 1,
             }
         )
         actual = sites(Path(_generation_path()).read_text())

@@ -151,8 +151,8 @@ def test_the_pinned_model_is_not_vacuous(monkeypatch):
     assert crossed, "a charge a floor short is never noticed by the pinned model"
 
 
-def _pinned_ledger(frac=1.0, limit=1 << 40):
-    host = _Host(pytest.MonkeyPatch())
+def _pinned_ledger(monkeypatch, frac=1.0, limit=1 << 40):
+    host = _Host(monkeypatch)
     host.pool.pinned_floor_bytes = int(frac * host.row)
     ledger = admission.WorkerAdmission(host.pool, NS(config=None))
     host.pool.limit_bytes = limit
@@ -161,11 +161,13 @@ def _pinned_ledger(frac=1.0, limit=1 << 40):
     return host, ledger
 
 
-def test_pinned_charges_are_conserved_as_a_group_shrinks_and_takes_new_rows():
+def test_pinned_charges_are_conserved_as_a_group_shrinks_and_takes_new_rows(
+    monkeypatch,
+):
     """[I] A group that loses rows and takes new ones keeps what its size
     needs, the sum of the charges in force equals what was admitted, none is
     negative, and a lone row costs one pinned floor."""
-    host, ledger = _pinned_ledger(1.0)
+    host, ledger = _pinned_ledger(monkeypatch, 1.0)
     P = host.row
     info = {}
     active = {}
@@ -203,10 +205,10 @@ def test_pinned_charges_are_conserved_as_a_group_shrinks_and_takes_new_rows():
     del second, third, fourth
 
 
-def test_a_third_row_that_fits_alone_waits_and_is_then_served_not_refused():
+def test_a_third_row_that_fits_alone_waits_and_is_then_served_not_refused(monkeypatch):
     """[I] With rows running, a request that cannot join but fits alone gets
     ``wait`` (never ``refuse``); once the rows have ended it is admitted."""
-    host, ledger = _pinned_ledger(1.0)
+    host, ledger = _pinned_ledger(monkeypatch, 1.0)
     P = host.row
     host.pool.limit_bytes = host.base + 5 * P  # two rows (4P) fit, a third not
     active = {}
@@ -231,10 +233,10 @@ def test_a_third_row_that_fits_alone_waits_and_is_then_served_not_refused():
     assert ledger.decide(alone, None) == "admit"
 
 
-def test_a_layout_without_a_pinned_part_is_charged_as_before():
+def test_a_layout_without_a_pinned_part_is_charged_as_before(monkeypatch):
     """[I] ``pinned_floor_bytes == 0``: no charge carries a pinned part and a
     join raises its peers as in round 2."""
-    host, ledger = _pinned_ledger(0.0)
+    host, ledger = _pinned_ledger(monkeypatch, 0.0)
     first = ledger.charge_for(prompt_tokens=8, max_tokens=8, key="k")
     assert first.pinned == 0 and first.nbytes <= host.row + host.row // 4
     assert ledger.decide(first, None) == "admit"
