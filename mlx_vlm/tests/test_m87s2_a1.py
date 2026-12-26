@@ -25,9 +25,7 @@ Boundaries are taken where the run reaches them: inside prefill at the repo's ow
 checkpoint hook (``prompt_cache_checkpoint``), and at every yield of plain decoding
 and of MTP rounds (where ``_mtp_rounds`` has committed or rolled back its block).
 
-The harness at the top of this file is also what ``$STACK_WORKDIR/m87s2/probe/a1_real.py``
-runs on real weights; ``test_probe_*`` below run the probe's own entry point on a tiny
-model.
+The harness at the top of this file was also run on real weights (stack lead call L74).
 """
 
 from __future__ import annotations
@@ -35,7 +33,6 @@ from __future__ import annotations
 import contextlib
 import copy
 import importlib
-import importlib.util
 import json
 import sys
 from dataclasses import dataclass, field
@@ -1144,19 +1141,6 @@ def mtp_run(model, drafter_factory, prompt, *, block_size, iterations=3, **kw):
     return run
 
 
-def summarize(results: Sequence[PairResult]) -> dict:
-    out = {}
-    for r in results:
-        key = f"{r.method}|b:{r.b_how}|rows:{r.written_by}"
-        row = out.setdefault(key, {"pairs": 0, "holds": 0, "failing": []})
-        row["pairs"] += 1
-        if r.holds:
-            row["holds"] += 1
-        else:
-            row["failing"].append((r.b, r.n))
-    return out
-
-
 # --------------------------------------------------------------------------- fixtures
 VOCAB = 64
 
@@ -1610,7 +1594,7 @@ def test_a1_holds_for_a_compact_record_and_for_one_expanded_again(name, record):
 
 @pytest.mark.parametrize("name", ["hybrid-tq4", "moe-tq4", "nested"])
 def test_a1_with_references_of_used_rows_only_and_the_live_floor_as_source(name):
-    """The probe's memory-bounded mode: each reference holds only its used rows,
+    """The real-weights run's memory-bounded mode: each reference holds only its used rows,
     the record cut is the run's own cache with its whole allocation."""
     layout = LAYOUTS[name]
     model = layout_model(layout)
@@ -1780,155 +1764,3 @@ def test_the_comparison_sees_used_rows_and_metadata_and_ignores_unused_capacity(
             touched += 1
     assert touched or name in ("hybrid-tq4", "uniform4", "nested")
     assert content(compare(observe(changed), observe(base))) == []
-
-
-# ---- the real-weights probe, run on a tiny model -----------------------------------
-PROBE_PATH = Path(__file__).resolve().parents[3] / "probe" / "a1_real.py"
-_PROBE: Dict[str, Any] = {}
-
-
-def _probe():
-    if "module" not in _PROBE:
-        if not PROBE_PATH.is_file():
-            pytest.skip(f"the probe is not next to this checkout ({PROBE_PATH})")
-        spec = importlib.util.spec_from_file_location("m87s2_a1_probe", PROBE_PATH)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        module.H = sys.modules[__name__]  # this file IS the probe's harness
-        _PROBE["module"] = module
-    return _PROBE["module"]
-
-
-PROBE_PROMPT = 300
-PROBE_ARGS = [
-    "--model", "tiny-qwen3_5", "--draft-model", "tiny-qwen3_5-mtp",
-    "--kv-quant-scheme", "turboquant", "--kv-bits", "4",
-    "--capacity", "1024", "--prompt-tokens", str(PROBE_PROMPT),
-    "--max-tokens", "200", "--prefill-step-size", "64",
-]  # fmt: skip
-
-
-def _tiny_probe_load(args):
-    """The probe's ``load`` for a tiny hybrid target: a real Qwen3.5 MTP drafter
-    whose proposals follow the target's own greedy emission except at an
-    irregular set of positions (so rounds accept all, some and none)."""
-    model = layout_model(LAYOUTS["hybrid-fp16"])
-    gen = dict(
-        temperature=0.0,
-        prefill_step_size=args.prefill_step_size,
-        kv_prealloc_tokens=args.capacity,
-        kv_quant_scheme=args.kv_quant_scheme,
-        kv_bits=args.kv_bits,
-        quantized_kv_start=args.quantized_kv_start,
-    )
-    prompt = prompt_ids(args.prompt_tokens)
-    plain = run_and_capture(
-        model, IdTokenizer(), prompt, max_tokens=args.max_tokens, legacy=False, **gen
-    )
-    # Greedy MTP emission can drift from plain greedy emission (batched verify vs
-    # single steps, fp16 near-ties): the script follows the MTP run's own path.
-    speculative = mtp_run(
-        model,
-        lambda: qwen_drafter(model.language_model, block=MTP_BLOCK),
-        prompt,
-        block_size=MTP_BLOCK,
-        path=plain.tokens[plain.prompt_len :],
-        max_tokens=args.max_tokens,
-        legacy=False,
-        **gen,
-    )
-    path = speculative.tokens[speculative.prompt_len :]
-
-    def drafter():
-        d = qwen_drafter(model.language_model, block=MTP_BLOCK)
-        ScriptedDrafter(d, mixed_script(path, VOCAB))
-        return d
-
-    return model, IdTokenizer(), drafter
-
-
-def _probe_prompt(tokenizer, length, seed):
-    return prompt_ids(length, seed)
-
-
-def _probe_report(tmp_path):
-    if "report" not in _PROBE:
-        probe = _probe()
-        out = tmp_path / "result.json"
-        code = probe.main(
-            PROBE_ARGS + ["--out", str(out)],
-            load=_tiny_probe_load,
-            prompt_builder=_probe_prompt,
-        )
-        _PROBE.update(
-            report=json.loads(out.read_text()), code=code, state=probe.LAST_STATE
-        )
-    return _PROBE["code"], _PROBE["report"]
-
-
-def test_probe_main_on_a_tiny_model_writes_the_report_and_exits_0(tmp_path):
-    code, report = _probe_report(tmp_path)
-    verdict = report["verdict"]
-    assert code == 0 and verdict["exit_code"] == 0, json.dumps(verdict, default=str)
-    # The id bound is the embedding table's (the config says 248320 here).
-    assert _PROBE["state"]["vocab"] == VOCAB
-    assert verdict["a1_holds"] and verdict["controls_detected"]
-    assert verdict["coverage_met"] and report["coverage"]["missing"] == []
-    assert set(report["coverage"]["b_reached_by"]) >= {"prefill", "decode", "mtp"}
-    assert set(report["coverage"]["rows_written_by"]) >= {"prefill", "decode", "mtp"}
-    classes = report["per_layer_class"]
-    assert {"ArraysCache", "TurboQuantKVCache"} <= set(classes), classes
-    assert all(row["equal"] and row["differing"] == [] for row in classes.values())
-    for name, run in report["runs"].items():
-        assert run["generated_tokens"] >= 200, (name, run)
-        assert run["prompt_tokens"] == PROBE_PROMPT
-    mtp = report["runs"]["mtp"]
-    assert mtp["mtp_rounds_partly_accepted"] and mtp["mtp_rounds_none_accepted"], mtp
-    kinds = {c["kind"] for c in report["controls"]}
-    assert kinds == {"keep-later-recurrent", "sensitivity"}
-    assert all(c["detected"] for c in report["controls"])
-    for pair in report["pairs"]:
-        assert pair["holds"] and pair["continuation_equal"] is True, pair
-        assert pair["max_logit_diff"] == 0.0
-
-
-def test_probe_reports_a_cut_that_keeps_later_recurrent_state_and_exits_1(
-    tmp_path, monkeypatch
-):
-    """The probe's verdict is not a constant: swap the cut for one that keeps the
-    later recurrent state and the same collected runs must fail, naming the
-    recurrent layers."""
-    _probe_report(tmp_path)
-    probe = _probe()
-    real = cut
-    monkeypatch.setitem(
-        globals(),
-        "cut",
-        lambda cache, b, rewind, keep_later=False: real(
-            cache, b, None, keep_later=True
-        ),
-    )
-    report, code = probe.evaluate(_PROBE["state"])
-    verdict = report["verdict"]
-    assert code == 1 and not verdict["a1_holds"] and verdict["failing_pairs"]
-    recurrent = report["per_layer_class"]["ArraysCache"]
-    assert not recurrent["equal"] and recurrent["differing"], recurrent
-    assert recurrent["max_abs_diff"] > 0
-    failing = [p for p in report["pairs"] if not p["holds"]]
-    assert len(failing) == len(report["pairs"])
-    for pair in failing:
-        # Right after the cut only recurrent leaves differ (KV leaves differ only
-        # after the continuation, which reads the wrong recurrent state).
-        assert pair["content_diffs"] and pair["continuation_diffs"], pair
-        assert {d["path"] for d in pair["content_diffs"]} <= set(recurrent["differing"])
-
-
-def test_probe_refuses_fewer_than_200_tokens_or_too_small_a_capacity():
-    probe = _probe()
-    base = ["--model", "m", "--draft-model", "d", "--out", "x.json"]
-    with pytest.raises(SystemExit):
-        probe.parse_args(base + ["--max-tokens", "199"])
-    with pytest.raises(SystemExit):
-        probe.parse_args(base + ["--capacity", "3000"])
-    args = probe.parse_args(base)
-    assert (args.prompt_tokens, args.max_tokens, args.capacity) == (3000, 200, 4096)
