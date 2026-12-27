@@ -86,12 +86,22 @@ def _trace(released, digests):
 
 
 @_gpu
+def _raised(drv, record):
+    """``record`` with the first change's peak one byte past its bound."""
+    record = copy.deepcopy(record)
+    w = record["windows"][0]
+    w["peak_change"] += drv.window_bound(record, w) + 1 - drv.phase_above(w, "change")
+    return record
+
+
 def test_the_success_trace(device):
     """Two joins and two leaves, the last joiner leaving first: the driver's
     verdict (A2) holds: in the change and in the step phase of every window
     the memory beside the group stays within one layer of the group's rows
-    plus one row plus 64 MiB while the released join and leave break it (the
-    known positive), and the raw peak stays within the charge in force.
+    plus one row plus 64 MiB, and the raw peak stays within the charge in
+    force.  How far the released join and leave go past that bound depends on
+    how fast the GPU frees (measured on the real weights, L86), so here a
+    window raised past it is the known positive, for either side.
     After every change each row's state and next token equal the released
     commit's, and every KV layer, the fp16 last one included, holds rows x
     exactly the floor, where the released engine's did not."""
@@ -102,8 +112,9 @@ def test_the_success_trace(device):
     }
     drv = tiny.driver()
     base, repair = runs[True, False], runs[False, False]
-    ok, lines = drv.compare(base, repair)
+    ok, lines = drv.compare(_raised(drv, base), repair)
     assert ok, "\n".join(lines)
+    assert not drv.compare(_raised(drv, base), _raised(drv, repair))[0]
 
     for run in runs.values():
         assert [w["kinds"] for w in run["windows"]] == [
