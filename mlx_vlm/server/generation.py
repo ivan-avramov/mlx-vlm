@@ -5105,20 +5105,20 @@ class ResponseGenerator:
                 info["gen_kwargs"] = None
         if not phased:
             self._publish(responses, active, batch_gen)
-        if not responses:
-            # Prefill chunk produced no decode tokens yet. Emit one KeepAlive
-            # per active rqueue so the cached-path iterator's queue-get timer
-            # treats this as 'slow but progressing' rather than a daemon hang.
-            # One heartbeat per step (not a flood); a real response counts as
-            # activity on its own so we skip the ping when responses exist.
-            for info in active.values():
-                rqueue = info.get("rqueue")
-                if rqueue is not None and not isinstance(rqueue, InferenceSession):
-                    try:
-                        rqueue.put(KeepAlive())
-                    except Exception:
-                        pass
-            return
+        # A row that got no token in this step is in its prefill. Emit one KeepAlive
+        # to its rqueue so the iterator's queue-get timer treats this as 'slow but
+        # progressing' rather than a daemon hang, also beside rows that decode
+        # (Fork, M87 s3, C508). One heartbeat per step (not a flood); a real
+        # response counts as activity on its own, so its row gets no ping.
+        served = {response.uid for response in responses}
+        for uid, info in active.items():
+            rqueue = info.get("rqueue")
+            if uid in served or rqueue is None or isinstance(rqueue, InferenceSession):
+                continue
+            try:
+                rqueue.put(KeepAlive())
+            except Exception:
+                pass
 
     @staticmethod
     def _end_request(engine, active, uid, error):

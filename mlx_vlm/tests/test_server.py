@@ -12049,6 +12049,32 @@ class TestStepEmitsHeartbeatDuringPrefill:
         assert item.token == 42
         assert q.empty()
 
+    @pytest.mark.parametrize("phased", [True, False])
+    def test_a_prompt_read_beside_a_running_request_gets_a_heartbeat(self, phased):
+        """M87 stage 3 (C508): a long prompt is read while a peer of its batch
+        gets a token in every step.  It is alive too: without a heartbeat its
+        client was dropped after 600 s of silence."""
+        from queue import Queue
+
+        streamer = SimpleNamespace(advance=lambda tok, fr: "x", finalize=lambda: "")
+        running, reading = Queue(), Queue()
+        active = {
+            7: {"rqueue": running, "streamer": streamer},
+            8: {"rqueue": reading},
+        }
+        resp = SimpleNamespace(uid=7, token=42, finish_reason=None, token_logprob=-0.5)
+        engine = self._fake_batch_gen([resp])
+        if phased:
+            engine = SimpleNamespace(
+                decode_step=lambda: [resp], prefill_step=lambda: []
+            )
+        self._make_response_generator()._step(engine, active)
+
+        assert isinstance(running.get_nowait(), server.StreamingToken)
+        assert running.empty()  # its token is its sign of life
+        assert isinstance(reading.get_nowait(), server.KeepAlive)
+        assert reading.empty()
+
     def test_no_active_uids_emits_nothing(self):
         # Defensive: no active uids means no rqueues to ping. Must not
         # crash on the empty-dict iteration.
