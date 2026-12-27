@@ -738,6 +738,41 @@ def pinned_floor_bytes_from_cache(
     )
 
 
+def layer_floor_bytes_from_cache(
+    prompt_cache: Any, token_count: int, capacity: int
+) -> tuple:
+    """(the largest one layer's floor, a top-level cache entry with its nested
+    members; per token, the most elements of keys and values one TurboQuant
+    layer holds as a joined decode step dequantises them, ``kv_heads *
+    (key_dim + value_dim)``) of a layout whose batch engine joins and leaves
+    one layer at a time (M87 stage 3: any layout with a TurboQuant layer; its
+    other layers, the unquantized last layer and recurrent state, hold at most
+    their floor per row there too); (0, 0) for any other layout."""
+    from .turboquant import BatchTurboQuantKVCache, TurboQuantKVCache, _map_state
+
+    elements = 0
+    for _, leaf in cache_leaves(prompt_cache):
+        if isinstance(leaf, (TurboQuantKVCache, BatchTurboQuantKVCache)):
+            shapes = []
+            _map_state(leaf.keys, lambda a, ndim: shapes.append(a.shape) or a)
+            heads = int(shapes[0][1])  # every leaf is (rows, kv_heads, tokens, ...)
+            dims = int(leaf.key_codec.dim) + int(leaf.value_codec.dim)
+            elements = max(elements, heads * dims)
+    if not elements:
+        return 0, 0
+    layer = max(
+        floor_bytes_from_cache([entry], token_count, capacity) for entry in prompt_cache
+    )
+    return layer, elements
+
+
+def measure_layer_floor_bytes(model: Any, capacity: int, **cache_options) -> tuple:
+    """``layer_floor_bytes_from_cache`` of the served layout (M87 stage 3)."""
+    return measure_floor_bytes(
+        model, capacity, _size=layer_floor_bytes_from_cache, **cache_options
+    )
+
+
 def measure_pinned_floor_bytes(model: Any, capacity: int, **cache_options) -> int:
     """``pinned_floor_bytes_from_cache`` of the served layout, from the same
     one-token probe as ``measure_floor_bytes``."""
@@ -1851,6 +1886,11 @@ class SerialSlotPool:
         #: The part of ``floor_bytes`` on layers whose batch cache keeps the
         #: full floor for every row (``pinned_floor_bytes``, stage 2 scope 7).
         self.pinned_floor_bytes = int(pinned_floor_bytes or 0)
+        #: Where the batch engine joins and leaves layer by layer and the floor
+        #: is the whole context (M87 stage 3; 0: not): the largest one layer's
+        #: floor, and the elements per token a joined decode step dequantises
+        #: per TurboQuant layer (``layer_floor_bytes_from_cache``).
+        self.layer_floor_bytes = self.decode_kv_elements = 0
         # The MTP drafter's own cache bound (None: no MTP drafter served).
         self.drafter = drafter
         self.max_hot = parse_max_hot(max_hot)

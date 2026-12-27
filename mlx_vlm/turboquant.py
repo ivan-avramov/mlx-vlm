@@ -4404,6 +4404,26 @@ def _concat_state_batch(s1, s2):
     return _map_state_pair(s1, s2, lambda a1, a2, ndim: mx.concatenate([a1, a2]))
 
 
+def _allocate_state_rows(state, rows: int, length: int):
+    """Zeros shaped like ``state`` with ``rows`` rows and ``length`` tokens."""
+    # Fork (M87 s3): a join or leave on a floor writes into exact storage.
+    return _map_state(
+        state,
+        lambda a, ndim: mx.zeros((rows, a.shape[1], length, *a.shape[3:]), a.dtype),
+    )
+
+
+def _write_state_rows(dst, src, row: int, start: int):
+    """Write ``src`` into ``dst`` from batch row ``row`` and token ``start``."""
+
+    # Fork (M87 s3): the rows of one side of a join, or a leave's survivors.
+    def write(a, b, ndim):
+        a[row : row + b.shape[0], :, start : start + b.shape[2]] = b
+        return a
+
+    return _map_state_pair(dst, src, write)
+
+
 def _reserve_state_capacity(state, used: int, needed: int, step: int, *, exact=False):
     if state is None:
         return None
@@ -7151,6 +7171,9 @@ class BatchTurboQuantKVCache(_TurboQuantAttentionMixin, _BaseCache):
 
     # Fork: preallocation and shared attention opt-in flags. Retain only the
     # live upstream zero_row_tail definition; its earlier copy is shadowed.
+    # Fork (M87 s3): with a floor, a join or a leave writes each row once into
+    # exactly the floor (``_extend_into_floor``, ``_filter_into_floor``), and a
+    # side with rows but no storage is refused (``check_extend``).
     memory_profile = _turboquant_memory_profile
     cache_step = 256
 
@@ -7271,6 +7294,8 @@ class BatchTurboQuantKVCache(_TurboQuantAttentionMixin, _BaseCache):
     # ------------------------------------------------------------------
 
     def filter(self, batch_indices: mx.array):
+        if self._filter_into_floor(batch_indices):  # Fork (M87 s3)
+            return
         capacity = _state_length(self.keys) if self.prealloc_tokens else 0
         if self.keys is not None:
             self.keys = _filter_state(self.keys, batch_indices)
@@ -7298,7 +7323,11 @@ class BatchTurboQuantKVCache(_TurboQuantAttentionMixin, _BaseCache):
         self._refresh_fused_attention_eligibility()
 
     def extend(self, other: "BatchTurboQuantKVCache"):
+        self.check_extend(other)  # Fork (M87 s3)
         self.prealloc_tokens = max(self.prealloc_tokens, other.prealloc_tokens)
+        if self.prealloc_tokens and (self.keys is not None or other.keys is not None):
+            self._extend_into_floor(other)  # Fork (M87 s3)
+            return
         if self.keys is None and other.keys is None:
             self.left_padding = mx.concatenate([self.left_padding, other.left_padding])
             self.offset = mx.concatenate([self.offset, other.offset])
@@ -7358,6 +7387,84 @@ class BatchTurboQuantKVCache(_TurboQuantAttentionMixin, _BaseCache):
         self._idx = max_idx
         self._reserve_capacity()
         self._refresh_fused_attention_eligibility()
+
+    # Fork (M87 s3): fork-only helpers of a join or a leave on a floor.
+    def check_extend(self, other) -> None:
+        """Refuse, before anything changes, a join in which one side holds
+        rows but no storage beside a side that holds storage (the rows would
+        be read as padding)."""
+        if not isinstance(other, BatchTurboQuantKVCache):
+            return
+        if (self.keys is None) == (other.keys is None):
+            return
+        bare = self if self.keys is None else other
+        if bare.batch_size:
+            raise ValueError(
+                "a TurboQuant batch cache with rows but no storage cannot be joined"
+            )
+
+    def _extend_into_floor(self, other: "BatchTurboQuantKVCache") -> None:
+        """``extend`` with a floor: each side's used part is written once into
+        storage of exactly ``max(floor, positions)`` (the padding, offsets and
+        rows are upstream's; the old geometric reserve could give 1.25
+        floors).  Lazy like ``extend``; the engine evaluates it per layer."""
+        max_idx = max(self._idx, other._idx)
+        rows = self.batch_size + other.batch_size
+        capacity = max(max_idx, self.prealloc_tokens)
+        ref = self if self.keys is not None else other
+        keys = _allocate_state_rows(ref.keys, rows, capacity)
+        values = _allocate_state_rows(ref.values, rows, capacity)
+        row, paddings = 0, []
+        for side in (self, other):
+            left = max_idx - side._idx
+            if side.keys is not None:
+                used = _slice_state(side.keys, side._idx)
+                keys = _write_state_rows(keys, used, row, left)
+                used = _slice_state(side.values, side._idx)
+                values = _write_state_rows(values, used, row, left)
+            else:  # no rows (``check_extend``)
+                left = max_idx
+            paddings.append(side.left_padding + left)
+            row += side.batch_size
+        self.keys, self.values = keys, values
+        self.offset = mx.concatenate([self.offset, other.offset])
+        self.left_padding = mx.concatenate(paddings)
+        self._idx = max_idx
+        self._refresh_fused_attention_eligibility()
+
+    def _filter_into_floor(self, batch_indices: mx.array) -> bool:
+        """``filter`` with a floor while the survivors' positions fit in it:
+        exactly the floor is kept, the survivors' used part trimmed of their
+        common left padding as upstream does.  Without a trim and in the
+        floor already, the gather is the only copy; otherwise each survivor's
+        used part is written, one row at a time, into a new floor.  False
+        (``filter`` goes on as before): no floor, no storage, no rows kept,
+        or the positions left are past the floor (the group grew by decoding)."""
+        if not self.prealloc_tokens or self.keys is None or batch_indices.size == 0:
+            return False
+        left_padding = self.left_padding[batch_indices]
+        trim = max(0, min(left_padding.min().item(), self._idx))
+        used = self._idx - trim
+        if used > self.prealloc_tokens:
+            return False
+        rows = batch_indices.tolist()
+        for name in ("keys", "values"):
+            state = getattr(self, name)
+            if trim == 0 and _state_length(state) == self.prealloc_tokens:
+                state = _filter_state(state, batch_indices)
+            else:
+                floor = _allocate_state_rows(state, len(rows), self.prealloc_tokens)
+                for j, k in enumerate(rows):
+                    part = slice(trim, trim + used)
+                    row = _map_state(state, lambda a, n, k=k: a[k : k + 1, :, part])
+                    floor = _write_state_rows(floor, row, j, 0)
+                state = floor
+            setattr(self, name, state)
+        self.offset = self.offset[batch_indices]
+        self.left_padding = left_padding - trim
+        self._idx = used
+        self._refresh_fused_attention_eligibility()
+        return True
 
     # ------------------------------------------------------------------
     # Dequantize (for attention fallback)

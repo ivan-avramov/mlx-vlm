@@ -6,6 +6,7 @@ import os
 import secrets  # Fork: independent default seed for each sampled serial request.
 import sys  # Fork: M34 startup evidence must reach worker stderr.
 import time
+import traceback  # Fork (M87 s3): a dropped batch's error frames are cleared.
 from collections import deque
 from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar  # Fork (C461): render for the budget scans
@@ -559,6 +560,7 @@ def get_log_progress_interval():
 # dropping request seeds (C26). One definition, imported here, keeps the two
 # serving paths distributionally identical by construction. The names stay
 # bound in this module for existing importers and the dropped-upstream guard.
+from ..generate.ar import _effective_prefill_draft  # Fork (M87 s3)
 from ..generate.ar import (  # noqa: E402  Fork (C26): see de-duplication note above
     _is_backend_error,
     _position_keys,
@@ -2297,9 +2299,21 @@ class ResponseGenerator:
         # Fork (M87 s2, scope 7): the floor's part on layers whose batch cache
         # keeps every row's full floor, read from the same layout (only a
         # quantized KV layout can hold one).
-        pinned = 0
+        pinned, layer = 0, (0, 0)
         if any(kv_options.get(k) for k in ("kv_bits", "kv_key_bits", "kv_value_bits")):
             pinned = _apc_serial.measure_pinned_floor_bytes(
+                self.model, capacity, **kv_options
+            )
+        # Fork (M87 s3): a join or a leave copies one layer at a time wherever a
+        # batch decodes plainly: no drafter, MTP (never batched) or suffix (kept
+        # off the batch engine).  A speculative batch keeps stage 2's charge,
+        # and so does a floor short of the context (a row could outgrow it).
+        kind = getattr(self, "draft_kind", None)
+        batch_draft = None if kind == "suffix" else getattr(self, "draft_model", None)
+        whole = int(get_kv_prealloc_tokens() or 0) >= capacity
+        plain = _effective_prefill_draft(batch_draft, kind)[0] is None
+        if pinned and whole and plain:
+            layer = _apc_serial.measure_layer_floor_bytes(
                 self.model, capacity, **kv_options
             )
         # Scope 5 (C462): each step's workspace bound, from the model config,
@@ -2348,6 +2362,8 @@ class ResponseGenerator:
             drafter=drafter,
             pinned_floor_bytes=pinned,
         )
+        # Fork (M87 s3): read by WorkerAdmission (``_layered_charge``).
+        pool.layer_floor_bytes, pool.decode_kv_elements = layer
         try:
             pool.check_feasible()
         except _apc_serial.APCSerialFeasibilityError:
@@ -3966,6 +3982,8 @@ class ResponseGenerator:
         for charge in admission.charges:
             held = charge.owner
             started = (charge.info or {}).get("decode_started_at") is not None
+            if started:  # Fork (M87 s3): the prompt part is given back
+                admission.first_token(charge)
             if held is not None and started and held.windows.current_kind == "prefill":
                 held.windows.begin("decode")
         for session, held in list(admission.paused.items()):
@@ -4220,6 +4238,13 @@ class ResponseGenerator:
                     suspended[session] = (key, checkpoint, uid, info)
                     del active[uid]
                 except Exception as error:
+                    if decisions is None and getattr(engine, "broken", None):
+                        # Fork (M87 s3, A 5): the leave failed part way; the whole
+                        # batch ends now and nothing reads it again (nor this
+                        # frame, which the error's traceback keeps).
+                        self._fail_group(groups, key, error, drop=True)
+                        engine = None
+                        break
                     session.dispose(str(error))
                     session.distributed_state = "disposed"
                     try:
@@ -4494,6 +4519,9 @@ class ResponseGenerator:
         engine, active = groups[key]
         logger.error("Error in generation batch", exc_info=error)
         _notify_queues((info["rqueue"] for info in active.values()), error, None)
+        # Fork (M87 s3, A 5): a batch a join or leave left half changed is
+        # never filtered or evaluated again.
+        drop = drop or bool(getattr(engine, "broken", None))
         if not drop:
             try:
                 for uid in list(active):
@@ -4507,6 +4535,9 @@ class ResponseGenerator:
         if drop:
             _close_batch(engine)
             groups[key] = (None, active)
+            # Fork (M87 s3): the clients keep the error; its finished frames
+            # must not keep the dropped engine's arrays.
+            traceback.clear_frames(error.__traceback__)
             mx.clear_cache()
         active.clear()
 
@@ -5057,7 +5088,8 @@ class ResponseGenerator:
             else:
                 prompt_responses, responses = batch_gen.next(**(gen_kwargs or {}))
         except _apc.APCAdmissionError as error:
-            if error.uid not in active:
+            # Fork (M87 s3, A 5): a half-changed batch fails as a whole.
+            if error.uid not in active or getattr(batch_gen, "broken", None):
                 raise
             self._end_request(batch_gen, active, error.uid, error)
             return

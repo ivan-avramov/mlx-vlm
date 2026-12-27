@@ -1501,12 +1501,18 @@ def _is_batch_cache_entry(entry) -> bool:
 
 def _extend_cache(cache_a, cache_b):
     """Extend cache_a with cache_b along the batch dimension."""
+    # Fork (M87 s3): on the TurboQuant layout each layer is evaluated and its
+    # donor released before the next one is copied (``_settle_layer``).  The
+    # donor is used up by the join: its list entries become None and its
+    # layers give up their storage, so nothing may read ``cache_b`` after it.
     if not cache_a:
         return cache_b
     if not cache_b:
         return cache_a
+    by_layer = _layer_by_layer(cache_a, cache_b)
     extended = []
-    for ca, cb in zip(cache_a, cache_b):
+    for i, (ca, cb) in enumerate(zip(cache_a, cache_b)):
+        donor = cb
         if not _is_batch_cache_entry(ca) and hasattr(ca.__class__, "merge"):
             ca = ca.__class__.merge([ca])
         if not _is_batch_cache_entry(cb) and hasattr(cb.__class__, "merge"):
@@ -1514,9 +1520,181 @@ def _extend_cache(cache_a, cache_b):
         for entry in (ca, cb):
             if not callable(getattr(entry, "extend", None)):
                 raise ValueError(f"{type(entry)} does not yet support batching")
-        ca.extend(cb)
+        if not (by_layer and _join_kv_into_floor(ca, cb)):
+            ca.extend(cb)
         extended.append(ca)
+        if by_layer:
+            _settle_layer(ca)
+            cache_b[i] = None
+            _release_storage(donor, cb)
     return extended
+
+
+# Fork (M87 s3): fork-only helpers. A join or a leave of a batch on the
+# TurboQuant layout copies one layer at a time: the layer is evaluated, so the
+# arrays it replaced (and, for a join, the incoming row's) are freed before the
+# next layer is copied.  The fp16 layout keeps its lazy join and leave.
+def _layer_by_layer(*caches) -> bool:
+    """Whether ``caches`` (prompt-cache lists) hold the TurboQuant layout."""
+    stack = [entry for entries in caches for entry in (entries or ())]
+    while stack:
+        entry = stack.pop()
+        if isinstance(entry, cache.CacheList):
+            stack.extend(entry.caches)
+        elif isinstance(entry, (BatchTurboQuantKVCache, TurboQuantKVCache)):
+            return True
+    return False
+
+
+def _layer_arrays(entry) -> List[mx.array]:
+    """Every array one cache layer holds (nested entries included)."""
+    found, stack = [], [entry]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, mx.array):
+            found.append(value)
+        elif isinstance(value, (list, tuple)):
+            stack.extend(value)
+        elif isinstance(value, dict):
+            stack.extend(value.values())
+        elif isinstance(value, cache._BaseCache):
+            stack.extend(vars(value).values())
+    return found
+
+
+def _settle_layer(entry) -> None:
+    """Evaluate one layer after it was joined or filtered."""
+    mx.eval(_layer_arrays(entry))
+
+
+def _release_storage(*donors) -> None:
+    """A joined donor layer gives up its storage: whoever still names the
+    donor (its batch, a checkpoint) no longer holds the arrays."""
+    stack = list(donors)
+    while stack:
+        entry = stack.pop()
+        if isinstance(entry, cache.CacheList):
+            stack.extend(entry.caches)
+        elif isinstance(entry, cache.ArraysCache):
+            entry.cache = [None] * len(entry.cache)
+        elif hasattr(entry, "keys") and hasattr(entry, "values"):
+            entry.keys = entry.values = None
+
+
+def _kv_floor(*entries) -> int:
+    """The floor of plain ``BatchKVCache`` layers that may join or leave into
+    exactly it (the TurboQuant layout's unquantized layer); 0: upstream's way
+    (another class, no floor, no storage, pending right padding)."""
+    floor = max(int(getattr(e, "prealloc_tokens", 0) or 0) for e in entries)
+    for e in entries:
+        if type(e) is not cache.BatchKVCache or e._right_padding is not None:
+            return 0
+        if e.keys is None and e.batch_size:  # rows but no storage
+            return 0
+    if not any(e.keys is not None for e in entries):
+        return 0
+    return floor
+
+
+def _join_kv_into_floor(ca, cb) -> bool:
+    """``BatchKVCache.extend`` into exactly one floor per row while the
+    positions fit it: each side's used part is written once into the new
+    storage (upstream pads each side into a copy, then concatenates them).
+    Rows, padding and offsets are upstream's.  False: upstream's join."""
+    floor = _kv_floor(ca, cb)
+    if not floor or max(ca._idx, cb._idx) > floor:
+        return False
+    idx = max(ca._idx, cb._idx)
+    ref = ca if ca.keys is not None else cb
+    shape = (ca.batch_size + cb.batch_size, ref.keys.shape[1], floor)
+    keys = mx.zeros((*shape, ref.keys.shape[3]), ref.keys.dtype)
+    values = mx.zeros((*shape, ref.values.shape[3]), ref.values.dtype)
+    row, paddings = 0, []
+    for side in (ca, cb):
+        left, n = idx - side._idx, side.batch_size
+        if side.keys is not None:
+            keys[row : row + n, :, left:idx] = side.keys[..., : side._idx, :]
+            values[row : row + n, :, left:idx] = side.values[..., : side._idx, :]
+        paddings.append(side.left_padding + left)
+        row += n
+    ca.keys, ca.values, ca._idx = keys, values, idx
+    ca.offset = mx.concatenate([ca.offset, cb.offset])
+    ca.left_padding = mx.concatenate(paddings)
+    ca.prealloc_tokens = floor
+    return True
+
+
+def _filter_kv_into_floor(c, keep) -> bool:
+    """``BatchKVCache.filter`` keeping exactly the floor while the survivors'
+    positions fit it (upstream trims the common left padding off a view, which
+    the next token then grows past).  Without a trim and at the floor, the
+    gather is the only copy; otherwise each survivor's used part is written,
+    one row at a time, into a new floor.  False: upstream's leave."""
+    floor = _kv_floor(c)
+    if not floor:
+        return False
+    left_padding = c.left_padding[keep]
+    trim = min(left_padding.min().item(), c._idx)
+    used = c._idx - trim
+    if used > floor:
+        return False
+    if trim == 0 and c.keys.shape[2] == floor:
+        c.keys, c.values = c.keys[keep], c.values[keep]
+    else:
+        rows = keep.tolist()
+        for name in ("keys", "values"):
+            old = getattr(c, name)
+            new = mx.zeros((len(rows), old.shape[1], floor, old.shape[3]), old.dtype)
+            for j, k in enumerate(rows):
+                new[j : j + 1, :, :used] = old[k : k + 1, :, trim : trim + used]
+            setattr(c, name, new)
+            del old
+    c.offset = c.offset[keep]
+    c.left_padding = left_padding - trim
+    c._idx = used
+    return True
+
+
+def _check_extend(cache_a, cache_b) -> None:
+    """Refuse a join that a layer refuses (``check_extend``) before anything
+    changes."""
+    for ca, cb in zip(cache_a or (), cache_b or ()):
+        pairs = [(ca, cb)]
+        if isinstance(ca, cache.CacheList) and isinstance(cb, cache.CacheList):
+            pairs = list(zip(ca.caches, cb.caches))
+        for left, right in pairs:
+            check = getattr(left, "check_extend", None)
+            if callable(check):
+                check(right)
+
+
+def _ends_batch_on_failure(check=None):
+    """A join or a leave that fails part way leaves the batch unusable: its
+    row lists change before its caches.  Later joins, leaves and steps are
+    refused (``BatchGenerator.broken``), so nothing filters or evaluates it
+    again; the server drops its engine.  ``check`` refuses beforehand."""
+
+    def wrap(method):
+        @functools.wraps(method)
+        def change(self, *args, **kwargs):
+            _refuse_broken(self)
+            if check is not None:
+                check(self, *args, **kwargs)
+            try:
+                return method(self, *args, **kwargs)
+            except BaseException as error:
+                self._broken = f"{type(error).__name__}: {error}"
+                raise
+
+        return change
+
+    return wrap
+
+
+def _refuse_broken(batch) -> None:
+    broken = getattr(batch, "_broken", None)
+    if broken is not None:
+        raise RuntimeError(f"the batch was left half changed by {broken}")
 
 
 def _make_cache(
@@ -2193,6 +2371,7 @@ class GenerationBatch:
         travel with the row, while padding/allocation may change on re-entry.
         No prompt or generated token is replayed by this operation.
         """
+        _refuse_broken(self)  # Fork (M87 s3, A 5): never read a half-changed batch
         index = self.uids.index(uid)
         if (
             len(self.uids) > 1
@@ -2238,6 +2417,9 @@ class GenerationBatch:
         self.filter([i for i in range(len(self.uids)) if i != index])
         return row
 
+    @_ends_batch_on_failure(  # Fork (M87 s3, A 5)
+        check=lambda self, other: _check_extend(self.prompt_cache, other.prompt_cache)
+    )
     def extend(self, other: "GenerationBatch"):
         """Extend this batch with another generation batch."""
         self_was_empty = len(self.uids) == 0
@@ -2321,6 +2503,7 @@ class GenerationBatch:
         elif self._rope_deltas is not None:
             self._rope_deltas = mx.concatenate([self._rope_deltas, other._rope_deltas])
 
+    @_ends_batch_on_failure()  # Fork (M87 s3, A 5)
     def filter(self, keep: List[int]):
         """Filter the batch to keep only the specified indices."""
         if len(keep) < len(self.uids):
@@ -2356,8 +2539,12 @@ class GenerationBatch:
             self.thinking_budget_criteria = []
         else:
             keep_arr = mx.array(keep, mx.int32)
+            by_layer = _layer_by_layer(self.prompt_cache)  # Fork (M87 s3)
             for c in self.prompt_cache:
-                c.filter(keep_arr)
+                if not (by_layer and _filter_kv_into_floor(c, keep_arr)):
+                    c.filter(keep_arr)
+                if by_layer:
+                    _settle_layer(c)
             if self._next_tokens is not None:
                 self._next_tokens = self._next_tokens[keep_arr]
             if self._current_tokens is not None:
@@ -2387,6 +2574,7 @@ class GenerationBatch:
 
     def next(self) -> List[Response]:
         """Generate the next batch of tokens."""
+        _refuse_broken(self)  # Fork (M87 s3, A 5)
         failed = self._end_failed_rows()  # Fork
         if not self.uids:
             return failed
@@ -4522,6 +4710,12 @@ class BatchGenerator:
     def has_pending_prompts(self):
         """True if there are prompts waiting or being processed."""
         return len(self._unprocessed_sequences) > 0 or self._prompt_batch is not None
+
+    @property
+    def broken(self) -> Optional[str]:
+        """Fork (M87 s3, A 5): why the decode batch must never be used again
+        (a join or a leave failed part way); None while it is usable."""
+        return getattr(self._generation_batch, "_broken", None)
 
     @property
     def has_work(self):

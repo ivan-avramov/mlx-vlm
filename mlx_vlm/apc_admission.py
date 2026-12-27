@@ -43,6 +43,31 @@ ROW_COPIES = 1 + ROW_TRANSIENT
 #: ``(PINNED_COPIES * N - 2)`` floors on this part (``_pinned_need``).
 PINNED_COPIES = 3
 
+#: M87 stage 3 (A 4): an ordinary batch row where the engine joins and leaves
+#: one layer at a time into exactly one floor per row and the floor is the
+#: whole context (``SerialSlotPool.layer_floor_bytes``, measured at load only
+#: then) is priced on its own (``WorkerAdmission._layered_charge``): for as
+#: long as it runs, its floor plus the larger of one row of the largest layer
+#: (what a join or a leave copies beside the group, per row) and its share of
+#: a decode step at its group's width; until its first token also its prompt
+#: part (a prefill chunk's workspace, its embeddings, its towers).  The layer
+#: and the step never add up: a join or a leave drains the pending step first
+#: (``GenerationBatch._eval_pending_state``).  A decode step of joined rows
+#: dequantises every TurboQuant layer's keys and values over the padded width
+#: (``BatchTurboQuantKVCache.dequantize``: fp32, then the attention's dtype);
+#: measured on the first model, the steps hold at once what two layers'
+#: copies in fp32 and one in that dtype take (20.5 KB per token and row
+#: there: one layer's chain of dequantisation).  Where those arrays are small,
+#: what MLX keeps in flight across the pipelined steps dominates: flat near
+#: ``_IN_FLIGHT`` (0.74 to 0.98 GB measured on a tiny model, two rows of 150
+#: to 7,000 tokens of width); it is the engine's, so each joined row carries
+#: half of it (a joined group has two rows or more).  A lone row with no
+#: padding takes the fused kernels (``_turboquant_attention_applies``), so it
+#: is charged today's step workspace until a peer joins and raises it.
+_DEQUANT_F32_LAYERS = 2
+#: Copies of the prompt embeddings, in the model's dtype (measured 1.5).
+_EMBED_COPIES = 2
+
 #: The KV cache's allocation step (tokens).
 _STEP = 256
 
@@ -318,6 +343,19 @@ def engine_bytes(engine: Any) -> int:
     return total
 
 
+def _embedding_bytes(model: Any) -> int:
+    """Bytes per element of the dtype the model computes its input embeddings
+    in (the embedding table's, or its scales' when quantized); ``_ACTIVATION``
+    where it cannot be read (M87 stage 3)."""
+    lm = getattr(model, "language_model", model)
+    embed = getattr(getattr(lm, "model", lm), "embed_tokens", None)
+    for name in ("scales", "weight"):
+        value = getattr(embed, name, None)
+        if isinstance(value, mx.array) and mx.issubdtype(value.dtype, mx.floating):
+            return int(value.dtype.size)
+    return _ACTIVATION
+
+
 @dataclass(eq=False)
 class Charge:
     """One admitted request's reservation: the most it can add until it ends."""
@@ -345,6 +383,10 @@ class Charge:
     raises: list = field(default_factory=list)
     #: The part of ``kv`` on pinned layers (``PINNED_COPIES``); never raised.
     pinned: int = 0
+    #: M87 s3: priced by ``_layered_charge``; ``prompt`` is its prompt part,
+    #: part of ``nbytes`` until the row's first token (``first_token``).
+    layered: bool = False
+    prompt: int = 0
 
     def bind(self, uid, info) -> None:
         self.uid, self.info = uid, info
@@ -458,6 +500,10 @@ class WorkerAdmission:
         tokens = prompt + max(0, int(max_tokens or 0))
         peers = [c for c in self.charges if key is not None and c.key == key]
         width = max([tokens] + [c.width for c in peers])
+        if self._layered(key, holds, width):  # Fork (M87 s3, A 4)
+            return self._layered_charge(
+                prompt, tokens, width, peers, inputs, media, key
+            )
         if holds:
             work = pool.step_workspace(1, tokens)
             embeds = 0
@@ -520,6 +566,75 @@ class WorkerAdmission:
             raises=raises,
             pinned=int(pinned),
         )
+
+    # -- Fork (M87 s3, A 4): the price where joins and leaves go layer by layer
+    def _layered(self, key: Any, holds: int, width: int) -> bool:
+        """An ordinary group (it never pauses) on a layout whose engine joins
+        and leaves layer by layer, its floor the whole context
+        (``layer_floor_bytes``), the row within it.  Continuations and
+        resumed rows keep stage 2's price."""
+        ordinary = isinstance(key, tuple) and key[:1] == ("ordinary",)
+        layer = int(getattr(self.pool, "layer_floor_bytes", 0) or 0)
+        return ordinary and bool(layer) and not holds and not self._grows(width)
+
+    def _activation_bytes(self) -> int:
+        if getattr(self, "_act", None) is None:
+            self._act = _embedding_bytes(self.model)
+        return self._act
+
+    def _layered_kv(self, width: int, joined: bool) -> int:
+        """One row's part while it runs: its floor plus the larger of one row
+        of the largest layer and its share of a decode step at ``width`` (a
+        joined row's step dequantises the TurboQuant layers; a lone one takes
+        the fused kernels and is charged the step workspace alone)."""
+        pool = self.pool
+        step = pool.step_workspace(1, width)
+        if joined:
+            # One layer's keys and values dequantised over the padded width
+            # (``_DEQUANT_F32_LAYERS``), or half of what MLX keeps in flight
+            # (a joined group has two rows or more).
+            tokens = -(-max(1, int(width)) // _STEP) * _STEP
+            elements = int(getattr(pool, "decode_kv_elements", 0) or 0)
+            chain = (_DEQUANT_F32_LAYERS * 4 + self._activation_bytes()) * elements
+            share = max(chain * tokens, _IN_FLIGHT // 2)
+            step = max(int(pool.layer_floor_bytes), step + share)
+        return int(pool.floor_bytes) + step
+
+    def _layered_charge(self, prompt, tokens, width, peers, inputs, media, key):
+        """The row's floor and step share at its group's width, peers raised
+        to the same (the raise is theirs afterwards); plus its prompt part
+        until its first token: a prefill chunk's workspace, its embeddings
+        (``_EMBED_COPIES`` in the model's dtype) and its towers."""
+        config = getattr(self.model, "config", None)
+        text = getattr(config, "text_config", None) or config
+        part = self.pool.prefill_workspace(prompt, prompt)
+        part += (
+            _EMBED_COPIES
+            * prompt
+            * _int(text, "hidden_size")
+            * self._activation_bytes()
+        )
+        part += media_bytes(self.model, inputs) if media else 0
+        kv = self._layered_kv(width, bool(peers))
+        raises = [(c, kv - c.kv) for c in peers if c.kv < kv]
+        return Charge(
+            nbytes=int(kv + part + sum(amount for _, amount in raises)),
+            width=width,
+            key=key,
+            alone=int(self._layered_kv(tokens, False) + part),
+            kv=int(kv),
+            raises=raises,
+            layered=True,
+            prompt=int(part),
+        )
+
+    def first_token(self, charge: Charge) -> None:
+        """A layered row's first token: its prompt part is given back, and
+        whoever waits is looked at again."""
+        if charge.prompt and charge in self.charges:
+            charge.nbytes -= charge.prompt
+            charge.prompt = 0
+            self.version += 1
 
     def _capacity(self) -> int:
         return int(getattr(self.pool.workspace, "capacity", 0) or 0)
@@ -669,7 +784,8 @@ class WorkerAdmission:
                 continue
             ended.append(charge)
             self.charges.remove(charge)
-            if active and charge.uid is not None:
+            # Fork (M87 s3): a leave layer by layer has freed the row already.
+            if active and charge.uid is not None and not charge.layered:
                 self.lingering.append([charge.key, max(0, charge.kv), 0])
         kept = [
             entry
