@@ -247,7 +247,8 @@ def test_feasible_threshold_builds_the_pool_and_replaces_capacity(env, fake_floo
     assert pool.floor_bytes == FAKE_FLOOR
     assert pool.load_workspace_bytes > 0  # derived from the text config (C462)
     # C464: the warm budget reserves no step workspace (load feasibility does).
-    assert pool.warm_budget == ((45 << 30) - (20 << 30) - pool.floor_bytes - (1 << 30))
+    reserve = serial.SERIAL_WORKING_SET_RESERVE_BYTES
+    assert pool.warm_budget == ((45 << 30) - (20 << 30) - pool.floor_bytes - reserve)
     assert manager._exact_cache_max > 2  # the count cap no longer bounds residency
     health = manager.stats_snapshot()["serial"]
     assert health["max_hot"] == 3 and health["memory_limit_bytes"] == 45 << 30
@@ -624,3 +625,10 @@ def test_cache_reset_endpoint_routes_to_the_worker(env):
     response = asyncio.run(send())
     assert response.status_code == 200 and response.json()["status"] == "cleared"
     assert calls == [1]
+
+
+def test_the_allocator_allowance_holds_what_one_prefill_chunk_frees():
+    """M87 stage 3 part B: at 1 GiB a cold 16K prompt of the first pick was
+    read about 6 % slower than under MLX's own limit; 2 GiB is the smallest
+    measured value that was not.  Lowering it again needs that measurement."""
+    assert serial.SERIAL_WORKING_SET_RESERVE_BYTES >= 2 << 30

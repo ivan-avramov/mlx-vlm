@@ -51,7 +51,10 @@ SERIAL_CAPTURE_BUDGET = RECORD_POINTS
 #: allocator cache may hold up to this many bytes at any point of any window.
 #: Every admission charges it as resident (C462); it is not slack for a step's
 #: workspace, which each admission charges separately (``SerialStepWorkspace``).
-SERIAL_WORKING_SET_RESERVE_BYTES = 1 << 30
+#: It must hold what one prefill chunk frees and the next takes again: at 1 GiB
+#: a cold 16K prompt of a 27B model was read about 6 % slower than with MLX's
+#: own limit, at 2 GiB (and at 4 and 8) as fast (M87 stage 3 part B).
+SERIAL_WORKING_SET_RESERVE_BYTES = 2 << 30
 
 DEFAULT_MAX_HOT = 2
 MAX_HOT_ENV = "MLX_VLM_APC_MAX_HOT"
