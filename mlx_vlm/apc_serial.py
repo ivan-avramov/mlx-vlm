@@ -896,6 +896,22 @@ _FUSED_V1_SCORE_BYTES = 1 << 28
 #: Held per K and V element while a TurboQuant layer is unpacked on the GPU:
 #: codes, fp32 values and the cast (measured: 10.0 to 10.1 at 8K to 128K keys).
 _UNPACK_BYTES = 11
+#: A lone packed row without the m72 mode: its kernel copies the layer's packed
+#: state, and MLX encodes later layers (and the next pipelined step) while the
+#: GPU still reads the first copy.  MLX waits once more than 10 command buffers
+#: run (``MAX_ACTIVE_TASKS``); with the one being filled and one being released
+#: at most 12 hold copies (measured: 11.0 to 12.7 of them, 65K to 262K keys).
+_BUFFERS_IN_FLIGHT = 12
+#: What a command buffer of small copies holds before MLX commits it (50 Mi
+#: elements, each packed word counted as read and as copied).
+_BUFFER_COPIES = 100 << 20
+#: Steps in flight at once: the one awaited and the next, already encoded.
+_STEPS_IN_FLIGHT = 2
+#: The two-pass kernel's blocks per query head up to so many keys
+#: (``turboquant.decode_attention``, doubled for even GQA repeats).
+_PASS1_BLOCKS = ((2048, 0), (8192, 128), (32768, 256), (65536, 512))
+#: The small arrays of one layer's step (allocation rounding included).
+_COPY_SLACK = 1 << 18
 #: Two fp32 arrays, scores and probabilities, per attention score.
 _WIDE_SCORE_BYTES = 8
 
@@ -938,7 +954,9 @@ class SerialStepWorkspace:
       * 1024 * (head_dim + 2) * 4``) and per-query single-pass routes (never
       p2s).  Packed TQ4 without the m72 mode, read in tiles (``packed_tile``):
       one tile's scores (three fp32 arrays) and unpacked K and V; one row —
-      its kernel's copy of the packed state plus the two-pass partials.  Any
+      every copy of a layer's packed state MLX has in flight
+      (``lone_copies``; the exception to one layer at a time), and a verify
+      block at least that, as single tokens are decoded between blocks.  Any
       other packed route: K and V unpacked at the context (``_UNPACK_BYTES``
       per element) plus the scores.  Native layers (a packed layout keeps its
       last layer native): the output and two-pass partials, plus the attention
@@ -1021,6 +1039,18 @@ class SerialStepWorkspace:
             held += cells * 4  # the causal mask, one for all heads
         return held
 
+    def lone_copies(self, context: int) -> int:
+        """What the copies of the packed state hold while one row decodes by
+        the route without the m72 mode: one per attention layer and step in
+        flight, at most what MLX's command buffers in flight can hold."""
+        heads, kv, dim = self.query_heads, self.kv_heads, self.head_dim
+        blocks = next((b for n, b in _PASS1_BLOCKS if context <= n), _MAX_PASS1_BLOCKS)
+        # 4-bit K and V (one byte per pair) with their norms, and the partials.
+        copy = kv * context * (dim + 8) + heads * blocks * (dim + 2) * 4 + _COPY_SLACK
+        held = max(copy, min(copy, _BUFFER_COPIES) + _BUFFER_COPIES)
+        layers = max(1, self.layers - self.recurrent_layers)
+        return min(_STEPS_IN_FLIGHT * layers * copy, _BUFFERS_IN_FLIGHT * held)
+
     def attention_bytes(
         self, rows: int, context: int, *, verify: bool = False, joined: bool = False
     ) -> int:
@@ -1043,15 +1073,19 @@ class SerialStepWorkspace:
         elif not self.packed_kernel and all(self.packed_tile) and not joined:
             keys, queries = self.packed_tile
             if rows == 1:
-                packed = 2 * kv * context * dim + partials
+                packed = self.lone_copies(context)
             else:
                 keys, queries = min(keys, context), min(queries, rows)
                 packed = 3 * heads * queries * keys * 4 + output
                 packed += 2 * kv * keys * dim * _UNPACK_BYTES
+                if verify:  # single tokens are decoded between the blocks
+                    packed = max(packed, self.lone_copies(context))
         elif not self.packed_kernel:
             # Dequantised: K and V unpacked at the full context.  A joined row
             # takes it, whatever a lone one does.
             packed = 2 * kv * max(context, rows) * dim * _UNPACK_BYTES + output + scores
+            if rows == 1 and all(self.packed_tile):
+                packed = max(packed, self.lone_copies(context))  # its peers may go
         elif rows == 1:
             packed = single  # single-pass slice or D2 in place
         elif verify:

@@ -165,6 +165,78 @@ def test_the_charge_covers_a_packed_layer_by_the_route_the_model_takes(rows, key
     assert peak <= ws.attention_bytes(rows, keys)
 
 
+def _one_row_steps(layers, keys, steps=5):
+    """Pipelined one-token steps over ``layers`` packed layers, each reading
+    ``keys`` tokens of a longer floor (a slice: the kernel copies it)."""
+    from mlx_vlm.models import base
+
+    cache, _ = _packed(1_024)
+    state = [type(s)(*(a[:, :, :1_024] for a in s)) for s in (cache.keys, cache.values)]
+    floor = -(-(keys + steps) // 1_024) + 1
+    floors = [
+        [type(s)(*(mx.repeat(a, floor, axis=2) for a in s)) for s in state]
+        for _ in range(layers)
+    ]
+    h = mx.random.normal((1, 24, 1, 256)).astype(mx.bfloat16)
+    mx.eval(floors, h)
+    _flush()
+    before = mx.get_active_memory()
+    mx.reset_peak_memory()
+    last = None
+    for step in range(steps):
+        for k, v in floors:
+            k, v = (type(s)(*(a[:, :, : keys + step] for a in s)) for s in (k, v))
+            h = h + base.scaled_dot_product_attention(
+                h, k, v, cache, scale=1, mask=None
+            )
+        mx.async_eval(h)
+        if last is not None:
+            mx.eval(last)
+        last = h
+    mx.eval(h)
+    mx.synchronize()
+    return mx.get_peak_memory() - before
+
+
+@pytest.mark.parametrize(
+    "layers,keys",
+    [(1, 1_024), (16, 1_024), (2, 8_192), (16, 8_192), (4, 65_536), (16, 65_536)]
+    + [(16, 131_072)],
+)
+def test_a_lone_row_is_charged_every_layers_copy_mlx_keeps_in_flight(layers, keys):
+    """MLX encodes the next layers, and the next step, while the GPU still
+    reads the first one's copy: one layer's copy is not the step's peak."""
+    text = dict(QWEN_27B, num_hidden_layers=4 * layers)
+    ws = _workspace(text, **TILED)
+    assert ws.layers - ws.recurrent_layers == layers
+    peak = max(_one_row_steps(layers, keys) for _ in range(2))
+    assert peak <= _packed_only(1, keys + 5, ws)
+    if keys > 8_192:
+        assert peak > 2 * 4 * keys * 256 + 25 * 10**6  # the known positive
+        assert _packed_only(1, keys, ws) < 3 * peak
+
+
+@pytest.mark.parametrize("rows", [2, 3, 5, 32])
+def test_a_speculative_block_covers_the_single_steps_between_its_blocks(rows):
+    """Speculative decoding also decodes single tokens (no draft to verify)."""
+    ws = _workspace(QWEN_27B, **TILED)
+    for keys in (1_024, 65_536, CAPACITY):
+        block = ws.step_bytes(rows, keys, verify=True)
+        assert block >= ws.step_bytes(1, keys, verify=True)
+
+
+def test_a_lone_rows_charge_grows_with_the_context_and_stays_below_a_joined_ones():
+    ws = _workspace(QWEN_27B, **TILED)
+    grid = range(1_024, CAPACITY + 1, 1_024)
+    lone = [ws.step_bytes(1, keys) for keys in grid]
+    assert lone == sorted(lone)
+    assert all(
+        ws.step_bytes(1, keys, joined=True) >= charge
+        for keys, charge in zip(grid, lone)
+    )
+    assert ws.step_bytes(1, CAPACITY) < ws.load_bytes()  # the load check rules
+
+
 def test_a_packed_chunks_tile_does_not_grow_with_the_context():
     ws = _workspace(QWEN_27B, **TILED)
     assert _packed_only(512, 8_192, ws) == _packed_only(512, CAPACITY, ws)
@@ -187,9 +259,8 @@ def test_a_joined_row_is_charged_the_layer_it_unpacks(keys, dtype):
     peak = _peak(build, q)
     ws = _workspace(QWEN_27B, dtype=dtype, **TILED)
     assert peak <= ws.attention_bytes(1, keys, joined=True)
-    if keys > 8_192:  # a short row's fixed parts hide the difference
-        lone = ws.step_bytes(1, keys)
-        assert ws.step_bytes(1, keys, joined=True) - lone > peak // 3
+    # Its peers may leave: it never pays less than a lone row.
+    assert ws.step_bytes(1, keys, joined=True) >= ws.step_bytes(1, keys)
     kernel = _workspace(QWEN_27B, tq4_mode=object(), **TQ4)
     assert kernel.step_bytes(1, keys, joined=True) == kernel.step_bytes(1, keys)
 
