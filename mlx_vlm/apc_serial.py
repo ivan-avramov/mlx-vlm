@@ -776,6 +776,39 @@ def measure_layer_floor_bytes(model: Any, capacity: int, **cache_options) -> tup
     )
 
 
+def packed_tile_from_cache(prompt_cache: Any, *_) -> tuple:
+    """(keys, queries) of the largest tile in which a lone row's TurboQuant
+    layers are read without the m72 mode (``quantized_attention``), or (0, 0)
+    when one of them may take another route: the opt-in decomposed prefill
+    (``TQ_FUSED_PREFILL``), a product codec, split or other than 4 bits."""
+    from . import turboquant as tq
+
+    keys = queries = 0
+    for _, leaf in cache_leaves(prompt_cache):
+        if not isinstance(leaf, (tq.TurboQuantKVCache, tq.BatchTurboQuantKVCache)):
+            continue
+        plain = not getattr(leaf, "_fused_prefill_enabled", True)
+        for codec, state in (
+            (leaf.key_codec, leaf.keys),
+            (leaf.value_codec, leaf.values),
+        ):
+            plain &= isinstance(codec, tq._TurboQuantMSECodec)
+            plain &= isinstance(state, tq.TurboQuantMSEState)
+            plain = plain and codec.bits == 4
+        if not plain:
+            return 0, 0
+        keys = max(keys, int(leaf.prefill_key_chunk_size))
+        queries = max(queries, int(leaf.prefill_query_block_size))
+    return keys, queries
+
+
+def measure_packed_tile(model: Any, capacity: int, **cache_options) -> tuple:
+    """``packed_tile_from_cache`` of the served layout (M87 stage 3)."""
+    return measure_floor_bytes(
+        model, capacity, _size=packed_tile_from_cache, **cache_options
+    )
+
+
 def measure_pinned_floor_bytes(model: Any, capacity: int, **cache_options) -> int:
     """``pinned_floor_bytes_from_cache`` of the served layout, from the same
     one-token probe as ``measure_floor_bytes``."""
@@ -860,6 +893,11 @@ _VERIFY_BLOCK_TOKENS = 512
 #: ``attention_policy.FusedV1Policy.score_bytes_threshold``: under ``fused_v1``
 #: a native attention call materialising a larger score matrix is forced fused.
 _FUSED_V1_SCORE_BYTES = 1 << 28
+#: Held per K and V element while a TurboQuant layer is unpacked on the GPU:
+#: codes, fp32 values and the cast (measured: 10.0 to 10.1 at 8K to 128K keys).
+_UNPACK_BYTES = 11
+#: Two fp32 arrays, scores and probabilities, per attention score.
+_WIDE_SCORE_BYTES = 8
 
 
 def _config_int(config: Any, *names: str) -> int:
@@ -898,11 +936,13 @@ class SerialStepWorkspace:
       partials (``query_heads * 1024 * (head_dim + 2) * 4``); a verify block
       — the largest of the matrix-unit, D2 multi-query (``query_heads * rows
       * 1024 * (head_dim + 2) * 4``) and per-query single-pass routes (never
-      p2s).  Packed TQ4 without the m72 mode: one layer's K and V
-      dequantised to fp32 at the context plus their fp16 casts.  Native
-      layers: the output and two-pass partials, plus scores and
-      probabilities (``rows * query_heads * context * 4`` each) capped at the
-      ``fused_v1`` threshold when that policy forces larger ones fused.
+      p2s).  Packed TQ4 without the m72 mode, read in tiles (``packed_tile``):
+      one tile's scores (three fp32 arrays) and unpacked K and V; one row —
+      its kernel's copy of the packed state plus the two-pass partials.  Any
+      other packed route: K and V unpacked at the context (``_UNPACK_BYTES``
+      per element) plus the scores.  Native layers (a packed layout keeps its
+      last layer native): the output and two-pass partials, plus the attention
+      scores (``score_charge``).
     * ``recurrent``: one gated-delta layer's state twice (old and new).
     * ``retained`` (a verify block of ``verify_rows > 1`` only): the
       speculative cache transaction (``start_speculative_cache`` ->
@@ -933,7 +973,13 @@ class SerialStepWorkspace:
     packed_kernel: bool = False
     #: Packed TQ4 with no Metal kernels (the CPU): the host fallback.
     packed_host: bool = False
+    #: (keys, queries) of one attention tile of a packed layer without the m72
+    #: mode (``packed_tile_from_cache``); (0, 0): its route is not known.
+    packed_tile: tuple = (0, 0)
     native_score_cap: Optional[int] = None
+    #: Bytes held per attention score (``_score_bytes``): scores and
+    #: probabilities as two fp32 arrays, unless the served dtype is known.
+    score_bytes: int = _WIDE_SCORE_BYTES
     recurrent_state_bytes: int = 0
     recurrent_layers: int = 0
     delta_state_bytes: int = 0
@@ -961,14 +1007,28 @@ class SerialStepWorkspace:
         )
         return 4 * rows * width
 
-    def attention_bytes(self, rows: int, context: int, *, verify: bool = False) -> int:
+    def score_charge(self, rows: int, context: int) -> int:
+        """The attention scores of one layer (every query head, row and key).
+
+        Under ``fused_v1`` larger ones are forced through the fused kernel, so
+        each of the two arrays is capped at that policy's threshold.
+        """
+        cells = rows * max(context, rows)
+        if self.native_score_cap is not None:
+            return 2 * min(cells * self.query_heads * 4, int(self.native_score_cap))
+        held = cells * self.query_heads * self.score_bytes
+        if self.score_bytes < _WIDE_SCORE_BYTES:
+            held += cells * 4  # the causal mask, one for all heads
+        return held
+
+    def attention_bytes(
+        self, rows: int, context: int, *, verify: bool = False, joined: bool = False
+    ) -> int:
         heads, kv, dim = self.query_heads, self.kv_heads, self.head_dim
         partials = heads * _MAX_PASS1_BLOCKS * (dim + 2) * 4
         output = 2 * rows * heads * dim * 4
-        scores = rows * heads * max(context, rows) * 4
-        if self.native_score_cap is not None:
-            scores = min(scores, int(self.native_score_cap))
-        native = output + partials + 2 * scores
+        scores = self.score_charge(rows, context)
+        native = output + partials + scores
         if not self.packed:
             return native
         single = 2 * kv * min(context, _SINGLE_PASS_MAX) * dim * 2 + partials
@@ -979,10 +1039,19 @@ class SerialStepWorkspace:
             # per K and V element the unpacked codes (uint32), their int32
             # cast, the fp32 codebook values and their product (measured
             # 9.5-13.3 bytes per element on the CPU, fix round 2).
-            packed = 2 * kv * max(context, rows) * dim * 16 + output + 2 * scores
+            packed = 2 * kv * max(context, rows) * dim * 16 + output + scores
+        elif not self.packed_kernel and all(self.packed_tile) and not joined:
+            keys, queries = self.packed_tile
+            if rows == 1:
+                packed = 2 * kv * context * dim + partials
+            else:
+                keys, queries = min(keys, context), min(queries, rows)
+                packed = 3 * heads * queries * keys * 4 + output
+                packed += 2 * kv * keys * dim * _UNPACK_BYTES
         elif not self.packed_kernel:
-            # Dequantised fallback: fp32 K and V at the context, fp16 casts.
-            packed = 2 * kv * max(context, rows) * dim * (4 + 2) + output + 2 * scores
+            # Dequantised: K and V unpacked at the full context.  A joined row
+            # takes it, whatever a lone one does.
+            packed = 2 * kv * max(context, rows) * dim * _UNPACK_BYTES + output + scores
         elif rows == 1:
             packed = single  # single-pass slice or D2 in place
         elif verify:
@@ -1004,13 +1073,15 @@ class SerialStepWorkspace:
         *,
         verify: bool = False,
         verify_rows: Optional[int] = None,
+        joined: bool = False,
     ) -> int:
         """One step of ``rows`` query tokens attending to ``context`` keys
         (``verify``: a decode / verify step, else a prefill chunk).
 
         ``verify_rows`` is the verify block's token count when it differs from
         the rows staged (an MTP block stages a wider KV buffer than it
-        verifies); unset, a verify step's block is ``rows``.
+        verifies); unset, a verify step's block is ``rows``.  ``joined``: the
+        row decodes in a batch with others (padded, so read unpacked).
         """
         rows = max(1, int(rows))
         context = max(rows, int(context))
@@ -1019,7 +1090,7 @@ class SerialStepWorkspace:
             retained = self.retained_bytes(rows if verify_rows is None else verify_rows)
         return int(
             self.token_bytes(rows, verify=verify)
-            + self.attention_bytes(rows, context, verify=verify)
+            + self.attention_bytes(rows, context, verify=verify, joined=joined)
             + 2 * self.recurrent_state_bytes
             + retained
         )
@@ -1100,6 +1171,33 @@ def missing_text_dimensions(model: Any) -> List[str]:
     return missing
 
 
+def _score_bytes(model: Any) -> int:
+    """Bytes one attention score holds while a step of ``model`` runs.
+
+    MLX computes the scores in the activations' dtype and the softmax takes
+    over their buffer, so a model that computes in fp16 / bf16 holds one array
+    of 2 bytes a score (measured).  The dtype is read from the text model's
+    tensors that set it: every normalisation weight and every quantised
+    layer's scales.  All of them must be 2 bytes wide; otherwise, or when none
+    can be read, both arrays count as fp32.
+    """
+    from mlx.utils import tree_flatten
+
+    text = getattr(model, "language_model", None) or model
+    parameters = getattr(text, "parameters", None)
+    if not callable(parameters):
+        return _WIDE_SCORE_BYTES
+    widths = set()
+    for name, leaf in tree_flatten(parameters()):
+        owner, _, leaf_name = name.rpartition(".")
+        sets_dtype = leaf_name == "scales" or (
+            leaf_name == "weight" and "norm" in owner.rpartition(".")[2]
+        )
+        if sets_dtype and mx.issubdtype(leaf.dtype, mx.floating):
+            widths.add(leaf.dtype.size)
+    return 2 if widths == {2} else _WIDE_SCORE_BYTES
+
+
 def serial_step_workspace(
     model: Any,
     capacity: int,
@@ -1112,13 +1210,15 @@ def serial_step_workspace(
     tq4_mode: Any = None,
     attention_policy: Any = None,
     host_kernels: bool = False,
+    packed_tile: tuple = (0, 0),
 ) -> Optional[SerialStepWorkspace]:
     """The step workspace bound of the served model, or None when its config
     lacks a ``WORKSPACE_TEXT_DIMENSIONS`` entry (the served path refuses that
     at load; a pool built directly with ``workspace=None`` charges none).
 
     ``host_kernels``: TurboQuant's Metal kernels do not run (the engine says
-    so), so a packed layout's decode attention takes the host fallback."""
+    so), so a packed layout's decode attention takes the host fallback.
+    ``packed_tile``: ``measure_packed_tile`` of the served layout."""
     config, text = _text_config(model)
     if missing_text_dimensions(model):
         return None
@@ -1160,6 +1260,11 @@ def serial_step_workspace(
     bits = kv_bits or kv_key_bits or kv_value_bits
     packed = bool(bits) and str(kv_quant_scheme or "").lower() == "turboquant"
     policy = getattr(attention_policy, "name", attention_policy)
+    host = packed and bool(host_kernels)
+    # Native layers compute their scores in the activations' dtype; a packed
+    # route that is not known, affine KV and the host codec may not.
+    known = all(packed_tile) if packed else not bits
+    narrow = known and not host and policy != "fused_v1"
     return SerialStepWorkspace(
         vocab=vocab or (1 << 18),
         hidden=hidden,
@@ -1173,8 +1278,10 @@ def serial_step_workspace(
         prefill_step=int(prefill_step or 0),
         packed=packed,
         packed_kernel=packed and tq4_mode is not None,
-        packed_host=packed and bool(host_kernels),
+        packed_host=host,
+        packed_tile=tuple(packed_tile),
         native_score_cap=_FUSED_V1_SCORE_BYTES if policy == "fused_v1" else None,
+        score_bytes=_score_bytes(model) if narrow else _WIDE_SCORE_BYTES,
         recurrent_state_bytes=recurrent,
         recurrent_layers=recurrent_layers,
         delta_state_bytes=delta,
@@ -1974,11 +2081,14 @@ class SerialSlotPool:
         *,
         verify: bool = False,
         verify_rows: Optional[int] = None,
+        joined: bool = False,
     ) -> int:
         """Upper bound of one step's transient workspace (0 without a bound)."""
         if self.workspace is None:
             return 0
         options = {} if verify_rows is None else {"verify_rows": int(verify_rows)}
+        if joined:
+            options["joined"] = True
         return int(self.workspace.step_bytes(rows, context, verify=verify, **options))
 
     def prefill_workspace(

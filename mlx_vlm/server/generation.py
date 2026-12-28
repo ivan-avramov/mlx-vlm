@@ -2319,6 +2319,10 @@ class ResponseGenerator:
         # Scope 5 (C462): each step's workspace bound, from the model config,
         # the served prefill step and the resolved layout / attention kernels.
         step = getattr(self, "prefill_step_size", None)
+        # Fork (M87 s3): how a packed layer is read outside the m72 mode.
+        tile = (0, 0)
+        if pinned:
+            tile = _apc_serial.measure_packed_tile(self.model, capacity, **kv_options)
         workspace = _apc_serial.serial_step_workspace(
             self.model,
             capacity,
@@ -2331,6 +2335,7 @@ class ResponseGenerator:
             attention_policy=getattr(self, "attention_policy", None),
             # Fork (M87 s2): the codec's own kernel check, read where it runs.
             host_kernels=not _turboquant_metal(),
+            packed_tile=tile,
         )
         if workspace is None:
             # The served path never charges a zero workspace (C462).

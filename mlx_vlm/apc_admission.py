@@ -504,13 +504,16 @@ class WorkerAdmission:
             return self._layered_charge(
                 prompt, tokens, width, peers, inputs, media, key
             )
+        # A row that can be joined pays a joined row's step from the start: it
+        # may be left alone but padded, when the peer that raised it has gone.
+        joined = key is not None and bool(self._pinned_floor())
         if holds:
-            work = pool.step_workspace(1, tokens)
+            work = pool.step_workspace(1, tokens, joined=joined)
             embeds = 0
         else:
             work = max(
                 pool.prefill_workspace(prompt, prompt),
-                pool.step_workspace(1, tokens),
+                pool.step_workspace(1, tokens, joined=joined),
             )
             config = getattr(self.model, "config", None)
             text = getattr(config, "text_config", None) or config
@@ -522,9 +525,10 @@ class WorkerAdmission:
             # A batch attends over its padded width in every row: on the
             # pinned layout the join pays its own step and its peers' growth
             # at that width (measured: a short row beside one near the floor).
-            step = pool.step_workspace(1, width)
+            step = pool.step_workspace(1, width, joined=joined)
             widen = max(0, step - work) + sum(
-                max(0, step - pool.step_workspace(1, c.width)) for c in peers
+                max(0, step - pool.step_workspace(1, c.width, joined=joined))
+                for c in peers
             )
         # A checkpoint holds its pinned floor whole; the rest of it counts
         # against the unpinned layers' need.
@@ -588,7 +592,7 @@ class WorkerAdmission:
         joined row's step dequantises the TurboQuant layers; a lone one takes
         the fused kernels and is charged the step workspace alone)."""
         pool = self.pool
-        step = pool.step_workspace(1, width)
+        step = pool.step_workspace(1, width, joined=joined)
         if joined:
             # One layer's keys and values dequantised over the padded width
             # (``_DEQUANT_F32_LAYERS``), or half of what MLX keeps in flight

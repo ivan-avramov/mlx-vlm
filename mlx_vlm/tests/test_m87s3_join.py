@@ -454,6 +454,7 @@ def test_the_new_price_holds_wherever_joined_requests_decode_plainly(
     env.setenv("MAX_KV_SIZE", "512")
     env.setattr(s1_config.serial, "measure_pinned_floor_bytes", lambda *a, **k: 100)
     env.setattr(s1_config.serial, "measure_layer_floor_bytes", lambda *a, **k: (7, 64))
+    env.setattr(s1_config.serial, "measure_packed_tile", lambda *a, **k: (0, 0))
     host = s1_config._host(manager)
     host.kv_bits, host.kv_quant_scheme = 4, "turboquant"
     host.draft_kind = kind

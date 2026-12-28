@@ -466,6 +466,7 @@ def test_a_limit_between_the_nominal_and_the_actual_floor_refuses_after_load(env
         generation.get_prefill_step_size(),
         kv_bits=4,
         kv_quant_scheme="turboquant",
+        packed_tile=serial.measure_packed_tile(tiny, CAPACITY_TOKENS, **TQ4),
     ).load_bytes()
     assert workspace > 0
     raised = limit + actual + workspace
