@@ -955,8 +955,7 @@ class SerialStepWorkspace:
       p2s).  Packed TQ4 without the m72 mode, read in tiles (``packed_tile``):
       one tile's scores (three fp32 arrays) and unpacked K and V; one row —
       every copy of a layer's packed state MLX has in flight
-      (``lone_copies``; the exception to one layer at a time), and a verify
-      block at least that, as single tokens are decoded between blocks.  Any
+      (``lone_copies``; the exception to one layer at a time).  Any
       other packed route: K and V unpacked at the context (``_UNPACK_BYTES``
       per element) plus the scores.  Native layers (a packed layout keeps its
       last layer native): the output and two-pass partials, plus the attention
@@ -1039,6 +1038,11 @@ class SerialStepWorkspace:
             held += cells * 4  # the causal mask, one for all heads
         return held
 
+    @property
+    def copies_state(self) -> bool:
+        """Whether a row decoding alone takes the route ``lone_copies`` prices."""
+        return self.packed and not self.packed_kernel and not self.packed_host
+
     def lone_copies(self, context: int) -> int:
         """What the copies of the packed state hold while one row decodes by
         the route without the m72 mode: one per attention layer and step in
@@ -1078,14 +1082,12 @@ class SerialStepWorkspace:
                 keys, queries = min(keys, context), min(queries, rows)
                 packed = 3 * heads * queries * keys * 4 + output
                 packed += 2 * kv * keys * dim * _UNPACK_BYTES
-                if verify:  # single tokens are decoded between the blocks
-                    packed = max(packed, self.lone_copies(context))
         elif not self.packed_kernel:
             # Dequantised: K and V unpacked at the full context.  A joined row
             # takes it, whatever a lone one does.
             packed = 2 * kv * max(context, rows) * dim * _UNPACK_BYTES + output + scores
-            if rows == 1 and all(self.packed_tile):
-                packed = max(packed, self.lone_copies(context))  # its peers may go
+            if rows == 1 and not joined:  # which route it takes is not known
+                packed = max(packed, self.lone_copies(context))
         elif rows == 1:
             packed = single  # single-pass slice or D2 in place
         elif verify:
@@ -1141,8 +1143,12 @@ class SerialStepWorkspace:
         return self.step_bytes(min(max(1, int(suffix)), max(1, step)), context)
 
     def load_bytes(self) -> int:
-        """One prefill chunk at the full capacity (the after-load check)."""
-        return self.prefill_bytes(self.capacity, self.capacity)
+        """The larger of one prefill chunk and one token decoded alone, both
+        at the full capacity (the after-load check)."""
+        return max(
+            self.prefill_bytes(self.capacity, self.capacity),
+            self.step_bytes(1, self.capacity, verify=True),
+        )
 
 
 #: The text dimensions the step workspace bound cannot be derived without.
@@ -3148,9 +3154,17 @@ class SerialSlotPool:
         charge = self.manager.memory_plan.serial_bytes(
             prompt_cache, offset, capacity, rows, live=True
         )
-        charge += self.step_workspace(
+        step = self.step_workspace(
             rows, int(offset) + rows, verify=True, verify_rows=verify_rows
         )
+        if getattr(self.workspace, "copies_state", False):
+            # Single tokens are decoded too (between verify blocks), and what
+            # they copy grows with the reply: charged at the request's end.
+            end = int(capacity)
+            if budget is not None:
+                end = min(end, int(offset) + int(budget) + rows)
+            step = max(step, self.step_workspace(1, end, verify=True))
+        charge += step
         if drafter and self.drafter is not None:
             # The MTP drafter's own cache (outside the record and the plan).
             block = rows if verify_rows is None else verify_rows

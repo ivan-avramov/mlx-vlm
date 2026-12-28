@@ -167,12 +167,12 @@ def test_the_charge_covers_a_packed_layer_by_the_route_the_model_takes(rows, key
 
 def _one_row_steps(layers, keys, steps=5):
     """Pipelined one-token steps over ``layers`` packed layers, each reading
-    ``keys`` tokens of a longer floor (a slice: the kernel copies it)."""
+    up to ``keys`` tokens of a longer floor (a slice: the kernel copies it)."""
     from mlx_vlm.models import base
 
     cache, _ = _packed(1_024)
     state = [type(s)(*(a[:, :, :1_024] for a in s)) for s in (cache.keys, cache.values)]
-    floor = -(-(keys + steps) // 1_024) + 1
+    floor = -(-keys // 1_024) + 1
     floors = [
         [type(s)(*(mx.repeat(a, floor, axis=2) for a in s)) for s in state]
         for _ in range(layers)
@@ -185,7 +185,8 @@ def _one_row_steps(layers, keys, steps=5):
     last = None
     for step in range(steps):
         for k, v in floors:
-            k, v = (type(s)(*(a[:, :, : keys + step] for a in s)) for s in (k, v))
+            end = keys - steps + 1 + step
+            k, v = (type(s)(*(a[:, :, :end] for a in s)) for s in (k, v))
             h = h + base.scaled_dot_product_attention(
                 h, k, v, cache, scale=1, mask=None
             )
@@ -200,7 +201,8 @@ def _one_row_steps(layers, keys, steps=5):
 
 @pytest.mark.parametrize(
     "layers,keys",
-    [(1, 1_024), (16, 1_024), (2, 8_192), (16, 8_192), (4, 65_536), (16, 65_536)]
+    [(1, 1_024), (16, 1_024), (16, 2_048), (16, 2_056), (2, 8_192), (16, 8_192)]
+    + [(16, 8_200), (16, 32_768), (16, 32_776), (4, 65_536), (16, 65_536)]
     + [(16, 131_072)],
 )
 def test_a_lone_row_is_charged_every_layers_copy_mlx_keeps_in_flight(layers, keys):
@@ -210,31 +212,45 @@ def test_a_lone_row_is_charged_every_layers_copy_mlx_keeps_in_flight(layers, key
     ws = _workspace(text, **TILED)
     assert ws.layers - ws.recurrent_layers == layers
     peak = max(_one_row_steps(layers, keys) for _ in range(2))
-    assert peak <= _packed_only(1, keys + 5, ws)
-    if keys > 8_192:
+    assert peak <= _packed_only(1, keys, ws)
+    route_unknown = _workspace(text, **TQ4)
+    assert peak <= _packed_only(1, keys, route_unknown)
+    if keys > 32_776:
         assert peak > 2 * 4 * keys * 256 + 25 * 10**6  # the known positive
         assert _packed_only(1, keys, ws) < 3 * peak
 
 
-@pytest.mark.parametrize("rows", [2, 3, 5, 32])
-def test_a_speculative_block_covers_the_single_steps_between_its_blocks(rows):
-    """Speculative decoding also decodes single tokens (no draft to verify)."""
+@pytest.mark.parametrize("rows", [1, 3, 32])
+@pytest.mark.parametrize("budget", [16_384, None])
+def test_a_reply_is_charged_the_single_steps_at_its_end(rows, budget):
+    """Speculative decoding also decodes single tokens, and the copies grow
+    with the reply; a ``fused_v1`` model in the m72 mode pays what it did."""
+    from mlx_vlm.apc_serial import SerialSlotPool
+
+    def charge(ws):
+        pool = SerialSlotPool.__new__(SerialSlotPool)
+        pool.workspace, pool.drafter, taken = ws, None, []
+        plan = SimpleNamespace(serial_bytes=lambda *a, **k: 0)
+        pool.manager = SimpleNamespace(memory_plan=plan)
+        pool.admit_working_set = lambda n: taken.append(n) or True
+        pool.admit_decode([], 8_000, CAPACITY, rows, budget=budget)
+        return taken[0]
+
     ws = _workspace(QWEN_27B, **TILED)
-    for keys in (1_024, 65_536, CAPACITY):
-        block = ws.step_bytes(rows, keys, verify=True)
-        assert block >= ws.step_bytes(1, keys, verify=True)
+    end = CAPACITY if budget is None else 8_000 + budget + rows
+    assert charge(ws) >= ws.step_bytes(1, end, verify=True) > 10**9
+    m72 = _workspace(QWEN_27B, tq4_mode=object(), attention_policy="fused_v1", **TQ4)
+    assert charge(m72) == m72.step_bytes(rows, 8_000 + rows, verify=True)
 
 
-def test_a_lone_rows_charge_grows_with_the_context_and_stays_below_a_joined_ones():
+def test_a_lone_rows_charge_grows_with_the_context_and_fits_the_load_check():
     ws = _workspace(QWEN_27B, **TILED)
     grid = range(1_024, CAPACITY + 1, 1_024)
     lone = [ws.step_bytes(1, keys) for keys in grid]
     assert lone == sorted(lone)
-    assert all(
-        ws.step_bytes(1, keys, joined=True) >= charge
-        for keys, charge in zip(grid, lone)
-    )
     assert ws.step_bytes(1, CAPACITY) < ws.load_bytes()  # the load check rules
+    capped = _workspace(QWEN_27B, attention_policy="fused_v1", **TILED)
+    assert capped.load_bytes() >= capped.step_bytes(1, CAPACITY, verify=True)
 
 
 def test_a_packed_chunks_tile_does_not_grow_with_the_context():
@@ -259,8 +275,6 @@ def test_a_joined_row_is_charged_the_layer_it_unpacks(keys, dtype):
     peak = _peak(build, q)
     ws = _workspace(QWEN_27B, dtype=dtype, **TILED)
     assert peak <= ws.attention_bytes(1, keys, joined=True)
-    # Its peers may leave: it never pays less than a lone row.
-    assert ws.step_bytes(1, keys, joined=True) >= ws.step_bytes(1, keys)
     kernel = _workspace(QWEN_27B, tq4_mode=object(), **TQ4)
     assert kernel.step_bytes(1, keys, joined=True) == kernel.step_bytes(1, keys)
 
@@ -380,7 +394,7 @@ def test_a_continuation_pays_a_joined_rows_step_from_the_start(pinned, holds):
     ledger.charge_for(
         prompt_tokens=100, max_tokens=50, key=("continuation", 1), holds=holds
     )
-    assert seen and set(seen) == {pinned}
+    assert seen and (True in seen) == pinned
     seen.clear()
     ledger.charge_for(prompt_tokens=100, max_tokens=50, key=None, holds=holds)
     assert set(seen) == {False}  # never in a batch

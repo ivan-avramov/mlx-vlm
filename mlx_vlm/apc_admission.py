@@ -508,12 +508,12 @@ class WorkerAdmission:
         # may be left alone but padded, when the peer that raised it has gone.
         joined = key is not None and bool(self._pinned_floor())
         if holds:
-            work = pool.step_workspace(1, tokens, joined=joined)
+            work = self._row_step(tokens, joined)
             embeds = 0
         else:
             work = max(
                 pool.prefill_workspace(prompt, prompt),
-                pool.step_workspace(1, tokens, joined=joined),
+                self._row_step(tokens, joined),
             )
             config = getattr(self.model, "config", None)
             text = getattr(config, "text_config", None) or config
@@ -525,10 +525,9 @@ class WorkerAdmission:
             # A batch attends over its padded width in every row: on the
             # pinned layout the join pays its own step and its peers' growth
             # at that width (measured: a short row beside one near the floor).
-            step = pool.step_workspace(1, width, joined=joined)
+            step = self._row_step(width, joined)
             widen = max(0, step - work) + sum(
-                max(0, step - pool.step_workspace(1, c.width, joined=joined))
-                for c in peers
+                max(0, step - self._row_step(c.width, joined)) for c in peers
             )
         # A checkpoint holds its pinned floor whole; the rest of it counts
         # against the unpinned layers' need.
@@ -571,6 +570,12 @@ class WorkerAdmission:
             pinned=int(pinned),
         )
 
+    def _row_step(self, width: int, joined: bool) -> int:
+        """A row's decode step; one that can be joined may also be left alone,
+        so it pays the larger of the two routes."""
+        step = self.pool.step_workspace(1, width, joined=joined)
+        return max(step, self.pool.step_workspace(1, width)) if joined else step
+
     # -- Fork (M87 s3, A 4): the price where joins and leaves go layer by layer
     def _layered(self, key: Any, holds: int, width: int) -> bool:
         """An ordinary group (it never pauses) on a layout whose engine joins
@@ -601,7 +606,9 @@ class WorkerAdmission:
             elements = int(getattr(pool, "decode_kv_elements", 0) or 0)
             chain = (_DEQUANT_F32_LAYERS * 4 + self._activation_bytes()) * elements
             share = max(chain * tokens, _IN_FLIGHT // 2)
-            step = max(int(pool.layer_floor_bytes), step + share)
+            # Its peers may leave: never less than a lone row's step.
+            lone = pool.step_workspace(1, width)
+            step = max(int(pool.layer_floor_bytes), step + share, lone)
         return int(pool.floor_bytes) + step
 
     def _layered_charge(self, prompt, tokens, width, peers, inputs, media, key):
