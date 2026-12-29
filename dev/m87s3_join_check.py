@@ -68,7 +68,9 @@ def _parse(argv):
     p.add_argument("--out")
     p.add_argument("--compare", nargs=2, metavar=("BASE", "REPAIR"))
     p.add_argument("--limit-gb", type=float, default=None, help="mx memory limit")
-    p.add_argument("--cache-limit-gb", type=float, default=2.0, help="the served allowance")
+    p.add_argument(
+        "--cache-limit-gb", type=float, default=2.0, help="the served allowance"
+    )
     p.add_argument("--lengths", default="2048,8192,32768")
     p.add_argument("--insert-steps", default="0,4,8")
     p.add_argument("--max-tokens", default="320,200,16", help="tokens per row")

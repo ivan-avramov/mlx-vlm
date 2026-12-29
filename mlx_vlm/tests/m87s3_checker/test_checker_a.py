@@ -21,7 +21,6 @@ import mlx_vlm
 from mlx_vlm import turboquant as tq
 from mlx_vlm.generate import ar
 from mlx_vlm.models import cache as kvcache
-from mlx_vlm.tests import _m87s3_tiny as tiny
 
 PKG = os.path.dirname(mlx_vlm.__file__)
 H, D = 2, 64
@@ -117,7 +116,11 @@ def capacity_ok(s, floor):
 # --------------------------------------------------------------------------
 # [I] randomised schedule of joins, decode steps and leaves vs the released code
 # --------------------------------------------------------------------------
-@pytest.mark.parametrize("codec", [{"bits": 4}, {"bits": 3.5}, {"bits": 4, "key_bits": 4, "value_bits": 3}], ids=["4", "3.5", "k4v3"])
+@pytest.mark.parametrize(
+    "codec",
+    [{"bits": 4}, {"bits": 3.5}, {"bits": 4, "key_bits": 4, "value_bits": 3}],
+    ids=["4", "3.5", "k4v3"],
+)
 @pytest.mark.parametrize("seed", range(10))
 def test_random_schedule_contents_equal_the_released_code(seed, codec, monkeypatch):
     monkeypatch.setitem(CODEC, "bits", codec["bits"])
@@ -136,7 +139,13 @@ def test_random_schedule_contents_equal_the_released_code(seed, codec, monkeypat
     def fresh_side():
         n = rnd.choice([1, 1, 2])
         used = rnd.choice(
-            [rnd.randint(2, 30), rnd.randint(30, floor or 60), floor - 1, floor, floor + 1]
+            [
+                rnd.randint(2, 30),
+                rnd.randint(30, floor or 60),
+                floor - 1,
+                floor,
+                floor + 1,
+            ]
         )
         used = max(2, used)
         pads = [rnd.randint(0, used - 1) if rnd.random() < 0.4 else 0 for _ in range(n)]
@@ -157,7 +166,9 @@ def test_random_schedule_contents_equal_the_released_code(seed, codec, monkeypat
             step(new, s)
             step(old, s)
         elif op == "leave" and new.batch_size > 1:
-            keep = sorted(rnd.sample(range(new.batch_size), rnd.randint(1, new.batch_size - 1)))
+            keep = sorted(
+                rnd.sample(range(new.batch_size), rnd.randint(1, new.batch_size - 1))
+            )
             arr = mx.array(keep, mx.int32)
             new.filter(arr)
             old.filter(arr)
@@ -261,7 +272,11 @@ def test_one_layer_peak_within_layer_copies_in_a_random_ordering(seed):
             rows = n
         else:
             continue
-        assert extra <= one * (rows + 1), (extra, one, rows)  # v0.3 A1 bound (was LAYER_COPIES)
+        assert extra <= one * (rows + 1), (
+            extra,
+            one,
+            rows,
+        )  # v0.3 A1 bound (was LAYER_COPIES)
         assert tq._state_length(group.keys) == floor
 
 
@@ -357,7 +372,9 @@ def test_leave_releases_old_layers_one_by_one_with_a_recurrent_layer():
     mx.eval(_arrays(tqc) + rec.cache)
     before = [snap(tq, tqc)]
     old = _weak_arrays(tqc) + [weakref.ref(x) for x in rec.cache]
-    expect = rec.cache[1][1:].tolist() if False else rec.cache[0][mx.array([1, 2])].tolist()
+    expect = (
+        rec.cache[1][1:].tolist() if False else rec.cache[0][mx.array([1, 2])].tolist()
+    )
     gb = _gb([rec, tqc], 3)
     del tqc
     ar.GenerationBatch.filter(gb, [1, 2])
@@ -564,7 +581,9 @@ def test_a_batch_shaped_checkpoint_resumed_into_a_group_joins_intact_and_is_rele
     joined = g2.prompt_cache[0]
     assert joined.batch_size == 3 and g2.uids[-1] == 11
     got = []
-    tq._map_state(tq._slice_state(joined.keys, joined._idx), lambda a, nd: got.append(a) or a)
+    tq._map_state(
+        tq._slice_state(joined.keys, joined._idx), lambda a, nd: got.append(a) or a
+    )
     pad = joined.left_padding.tolist()[2]
     assert pad == 50 - 37 and joined.offset.tolist()[2] == 37
     for a, b in zip(got, leaves):
@@ -586,7 +605,9 @@ def kvc(pads, used, floor, seed):
 
 def kv_read(c):
     return dict(
-        idx=c._idx, off=c.offset.tolist(), pad=c.left_padding.tolist(),
+        idx=c._idx,
+        off=c.offset.tolist(),
+        pad=c.left_padding.tolist(),
         k=None if c.keys is None else c.keys[..., : c._idx, :],
         v=None if c.values is None else c.values[..., : c._idx, :],
         cap=None if c.keys is None else c.keys.shape[2],
@@ -599,7 +620,9 @@ def kv_same(a, b):
     for key in ("k", "v"):
         assert (a[key] is None) == (b[key] is None)
         if a[key] is not None:
-            assert a[key].shape == b[key].shape and mx.array_equal(a[key], b[key]).item()
+            assert (
+                a[key].shape == b[key].shape and mx.array_equal(a[key], b[key]).item()
+            )
 
 
 @pytest.mark.parametrize("seed", range(16))
@@ -619,7 +642,9 @@ def test_last_layer_random_schedule_reads_as_upstream_and_never_outgrows_floor(s
     def side():
         rows = rnd.choice([1, 1, 2])
         used = max(2, rnd.choice([rnd.randint(2, floor), floor - 2, floor - 1, floor]))
-        pads = [rnd.randint(0, used - 1) if rnd.random() < 0.4 else 0 for _ in range(rows)]
+        pads = [
+            rnd.randint(0, used - 1) if rnd.random() < 0.4 else 0 for _ in range(rows)
+        ]
         pads[rnd.randrange(rows)] = 0
         s = nxt()
         tqe = build(tq, pads, used, floor, s)
@@ -690,7 +715,9 @@ def test_s2_leave_at_2048_with_two_padding_positions_stays_floor_for_both_layers
     gb = _gb(group, 2)
     ar.GenerationBatch.filter(gb, [1])
     for c in gb.prompt_cache:
-        assert (c.keys if isinstance(c, kvcache.BatchKVCache) else None) is None or c.keys.shape[2] == floor
+        assert (
+            c.keys if isinstance(c, kvcache.BatchKVCache) else None
+        ) is None or c.keys.shape[2] == floor
     kvl = gb.prompt_cache[1]
     assert kvl._idx == floor - 2 and kvl.keys.shape[2] == floor
     for _ in range(2):
@@ -724,8 +751,11 @@ def _ledger(**over):
     from mlx_vlm import apc_admission as ad
 
     pool = NS(
-        floor_bytes=1000, layer_floor_bytes=100, decode_kv_elements=8,
-        pinned_floor_bytes=0, workspace=NS(capacity=4096),
+        floor_bytes=1000,
+        layer_floor_bytes=100,
+        decode_kv_elements=8,
+        pinned_floor_bytes=0,
+        workspace=NS(capacity=4096),
         step_workspace=lambda rows, context, **kw: 10,
         prefill_workspace=lambda suffix, context, chunk=None: 50,
     )
@@ -790,8 +820,10 @@ def test_resumed_row_charge_beside_layered_peers_is_not_below_a_layered_row():
     price of a resumed row stays above the layered per-row price (floor + step
     share) at the same width, first-model sizes."""
     ad, led = _ledger(
-        floor_bytes=5_320_000_000, layer_floor_bytes=1_070_000_000,
-        pinned_floor_bytes=1_070_000_000, decode_kv_elements=2048,
+        floor_bytes=5_320_000_000,
+        layer_floor_bytes=1_070_000_000,
+        pinned_floor_bytes=1_070_000_000,
+        decode_kv_elements=2048,
         workspace=NS(capacity=262144),
     )
     led.model = NS(config=NS(hidden_size=5120))
