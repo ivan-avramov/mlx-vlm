@@ -1435,12 +1435,13 @@ The report names four incoming commits. Each is a reviewed adaptation; no conten
 
 ## 2026-12-30 sync — reviewed residual leads for `aaa362c0..d2fb697a`
 
-The wide report names 109 commits (111 before the merge). One incoming commit is new, and three older ones are gone.
+The wide report names 108 commits (111 before the merge). One incoming commit is new, and four older ones are gone.
 
 | Commit | Disposition and evidence |
 |---|---|
 | `206491fe` | Taken. One import line differs in `server/generation.py`: the fork does not import `generation_stream` there, because a worker resolves its own stream. `validate_pixel_limits` is imported, and `GenerationArguments.__post_init__` calls it as upstream does. |
 | `1c2ada51`, `860cad5c`, `94edef57` | Gone from the report. Their residual lines were the `prompt_utils.py` code the fork had replaced for C495. Upstream replaced the same lines in `b408b717` (#3056), and the fork takes upstream's version. |
+| `3a67c1df` | Gone from the report. The video formatter takes upstream's line: a clip belongs to a user turn. The fork's LFM3-only variant is retired, because a chat no longer gives a clip to another role. |
 
 Not in the report, and recorded because the fork does not use what it takes:
 

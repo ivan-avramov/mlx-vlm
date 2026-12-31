@@ -307,7 +307,9 @@ class TestApplyChatTemplateIntegration:
         )
 
         assert result["role"] == role
-        assert [part["type"] for part in result["content"]] == ["video", "text"]
+        # A clip belongs to a user turn (upstream since LFM3-Omni, 3a67c1df).
+        expected = ["video", "text"] if role == "user" else ["text"]
+        assert [part["type"] for part in result["content"]] == expected
 
     def test_gemma4_unified_formats_video_messages(self):
         """Gemma 4 Unified should use typed video content for HF templates."""

@@ -1158,12 +1158,11 @@ class MessageFormatter:
                 f"Got {len(fps_list)} fps values for {len(videos)} videos."
             )
 
-        # Fork: restrict video placeholders to user turns for LFM3 only.
-        # Older formatters accept explicit video on other roles.
+        # the videos belong to the user turn, not to a system prompt
         content = [
             MessageBuilder.video_message(v, max_pixels, f)
             for v, f in zip(videos, fps_list)
-            if role == "user" or self.model_name not in ("lfm3_vl", "lfm3_omni")
+            if role == "user"
         ]
         prompt_parts, explicit_images = self._content_parts(
             prompt,
