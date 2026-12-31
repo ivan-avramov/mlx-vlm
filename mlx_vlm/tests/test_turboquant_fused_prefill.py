@@ -186,3 +186,57 @@ def test_prefill_attention_none_when_killswitch_off():
         )
         is None
     )
+    # Upstream #3001 serves MSE keys with an array mask or none; the attention
+    # dispatch asks for None there too.
+    for mask in (None, mx.zeros((32, 256))):
+        assert (
+            cache.prefill_attention(
+                q,
+                keys_state=ks,
+                values_state=vs,
+                scale=1.0 / 16,
+                mask=mask,
+                packed_mse_keys=False,
+            )
+            is None
+        )
+
+
+@pytest.mark.parametrize("masked", [True, False])
+def test_dispatch_keeps_mse_keys_on_the_tiled_loop(masked, monkeypatch):
+    """Upstream #3001 made ``prefill_attention`` serve MSE keys with the scores
+    of every key held at once. The dispatch keeps the tiled loop: same bytes as
+    before that change, and memory bounded by the tile."""
+    import mlx_vlm.turboquant as tq
+    from mlx_vlm.models.base import scaled_dot_product_attention
+
+    T, L, D = 300, 7, 128
+    cache, ks, vs = build_cache(1, 2, T, D, bits=4, seed=3)
+    q = mx.array(
+        np.random.default_rng(4).standard_normal((1, 8, L, D)).astype(np.float32)
+    )
+    mask = None
+    if masked:
+        rows = mx.arange(T - L, T).reshape(L, 1)
+        mask = mx.where(rows >= mx.arange(T).reshape(1, T), 0.0, -mx.inf)
+    scale = 1.0 / math.sqrt(D)
+    tiled = cache.quantized_attention(
+        q, ks, vs, scale=scale, mask=mask, preserve_prefill_reductions=True
+    )
+    packed = cache.prefill_attention(
+        q, keys_state=ks, values_state=vs, scale=scale, mask=mask
+    )
+    # The two routes are different arithmetic, so the choice is observable.
+    assert packed is not None and not mx.array_equal(packed, tiled)
+
+    folded = []
+    score = tq._metal_mse_score
+    monkeypatch.setattr(
+        tq,
+        "_metal_mse_score",
+        lambda q_rot, *a, **k: folded.append(q_rot.shape[2]) or score(q_rot, *a, **k),
+    )
+    out = scaled_dot_product_attention(q, ks, vs, cache, scale=scale, mask=mask)
+    assert mx.array_equal(out, tiled)
+    # The packed route scores all 4 * L query rows of a head in one call.
+    assert 4 * L not in folded

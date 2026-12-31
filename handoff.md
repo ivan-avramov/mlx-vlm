@@ -10,7 +10,7 @@ closed in `98cfb0b6`, T2 in `069fab9c`. Open: T3.
 
 ## Context (read first)
 
-- **Repo:** `ivan-avramov/mlx-vlm`, a fork of `Blaizzy/mlx-vlm`. `main` is the only
+- **Repo:** `ivan-avramov/mlx-vlm`, a fork of `Neywa-Labs/mlx-vlm` (formerly `Blaizzy/mlx-vlm`). `main` is the only
   branch. Remotes: `origin` (push) and `upstream` (fetch only). Merge, never rebase.
   Push only when the operator says so. Rules live in `AGENTS.md`, history in
   `memory.md` (see the 2026-10-25 block for this sync), and upstream defects found here

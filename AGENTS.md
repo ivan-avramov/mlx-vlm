@@ -26,7 +26,7 @@ cat handoff.md 2>/dev/null                                   # the one handoff, 
 grep -cE '^mlx_vlm' .symbol-exclusions .deletion-exclusions .fork-marker-allowlist \
     .dead-helper-exclusions .body-divergence-exclusions .registry-exclusions \
     .call-argument-exclusions .upstream-test-copy-failures
-# expect 164, 672, 3, 2, 45, 33, 29, 200 (2026-12-22, sync aaa362c0) — see "Exclusion baselines" below
+# expect 164, 672, 3, 2, 45, 35, 30, 200 (2026-12-30, sync d2fb697a) — see "Exclusion baselines" below
 grep -cE '^mlx_vlm.*# baseline: pre-existing divergence, unreviewed' .symbol-exclusions
 # expect 0 — every remaining exclusion carries a real reason
 ```
@@ -40,7 +40,7 @@ in a subshell, `(cd mlx_vlm && ../.venv/bin/python -m pytest -q ./tests)`. After
 
 Nine gating audits, each with its own reviewed baseline. **These are the progress
 signal, not any report's count.** Counts below are entry lines (`grep -cE '^mlx_vlm'`)
-as of the 2026-12-22 sync to upstream `aaa362c0` (after v0.8.6); every entry carries a reviewed reason
+as of the 2026-12-30 sync to upstream `d2fb697a` (23 commits after v0.8.6); every entry carries a reviewed reason
 and zero carry the "pre-existing divergence, unreviewed" tag. Re-count after every merge
 and update this table in the merge commit when a number moves.
 
@@ -84,9 +84,10 @@ after any merge in which you convert an upstream call to a fork helper.
 
 ## Fork & branches
 
-A fork of Blaizzy/mlx-vlm. `main` is the only branch and carries local work on
-top of upstream. Two remotes: `origin` (`ivan-avramov/mlx-vlm`) and `upstream`
-(`Blaizzy/mlx-vlm`, push URL is `no_push`).
+A fork of Neywa-Labs/mlx-vlm (formerly `Blaizzy/mlx-vlm`). `main` is the only
+branch and carries local work on top of upstream. Two remotes: `origin`
+(`ivan-avramov/mlx-vlm`) and `upstream` (`git@github.com:Neywa-Labs/mlx-vlm.git`,
+push URL is `no_push`).
 
 **Merge, never rebase.** `main` is published and carries ~800 local commits plus
 ~90 merge commits; a rebase would replay all of them and flatten the merge

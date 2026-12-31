@@ -574,6 +574,9 @@ def scaled_dot_product_attention(
                 values_state=values,
                 scale=scale,
                 mask=mask,
+                # Fork: MSE keys take the tiled loop below, not upstream #3001's
+                # packed prefill (one score per key held at once).
+                packed_mse_keys=False,
             )
             if result is not None:
                 return result

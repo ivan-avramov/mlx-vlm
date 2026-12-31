@@ -45,8 +45,9 @@ from ..generate import (  # Fork: the fork's generation-engine re-exports (5e9b9
     _make_cache,
     wired_limit,
 )
-from ..generate.common import (
-    DiffusionRNG,  # Fork: workers resolve their stream locally.
+from ..generate.common import (  # Fork: workers resolve their stream locally.
+    DiffusionRNG,
+    validate_pixel_limits,
 )
 from ..generate.diffusion import (
     is_diffusion_model,
@@ -1293,16 +1294,7 @@ class GenerationArguments:
 
     def __post_init__(self):
         self.temperature = clamp_temperature(self.temperature)
-        for name in ("min_pixels", "max_pixels"):
-            value = getattr(self, name)
-            if value is not None and value <= 0:
-                raise ValueError(f"{name} must be positive")
-        if (
-            self.min_pixels is not None
-            and self.max_pixels is not None
-            and self.min_pixels > self.max_pixels
-        ):
-            raise ValueError("min_pixels must not exceed max_pixels")
+        validate_pixel_limits(self.min_pixels, self.max_pixels)
 
     def preprocessing_kwargs(self) -> dict:
         """Per-request image options; never mutate the shared processor."""

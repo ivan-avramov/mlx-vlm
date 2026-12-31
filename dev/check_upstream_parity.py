@@ -79,7 +79,7 @@ def main() -> int:
     except subprocess.CalledProcessError:
         print(
             f"error: {ref} not found. Add the upstream remote first:\n"
-            "    git remote add upstream git@github.com:Blaizzy/mlx-vlm.git\n"
+            "    git remote add upstream git@github.com:Neywa-Labs/mlx-vlm.git\n"
             "    git remote set-url --push upstream no_push\n"
             "    git fetch upstream",
             file=sys.stderr,

@@ -5807,6 +5807,8 @@ class _TurboQuantAttentionMixin:
         values_state=None,
         scale: float = 1.0,
         mask: Optional[mx.array] = None,
+        *,
+        packed_mse_keys: bool = True,  # Fork: False keeps MSE keys off this path.
     ) -> Optional[mx.array]:
         """Fast prefill: fold L queries into R dimension, reuse decode kernels.
         Avoids the expensive O(T×D²) dequantize rotation matmul."""
@@ -5823,10 +5825,22 @@ class _TurboQuantAttentionMixin:
                 queries, keys_state, values_state, scale=scale, mask=mask
             )
 
+        key_is_prod = isinstance(self.key_codec, _TurboQuantProdCodec) and isinstance(
+            keys_state, TurboQuantProdState
+        )
+        key_is_mse = isinstance(self.key_codec, _TurboQuantMSECodec) and isinstance(
+            keys_state, TurboQuantMSEState
+        )
+        if key_is_mse and not packed_mse_keys:
+            # Fork: upstream #3001's MSE-key branch below holds the scores of
+            # every key at once and folds the queries into the repeat axis. The
+            # attention dispatch in models/base.py asks for None instead, so its
+            # sink-free MSE prefill stays on the tiled loop: bounded memory and
+            # the outputs the TQ4 goldens pin (docs/upstream-bugs.md, item 16).
+            return None
         if not (
-            isinstance(self.key_codec, _TurboQuantProdCodec)
+            (key_is_prod or key_is_mse)
             and isinstance(self.value_codec, _TurboQuantMSECodec)
-            and isinstance(keys_state, TurboQuantProdState)
             and isinstance(values_state, TurboQuantMSEState)
         ):
             return None
@@ -5850,44 +5864,58 @@ class _TurboQuantAttentionMixin:
         if val_kernel is None:
             return None
 
-        # Multi-query score: unpack key ONCE per token, loop over L queries
-        mq_score = _multi_query_prod_score_kernel(
-            self.key_codec.mse_codec.bits,
-            n_repeats,
-            L,
-            dims_per_lane,
-        )
-        if mq_score is None:
-            return None
-
         grouped = (queries * scale).reshape(B, n_kv_heads, n_repeats, L, D)
-        qt = mx.matmul(grouped, self.key_codec.query_transform_t)
-        q_rot = qt[..., :D].reshape(B * n_kv_heads * n_repeats, L, D)
-        q_proj = qt[..., D:].reshape(B * n_kv_heads * n_repeats, L, D)
-
-        scores = mq_score(
-            inputs=[
-                q_rot,
-                q_proj,
-                keys_state.norms,
-                keys_state.mse_indices,
-                keys_state.residual_norms,
-                keys_state.qjl_signs,
-                self.key_codec.mse_codec.codebook,
-                self.key_codec.scale_array,
-            ],
-            template=[
-                ("Dim", D),
-                ("KMsePackedWidth", keys_state.mse_indices.shape[-1]),
-                ("KSignPackedWidth", keys_state.qjl_signs.shape[-1]),
-            ],
-            grid=(32, n_repeats, B * n_kv_heads * T),
-            threadgroup=(32, 1, 1),
-            output_shapes=[(B * n_kv_heads * n_repeats, L, T)],
-            output_dtypes=[mx.float32],
-        )[0]
-        # Reshape: (B*H*R, L, T) → (B, H, R, L, T)
-        scores = scores.reshape(B, n_kv_heads, n_repeats, L, T)
+        if key_is_prod:
+            # Multi-query score: unpack key ONCE per token, loop over L queries
+            mq_score = _multi_query_prod_score_kernel(
+                self.key_codec.mse_codec.bits,
+                n_repeats,
+                L,
+                dims_per_lane,
+            )
+            if mq_score is None:
+                return None
+            qt = mx.matmul(grouped, self.key_codec.query_transform_t)
+            q_rot = qt[..., :D].reshape(B * n_kv_heads * n_repeats, L, D)
+            q_proj = qt[..., D:].reshape(B * n_kv_heads * n_repeats, L, D)
+            scores = mq_score(
+                inputs=[
+                    q_rot,
+                    q_proj,
+                    keys_state.norms,
+                    keys_state.mse_indices,
+                    keys_state.residual_norms,
+                    keys_state.qjl_signs,
+                    self.key_codec.mse_codec.codebook,
+                    self.key_codec.scale_array,
+                ],
+                template=[
+                    ("Dim", D),
+                    ("KMsePackedWidth", keys_state.mse_indices.shape[-1]),
+                    ("KSignPackedWidth", keys_state.qjl_signs.shape[-1]),
+                ],
+                grid=(32, n_repeats, B * n_kv_heads * T),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(B * n_kv_heads * n_repeats, L, T)],
+                output_dtypes=[mx.float32],
+            )[0]
+            # Reshape: (B*H*R, L, T) → (B, H, R, L, T)
+            scores = scores.reshape(B, n_kv_heads, n_repeats, L, T)
+        else:
+            # Production MSE keys: fold all L queries into the repeat axis and
+            # reuse the tiled decode score kernel (keys are unpacked per token).
+            prepared = self.key_codec.prepare_queries(
+                grouped.reshape(B, n_kv_heads, n_repeats * L, D)
+            )
+            scores = _metal_mse_score(
+                prepared,
+                keys_state,
+                self.key_codec.bits,
+                self.key_codec.codebook,
+            )
+            if scores is None:
+                return None
+            scores = scores.reshape(B, n_kv_heads, n_repeats, L, T)
 
         # Apply mask (causal or explicit)
         if mask is not None:

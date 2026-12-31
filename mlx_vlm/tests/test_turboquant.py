@@ -615,9 +615,10 @@ def test_turboquant_quantized_attention_invariant_to_query_block_size():
 def test_turboquant_prefill_no_dequantize_called(monkeypatch):
     """quantized_attention must be used for TQ prefill; dequantize must not fire.
 
-    For kv_bits=3 (MSE+MSE codecs) prefill_attention always returns None, so
-    the dispatch must fall through to quantized_attention — never to the
-    full-context dequantize spike path.
+    For kv_bits=3 (MSE+MSE codecs) the dispatch gets None from
+    prefill_attention (it passes ``packed_mse_keys=False``), so it must fall
+    through to quantized_attention — never to the full-context dequantize
+    spike path.
     """
     keys = mx.random.normal((1, 2, 32, 32))
     values = mx.random.normal((1, 2, 32, 32))

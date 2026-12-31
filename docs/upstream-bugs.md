@@ -1,8 +1,9 @@
 # Upstream bugs found here — our own record of what comes from where
 
-Bugs that live in `Blaizzy/mlx-vlm` itself, not in this fork. Each was found while
-resolving a merge or draining an audit, and each is reproducible against
-`upstream/main` with no fork code involved. Item 4 is resolved upstream since v0.8.5.
+Bugs that live in `Neywa-Labs/mlx-vlm` (formerly `Blaizzy/mlx-vlm`) itself, not in
+this fork. Each was found while resolving a merge or draining an audit, and each is
+reproducible against `upstream/main` with no fork code involved. Item 4 is resolved
+upstream since v0.8.5, and the chat-template part of item 21 since `b408b717`.
 
 **This file is bookkeeping, and that is the whole of its purpose.** Its job is to
 stop each of these being re-investigated as a fork problem every time it surfaces in
@@ -12,7 +13,11 @@ defect, and to explain the divergences we carry *because* upstream is wrong. Two
 * **These are not to be filed with upstream.** Engaging upstream's issue tracker is
   out of scope for this fork (decided 2026-08-10). An earlier handoff invented that
   task; it was never asked for and nothing else in `AGENTS.md`, `upstream-gaps.md` or
-  `memory.md` ever proposed it. Don't re-propose it.
+  `memory.md` ever proposed it. Don't re-propose it. The one exception so far: the
+  fixes for items 20 to 23 were offered upstream as pull requests #3057, #3056, #3055
+  and #3054. As of the 2026-12-30 sync (`d2fb697a`) #3056 is merged and the other
+  three are open. Where one is merged, the fork takes upstream's version and retires
+  its own.
 * **Patched here only when something downstream needs it** (rule changed 2026-10-22 by
   the operator, the desktop app decision P600). A local fix to upstream code is a new permanent conflict
   site, so items 1-3, 5, 10, 11, 13 and 18, which block nothing, stay byte-identical to upstream. Items
@@ -542,6 +547,21 @@ this adaptation, run the unchanged A3 byte-parity tests in
 packed sink tests in `tests/test_batch_turboquant_attention.py` and
 `tests/test_cache.py`.
 
+Upstream `55feb9bb` (#3001, 2026-12-30 sync) adds the same folded layout to
+`prefill_attention` for MSE keys: every query row of a head goes into the repeat
+axis, and the scores of all keys are held at once. Upstream's fallback there was a
+full dequantization, so for upstream it saves memory. The fork's fallback is the
+tiled loop, so here it would cost memory and change the output: for one block of
+512 queries over 60,000 keys (8 query heads, 128 dimensions) the tiled loop peaks
+at 18 MiB and the packed route at 1,060 MiB, and the two differ by up to 7e-4 on
+random 4-bit states (measured on MLX 0.32.4). The method keeps upstream's branch.
+The attention dispatch in `models/base.py` passes `packed_mse_keys=False` and gets
+`None` for MSE keys, as before the merge. A string `"causal"` mask never took the
+new branch. Test: `test_dispatch_keeps_mse_keys_on_the_tiled_loop` in
+`tests/test_turboquant_fused_prefill.py`. The serial APC sizes a lone row by that
+tile (`apc_serial.packed_tile_from_cache`), so retire the flag only together with
+that accounting.
+
 ## 17. Qwen3-VL matmul patch projection changes Qwen3.5 vision output
 
 At upstream `e46fb77e`, the matmul path changes BF16 patch projection values.
@@ -590,7 +610,8 @@ is replaced by one of the same size, the cached part still matches and the answe
 about the old image. Seen live on two served models (2026-12-24).
 
 **Patched here (C493):** the state keeps a hash of the request's media and matches only
-when it is equal. Tests: `tests/test_session_media_identity_fork.py`.
+when it is equal. Tests: `tests/test_session_media_identity_fork.py`. Offered upstream
+as #3057, open at `d2fb697a`.
 
 ## 21. The second turn of a video chat fails
 
@@ -601,14 +622,24 @@ In the same area: a message that is only a video gets HTTP 400
 (`_ensure_effective_input`), and the instruction of a forced tool call goes to an older
 turn when the newest one is a list (`_with_tool_choice_instruction`).
 
-**Patched here (C495):** media stay on the turn they came with. Tests:
-`tests/test_chat_route_media_fork.py`.
+**Resolved upstream in part (2026-12-30 sync, `b408b717`, #3056):** upstream keeps
+videos, sounds and per-video frame rates on the turn they came with and asks for a
+forced tool call on the newest user turn. The fork's own copy of that fix (C495) in
+`prompt_utils.py` and `tools/policy.py` is retired: both hunks are upstream's now, and
+`tests/test_processors.py::TestChatMediaTurns` is the test. Two differences from the
+retired copy: `audio_url` parts count as sound, and the tool instruction is joined to
+the last text part of the turn (the fork added a part of its own).
+
+**Still patched here (C495):** a message that is only a video is accepted
+(`_ensure_effective_input` in `server/openai.py`), and the chat route hands audio and
+videos to the model. Tests: `tests/test_chat_route_media_fork.py`.
 
 ## 22. The video mode of one image processor is shared by all threads
 
 `models/nemotron_h_nano_omni`: the processor sets `_is_video_mode` on the image processor
 while it reads a video. An image that another thread reads at that moment gets the size
-rules of a video. **Patched here (C495):** the mode belongs to the thread.
+rules of a video. **Patched here (C495):** the mode belongs to the thread. Offered
+upstream as #3055, open at `d2fb697a`.
 
 ## 23. A compiled slice in `mistral_large4` fails when the cache grows
 
@@ -619,7 +650,8 @@ infer output shapes". The parametrization `[True-255]` of
 
 **Patched here (C498):** the slice stays outside. Test:
 `tests/test_mistral_large4_mask_fork.py`. `mx.take` inside the compiled function is no
-way out: on mlx 0.32.4 it gives wrong scores once the cache grows.
+way out: on mlx 0.32.4 it gives wrong scores once the cache grows. Offered upstream as
+#3054, open at `d2fb697a`.
 
 ## 24. Penalties do not see the tokens of a reused prefix
 

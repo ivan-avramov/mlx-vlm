@@ -1432,3 +1432,19 @@ The report names four incoming commits. Each is a reviewed adaptation; no conten
 | `68b45bb3`, `07500b6f` | One line each in `utils.py::load_processor`. The fork reads the config once, before the processor, so the Mistral 5 test on `model_type` uses that config. |
 | `a02fed97` | Taken. `_initialize_distributed` calls `_initialize_engine` (the model and the fork's serial engine) and synchronizes the worker's own generation stream. |
 | `860cad5c` | Taken. `requires_uniform_batch_acceptance` is a policy of the caches for Muse Glimmer. Fork callers that pass no cache get the uniform answer, which is the safe one. |
+
+## 2026-12-30 sync — reviewed residual leads for `aaa362c0..d2fb697a`
+
+The wide report names 109 commits (111 before the merge). One incoming commit is new, and three older ones are gone.
+
+| Commit | Disposition and evidence |
+|---|---|
+| `206491fe` | Taken. One import line differs in `server/generation.py`: the fork does not import `generation_stream` there, because a worker resolves its own stream. `validate_pixel_limits` is imported, and `GenerationArguments.__post_init__` calls it as upstream does. |
+| `1c2ada51`, `860cad5c`, `94edef57` | Gone from the report. Their residual lines were the `prompt_utils.py` code the fork had replaced for C495. Upstream replaced the same lines in `b408b717` (#3056), and the fork takes upstream's version. |
+
+Not in the report, and recorded because the fork does not use what it takes:
+
+| Commit | Disposition and evidence |
+|---|---|
+| `55feb9bb` | Every line is present. The attention dispatch in `models/base.py` passes `packed_mse_keys=False`, so MSE keys do not take the new branch of `prefill_attention` (`upstream-bugs.md`, item 16). Upstream's two tests call the method itself and pass unchanged. |
+| `d33c382e` | The two drafter capability flags are present. Nothing reads them in either tree, so the fork's refusal of batched MTP decoding is unchanged. |

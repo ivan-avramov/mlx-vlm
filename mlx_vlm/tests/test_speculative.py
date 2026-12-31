@@ -8538,6 +8538,53 @@ def test_thinking_budget_generation_matches_autoregressive(batch):
     assert drafter.draft_lens
 
 
+def test_dflash2_greedy_routes_through_candidate_selector(monkeypatch):
+    # Greedy (temperature=0) drafting must still run the DFlash2 candidate
+    # selector. Without an override, DFlash2 inherits DFlash's greedy shortcut,
+    # which argmaxes per-position logits and silently bypasses the selector —
+    # the drafter's whole mechanism — collapsing acceptance.
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import CandidateSelector
+
+    calls = {"select": 0}
+    original_select = CandidateSelector.select
+
+    def counting_select(self, *args, **kwargs):
+        calls["select"] += 1
+        return original_select(self, *args, **kwargs)
+
+    monkeypatch.setattr(CandidateSelector, "select", counting_select)
+
+    def decode(use_draft):
+        mx.random.seed(37)
+        target, drafter = dflash_target("dflash2"), dflash_drafter("dflash2")
+        options = (
+            dict(draft_model=drafter, draft_kind="dflash", draft_block_size=5)
+            if use_draft
+            else {}
+        )
+        tokens = [
+            token
+            for token, _ in generate_step(
+                mx.array([[4, 5, 6]]),
+                target,
+                None,
+                None,
+                max_tokens=16,
+                temperature=0,
+                **options,
+            )
+        ]
+        return tokens, drafter if use_draft else None
+
+    reference, _ = decode(use_draft=False)
+    calls["select"] = 0
+    drafted, drafter = decode(use_draft=True)
+
+    assert drafter.draft_lens  # the drafter actually proposed blocks
+    assert calls["select"] > 0  # greedy decoding exercised the selector
+    assert drafted == reference  # speculative decoding stayed lossless
+
+
 def test_custom_drafter_with_mtp_backbone(tmp_path):
     from mlx_vlm.speculative.drafters.mtp_split import get_mtp_splitter
 
@@ -9742,6 +9789,55 @@ def test_qwen_quantized_cache_ragged_rollback():
     assert kv.left_padding.tolist() == [1, 0]
 
 
+def qwen4_exp_language():
+    arch = module("models.qwen4_exp")
+    config = build_config(arch, model_case("qwen4_exp")["config"])
+    return arch.LanguageModel(config.text_config, config)
+
+
+def test_qwen4_exp_speculative_verify_matches_plain_forward():
+    mx.random.seed(13)
+    lm = qwen4_exp_language()
+    prompt, verify = mx.array([[1, 2, 3, 4]]), mx.array([[5, 6, 7]])
+    caches = lm.make_cache()
+    mx.eval(lm(prompt, cache=caches).logits)
+    out = lm(verify, cache=caches, capture_layer_ids=[0, 1], speculative_verify=True)
+    reference = lm.make_cache()
+    lm(prompt, cache=reference)
+    expected = lm(verify, cache=reference, capture_layer_ids=[0, 1])
+    equal(out.logits, expected.logits, atol=1e-4)
+    equal(out.hidden_states, expected.hidden_states, atol=1e-4)
+    lm.rollback_speculative_cache(caches, out.gdn_states, 1, block_size=3)
+    committed = lm.make_cache()
+    lm(mx.array([[1, 2, 3, 4, 5, 6]]), cache=committed)
+    probe = mx.array([[8]])
+    equal(lm(probe, cache=caches).logits, lm(probe, cache=committed).logits, atol=1e-4)
+
+
+def test_qwen4_exp_dflash_verify_hook_is_lossless():
+    mx.random.seed(17)
+    lm = qwen4_exp_language()
+    prompt, verify = mx.array([[1, 2, 3, 4]]), mx.array([[5, 6, 7, 8]])
+    caches = lm.make_cache()
+    mx.eval(lm(prompt, cache=caches).logits)
+    sampler = Mock(wraps=greedy)
+    captured, transaction, target_tokens = module(
+        "speculative.dflash"
+    )._dflash_verify_greedy(lm, verify, caches, [0], sampler)
+    sampler.assert_not_called()
+    assert [h.shape for h in captured] == [(1, 4, lm.args.hidden_size)]
+    reference = lm.make_cache()
+    lm(prompt, cache=reference)
+    reference_out = lm(verify, cache=reference, capture_layer_ids=[0])
+    equal(target_tokens, greedy(reference_out.logits))
+    equal(captured[0], reference_out.hidden_states[0], atol=1e-4)
+    lm.rollback_speculative_cache(caches, transaction, 2, block_size=4)
+    committed = lm.make_cache()
+    lm(mx.array([[1, 2, 3, 4, 5, 6, 7]]), cache=committed)
+    probe = mx.array([[9]])
+    equal(lm(probe, cache=caches).logits, lm(probe, cache=committed).logits, atol=1e-4)
+
+
 def test_lfm_ragged_rollback_matches_committed_prefixes():
     mx.random.seed(5)
     model = dflash_target("dspark-lfm2").language_model
@@ -9861,6 +9957,38 @@ def test_local_mask_tracks_cache_width():
     trimmed = align(mx.array([[[[False, True, True, False, True]]]]), 3)
     assert trimmed.tolist() == [[[[True, False, True]]]]
     assert align(trimmed, 5).tolist() == [[[[True, True, True, False, True]]]]
+
+
+@parametrize(
+    "family,reconcile",
+    [("qwen4_exp_mtp", True), ("deepseek_v4_mtp", True), ("gemma4_assistant", False)],
+)
+def test_drafter_batch_capabilities(family, reconcile):
+    model = module(f"speculative.drafters.{family}").Model
+    assert model.supports_continuous_batching is True
+    assert model.requires_verified_token_reconciliation is reconcile
+    if reconcile:
+        base = module("speculative.drafters.mtp_base").AutoregressiveMTPDraftModel
+        assert "supports_continuous_batching" not in vars(model)
+        assert "requires_verified_token_reconciliation" not in vars(model)
+        assert model.filter_batch is base.filter_batch
+        assert callable(model.accept_verified_tokens_batch)
+
+
+def test_mtp_filter_batch_reorders_seed_cache_and_positions():
+    drafter = module("speculative.drafters.mtp_base").AutoregressiveMTPDraftModel(NS())
+    drafter._seed_token = mx.array([[10], [20], [30]])
+    drafter._seed_hidden = mx.array([[[1]], [[2]], [[3]]])
+    drafter._next_position = mx.array([4, 5, 6])
+    keys = mx.arange(6).reshape(3, 1, 2, 1)
+    drafter._cache = [KVCache()]
+    drafter._cache[0].state = keys, keys + 10
+
+    drafter.filter_batch([2, 0])
+    assert drafter._seed_token.tolist() == [[30], [10]]
+    assert drafter._seed_hidden.tolist() == [[[3]], [[1]]]
+    assert drafter._next_position.tolist() == [6, 4]
+    equal(drafter._cache[0].state, (keys[[2, 0]], keys[[2, 0]] + 10))
 
 
 def test_filter_batch_keeps_padding_and_positions():
