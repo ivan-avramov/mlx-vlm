@@ -20,7 +20,10 @@ sys.path.insert(0, sys.argv[1])
 tempfile.gettempdir()  # Resolve Python's temporary-directory probe before auditing.
 root = pathlib.Path.cwd()
 kind = sys.argv[2]
-allowed_files = {root / 'monitoring' / name for name in ('mlx-serve.log', 'events.jsonl', 'requests.jsonl', 'memory.jsonl')} if kind == 'router' else set()
+# The manager takes one lock file per JSONL log (mlx-serve `jsonl.py`), so that managers sharing a log directory
+# cannot lose a record; the lock files are empty and live beside the logs.
+allowed_files = {root / 'monitoring' / name for name in ('mlx-serve.log', 'events.jsonl', 'requests.jsonl', 'memory.jsonl',
+    '.events.jsonl.lock', '.requests.jsonl.lock', '.memory.jsonl.lock')} if kind == 'router' else set()
 allowed_files.add(pathlib.Path(os.devnull))  # Discarded logging is not persistent state.
 allowed_dirs = {root / 'monitoring'} if kind == 'router' else set()
 activity = []
