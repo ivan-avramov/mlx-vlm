@@ -243,7 +243,7 @@ def test_dispatch_keeps_mse_keys_on_the_tiled_loop(masked, monkeypatch):
     assert 4 * L not in folded
 
 
-def _dense_reference(cache, ks, vs, q, scale, mask=None):
+def _unquantized_reference(cache, ks, vs, q, scale, mask=None):
     kd, vd = cache.dequantize(ks, vs)
     r = q.shape[1] // kd.shape[1]
     return mx.fast.scaled_dot_product_attention(
@@ -255,13 +255,15 @@ def _dense_reference(cache, ks, vs, q, scale, mask=None):
     )
 
 
-def test_dispatch_serves_values_narrower_than_keys():
+@pytest.mark.parametrize("fused", [False, True], ids=["default", "fused-opt-in"])
+def test_dispatch_serves_values_narrower_than_keys(fused):
     """Upstream #3001's MSE-key branch sizes the value kernel by the query width
     and raises here (docs/upstream-bugs.md, item 28). The dispatch does not
-    take that branch."""
+    take that branch. The fork's fused opt-in shaped its result by the query
+    width too and raised; it now leaves this layout to the tiled loop."""
     rng = np.random.default_rng(0)
     T, L = 40, 3
-    cache = TurboQuantKVCache(bits=4)
+    cache = TurboQuantKVCache(bits=4, fused_prefill=fused)
     ks, vs = cache.update_and_fetch(
         mx.array(rng.standard_normal((1, 2, T, 128)).astype(np.float32)),
         mx.array(rng.standard_normal((1, 2, T, 64)).astype(np.float32)),
@@ -272,7 +274,7 @@ def test_dispatch_serves_values_narrower_than_keys():
 
     out = scaled_dot_product_attention(q, ks, vs, cache, scale=scale, mask=None)
     assert out.shape == (1, 8, L, 64)
-    assert mad(out, _dense_reference(cache, ks, vs, q, scale)) < 5e-3
+    assert mad(out, _unquantized_reference(cache, ks, vs, q, scale)) < 5e-3
 
 
 def test_dispatch_serves_a_bias_per_query_head():
@@ -287,4 +289,4 @@ def test_dispatch_serves_a_bias_per_query_head():
     from mlx_vlm.models.base import scaled_dot_product_attention
 
     out = scaled_dot_product_attention(q, ks, vs, cache, scale=scale, mask=bias)
-    assert mad(out, _dense_reference(cache, ks, vs, q, scale, bias)) < 5e-3
+    assert mad(out, _unquantized_reference(cache, ks, vs, q, scale, bias)) < 5e-3

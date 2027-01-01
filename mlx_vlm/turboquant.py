@@ -5725,6 +5725,8 @@ class _TurboQuantAttentionMixin:
             and isinstance(keys_state, TurboQuantMSEState)
             and isinstance(values_state, TurboQuantMSEState)
             and D % 8 == 0
+            # The decomposed path shapes its result by the query width.
+            and self.value_codec.dim == D
             and int(self.key_codec.bits) in (3, 4)
             and int(self.value_codec.bits) in (3, 4)
         )
