@@ -612,15 +612,68 @@ _VIDEO_PARTS = ("video", "video_url", "input_video")
 _AUDIO_PARTS = ("audio", "input_audio", "audio_url")
 
 
-# Fork: the formats add a placeholder on a user turn only (one ignores the
-# role), so media given beside the messages is lost without one.
-def _warn_media_without_user_turn(images: int, audios: int, videos: int) -> None:
-    kinds = ((images, "image"), (audios, "sound"), (videos, "video"))
-    left = [f"{count} {kind}(s)" for count, kind in kinds if count]
+# Fork: the formats apply_chat_template returns the last message of.
+_LAST_MESSAGE_ONLY = ("paligemma", "florence2", "falcon_ocr")
+
+
+# Fork: upstream's test for a message that goes to the template as it is,
+# except that a user turn with empty tool fields is a user turn like any other.
+def _is_tool_message(message: Any, role: str) -> bool:
+    if not isinstance(message, dict):
+        return False
+    if role == "user":
+        return bool(message.get("tool_calls")) or (
+            message.get("tool_call_id") is not None
+        )
+    return "tool_calls" in message or "tool_call_id" in message or role == "tool"
+
+
+# Fork: whether a format adds a placeholder for one image, sound or clip to a
+# turn of this role. Read off the format itself, so it holds for every one.
+def _format_places(model_type: str, role: str, kind: str) -> bool:
+    media = {
+        "image": {"num_images": 1},
+        "sound": {"num_audios": 1},
+        "video": {"video": ["clip"]},
+    }[kind]
+
+    def parts(message):
+        content = message.get("content") if isinstance(message, dict) else message
+        if not isinstance(content, list):
+            return [("text", content)]
+        return [
+            (part.get("type"), part.get("text") if part.get("type") == "text" else "")
+            for part in content
+        ]
+
+    try:
+        return parts(get_message_json(model_type, "x", role, **media)) != parts(
+            get_message_json(model_type, "x", role)
+        )
+    except Exception:  # a warning must not fail a render
+        return True
+
+
+# Fork: media given beside the messages needs a turn that shows it. Nearly
+# every format adds a placeholder on a user turn only, so a prompt without one
+# loses the media, and upstream says nothing. ``role`` is the role of the turn
+# that took it; None: no turn did, or one the prompt does not show it on (a
+# tool message, or not the last message of a format that renders only that).
+def _warn_media_without_placeholder(
+    model_type: str, role: Optional[str], images: int, audios: int, videos: int
+) -> None:
+    left = [
+        f"{count} {kind}(s)"
+        for count, kind in ((images, "image"), (audios, "sound"), (videos, "video"))
+        if count
+        # A format that marks no such media leaves it to its processor.
+        and _format_places(model_type, "user", kind)
+        and not (role is not None and _format_places(model_type, role, kind))
+    ]
     if left:
         logger.warning(
-            "No user turn carries the %s given beside the messages; "
-            "most formats add no placeholder, and the model does not see them.",
+            "The prompt has no placeholder for the %s given beside the "
+            "messages: no turn of it can carry them.",
             ", ".join(left),
         )
 
@@ -1627,16 +1680,19 @@ def apply_chat_template(
     elif isinstance(prompt, dict):
         # Single dict prompt
         role = prompt.get("role", "user")
-        if "tool_calls" in prompt or "tool_call_id" in prompt or role == "tool":
+        is_tool_message = _is_tool_message(prompt, role)  # Fork
+        if is_tool_message or role != "user":  # Fork: not a user's turn; say so.
+            videos = kwargs.get("video") or []
+            _warn_media_without_placeholder(
+                model_type,
+                None if is_tool_message else role,
+                num_images,
+                num_audios,
+                len(videos) if isinstance(videos, (list, tuple)) else 1,
+            )
+        if is_tool_message:
             messages.append(_format_tool_message(prompt, model_type))
         else:
-            if role != "user":  # Fork: the one turn is not a user's; say so.
-                videos = kwargs.get("video") or []
-                _warn_media_without_user_turn(
-                    num_images,
-                    num_audios,
-                    len(videos) if isinstance(videos, (list, tuple)) else 1,
-                )
             messages.append(
                 get_message_json(
                     model_type,
@@ -1653,22 +1709,25 @@ def apply_chat_template(
         # last user message for backward compatibility.
         last_user_idx = -1
         # Fork: upstream takes the last turn that is not a system, assistant or
-        # tool turn (a developer turn, say), and the formats add no placeholder
-        # there. The last user turn takes the media; upstream's choice stands
-        # only where there is no user turn (docs/upstream-bugs.md, item 25).
-        last_other_idx = -1
+        # tool turn. That can be a developer turn or a tool message of a user,
+        # and nearly every format adds no placeholder there. The last turn a
+        # user's own formatting applies to takes the media instead; upstream's
+        # choice stands where there is none, and for the formats that render
+        # their last message only (docs/upstream-bugs.md, item 25).
+        formatted_user_idx = -1
         explicit_image_counts = [0] * len(prompt)
         explicit_video_counts = [0] * len(prompt)
         explicit_audio_counts = [0] * len(prompt)
         for i, p in enumerate(prompt):
             if isinstance(p, str):
                 last_user_idx = i
+                formatted_user_idx = i  # Fork
             elif (rc := _get_role_content(p)) is not None:
                 role, content = rc
-                if role == "user":
+                if role not in ("system", "assistant", "tool"):
                     last_user_idx = i
-                elif role not in ("system", "assistant", "tool"):
-                    last_other_idx = i
+                if role == "user" and not _is_tool_message(p, role):  # Fork
+                    formatted_user_idx = i
                 # Tool content is passed through, but its image markers still
                 # consume side-channel images and must not be added to a user turn.
                 if role not in ("system", "assistant") or (
@@ -1685,9 +1744,9 @@ def apply_chat_template(
                         content, _AUDIO_PARTS
                     )
 
-        has_user_turn = last_user_idx >= 0  # Fork: see last_other_idx above.
-        if not has_user_turn:
-            last_user_idx = last_other_idx
+        # Fork: see formatted_user_idx above.
+        if formatted_user_idx >= 0 and model_type not in _LAST_MESSAGE_ONLY:
+            last_user_idx = formatted_user_idx
 
         def _allocate_media_counts(explicit_counts, total_count):
             remaining = max(total_count - sum(explicit_counts), 0)
@@ -1701,8 +1760,23 @@ def apply_chat_template(
         videos = kwargs.get("video") or []
         videos = list(videos) if isinstance(videos, (list, tuple)) else [videos]
         video_counts = _allocate_media_counts(explicit_video_counts, len(videos))
-        if not has_user_turn:  # Fork: nothing may have been placed; say so.
-            _warn_media_without_user_turn(
+        # Fork: say so where the turn that took the unmarked media does not
+        # show it. The role is None where the prompt cannot (see the helper).
+        shows_taker = last_user_idx >= 0 and (
+            model_type not in _LAST_MESSAGE_ONLY or last_user_idx == len(prompt) - 1
+        )
+        if not (shows_taker and last_user_idx == formatted_user_idx):
+            taker_role = None
+            if shows_taker:
+                taker = prompt[last_user_idx]
+                taker_role = (
+                    "user" if isinstance(taker, str) else _get_role_content(taker)[0]
+                )
+                if _is_tool_message(taker, taker_role):
+                    taker_role = None
+            _warn_media_without_placeholder(
+                model_type,
+                taker_role,
                 max(num_images - sum(explicit_image_counts), 0),
                 max(num_audios - sum(explicit_audio_counts), 0),
                 max(len(videos) - sum(explicit_video_counts), 0),
@@ -1744,9 +1818,7 @@ def apply_chat_template(
                 role, content = role_content
                 # Tool-calling messages: pass through as-is to preserve
                 # tool_calls, tool_call_id, name for the Jinja template.
-                has_tool_metadata = isinstance(p, dict) and (
-                    "tool_calls" in p or "tool_call_id" in p or role == "tool"
-                )
+                has_tool_metadata = _is_tool_message(p, role)  # Fork
                 if has_tool_metadata:
                     messages.append(_format_tool_message(p, model_type))
                 else:

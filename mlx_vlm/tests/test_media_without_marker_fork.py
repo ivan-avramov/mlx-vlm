@@ -70,6 +70,9 @@ def test_a_marked_clip_keeps_its_turn():
     assert placed(messages, "video") == [1, 0, 0, 0]
 
 
+WARNING = "The prompt has no placeholder for the"
+
+
 @pytest.mark.parametrize(
     "prompt",
     [
@@ -95,13 +98,120 @@ def test_without_a_user_turn_nothing_is_placed_and_a_warning_says_so(prompt, cap
         messages = render("qwen3_5", prompt, video="v.mp4", num_images=2)
     assert sum(placed(messages, "video")) == 0
     assert sum(placed(messages, "image")) == 0
-    assert "No user turn carries the 2 image(s), 1 video(s)" in caplog.text
+    assert f"{WARNING} 2 image(s), 1 video(s)" in caplog.text
 
 
-def test_without_a_user_turn_upstreams_choice_of_turn_stands():
-    """One format ignores the role; it keeps the picture upstream gives it."""
-    messages = render("paligemma", [SYSTEM, DEVELOPER], num_images=1)
-    assert messages == ["s", "<image>be brief"]
+EMPTY_TOOL_FIELDS = [
+    {"tool_calls": []},
+    {"tool_calls": None},
+    {"tool_call_id": None},
+    {"tool_calls": [], "tool_call_id": None},
+]
+
+
+@pytest.mark.parametrize("fields", EMPTY_TOOL_FIELDS)
+@pytest.mark.parametrize("as_list", [True, False])
+def test_a_user_turn_with_empty_tool_fields_is_a_user_turn(fields, as_list, caplog):
+    """Upstream passes it through as a tool message, which shows no media."""
+    user = {**USER, **fields}
+    prompt = [user, DEVELOPER] if as_list else user
+    with caplog.at_level(logging.WARNING, logger="mlx_vlm.prompt_utils"):
+        messages = render("qwen3_vl", prompt, video="v.mp4", num_images=1)
+    assert placed(messages, "video")[0] == 1
+    assert placed(messages, "image")[0] == 1
+    assert sum(placed(messages, "video")) == sum(placed(messages, "image")) == 1
+    assert messages[0] == render("qwen3_vl", USER, video="v.mp4", num_images=1)[0]
+    assert WARNING not in caplog.text
+
+
+CALL = {"id": "1", "type": "function", "function": {"name": "f", "arguments": {}}}
+TOOL_MESSAGES = {
+    "tool": {"role": "tool", "content": "result", "tool_call_id": "1"},
+    "assistant-call": {"role": "assistant", "content": "", "tool_calls": [CALL]},
+    "user-call": {"role": "user", "content": "look", "tool_calls": [CALL]},
+    "user-result": {"role": "user", "content": "result", "tool_call_id": "1"},
+}
+
+
+@pytest.mark.parametrize("name", sorted(TOOL_MESSAGES))
+@pytest.mark.parametrize("shape", ["one", "list", "before-developer"])
+def test_a_tool_message_shows_no_media_and_a_warning_says_so(name, shape, caplog):
+    """It goes to the template as it is. Upstream gives it the media in silence."""
+    message = TOOL_MESSAGES[name]
+    prompt = {
+        "one": message,
+        "list": [message],
+        "before-developer": [message, DEVELOPER],
+    }[shape]
+    with caplog.at_level(logging.WARNING, logger="mlx_vlm.prompt_utils"):
+        messages = render("qwen3_vl", prompt, video="v.mp4", num_images=1)
+    assert sum(placed(messages, "video")) == sum(placed(messages, "image")) == 0
+    assert f"{WARNING} 1 image(s), 1 video(s)" in caplog.text
+
+
+def test_a_tool_message_after_a_user_turn_leaves_the_media_there(caplog):
+    tool = TOOL_MESSAGES["tool"]
+    with caplog.at_level(logging.WARNING, logger="mlx_vlm.prompt_utils"):
+        messages = render("qwen3_vl", [USER, ASSISTANT, tool], video="v.mp4")
+    assert placed(messages, "video") == [1, 0, 0]
+    assert WARNING not in caplog.text
+
+
+# What apply_chat_template returned at 6fd8fb5d, before the fork chose the
+# turn: these formats render their last message only, and upstream's choice of
+# turn stands for them.
+LAST_MESSAGE_FORMATS = {
+    "paligemma": {
+        "user-developer": "<image>be brief",
+        "developer": "<image>be brief",
+        "one-developer": "<image>be brief",
+        "user-assistant": "ok",
+        "system-user": "<image>look",
+        "user-developer-user": "<image>look",
+        "developer-user-assistant": "ok",
+        "text": "<image>look",
+    },
+    "florence2": {
+        "user-developer": "be brief",
+        "developer": "be brief",
+        "one-developer": "be brief",
+        "user-assistant": "ok",
+        "system-user": "look",
+        "user-developer-user": "look",
+        "developer-user-assistant": "ok",
+        "text": "look",
+    },
+}
+LAST_MESSAGE_FORMATS["falcon_ocr"] = LAST_MESSAGE_FORMATS["florence2"]
+LAST_MESSAGE_PROMPTS = {
+    "user-developer": [USER, DEVELOPER],
+    "developer": [DEVELOPER],
+    "one-developer": DEVELOPER,
+    "user-assistant": [USER, ASSISTANT],
+    "system-user": [SYSTEM, USER],
+    "user-developer-user": [USER, DEVELOPER, USER],
+    "developer-user-assistant": [DEVELOPER, USER, ASSISTANT],
+    "text": "look",
+}
+# The prompts whose picture is on a message that is not rendered.
+NOT_RENDERED = ("user-assistant", "developer-user-assistant")
+
+
+@pytest.mark.parametrize("model_type", sorted(LAST_MESSAGE_FORMATS))
+@pytest.mark.parametrize("name", sorted(LAST_MESSAGE_PROMPTS))
+def test_a_format_that_renders_its_last_message_keeps_its_prompt(
+    model_type, name, caplog
+):
+    """The rendered string, not the messages: the marker must reach it."""
+    with caplog.at_level(logging.WARNING, logger="mlx_vlm.prompt_utils"):
+        rendered = apply_chat_template(
+            None, {"model_type": model_type}, LAST_MESSAGE_PROMPTS[name], num_images=1
+        )
+    assert rendered == LAST_MESSAGE_FORMATS[model_type][name]
+    # The warning follows what the prompt holds. A format that marks no
+    # picture at all leaves it to its processor and is not warned about.
+    lost = model_type == "paligemma" and name in NOT_RENDERED
+    assert (f"{WARNING} 1 image(s)" in caplog.text) == lost
 
 
 @pytest.mark.parametrize(
@@ -112,14 +222,18 @@ def test_without_a_user_turn_upstreams_choice_of_turn_stands():
         (SYSTEM, {}),
         (USER, {"video": "v.mp4"}),
         ("look", {"num_audios": 1}),
+        # This format has no clips at all: nothing to say about their turn.
+        ([SYSTEM], {"video": "v.mp4", "model_type": "gemma3"}),
     ],
 )
 def test_no_warning_where_a_user_turn_takes_it_or_nothing_is_given(
     prompt, media, caplog
 ):
+    media = dict(media)
+    model_type = media.pop("model_type", "qwen3_5")
     with caplog.at_level(logging.WARNING, logger="mlx_vlm.prompt_utils"):
-        render("qwen3_5", prompt, **media)
-    assert "No user turn" not in caplog.text
+        render(model_type, prompt, **media)
+    assert WARNING not in caplog.text
 
 
 CODE = "    value = 1"
