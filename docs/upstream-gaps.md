@@ -1452,8 +1452,9 @@ Not in the report, and recorded because the fork does not use what it takes:
 
 ## 2026-12-31 — review of the 2026-12-30 sync
 
-The wide report names 109 commits. One is new, and it is the fork's own edit.
+The wide report names 110 commits. Two are new, and both are the fork's own edits.
 
 | Commit | Disposition and evidence |
 |---|---|
-| `b408b717` | Two lines in `tools/policy.py`: upstream's `f"{...}\n\n{instruction}".strip()`. The fork joins the instruction without stripping the user's text (`upstream-bugs.md`, item 26). In `prompt_utils.py` the same commit's choice of the turn for unmarked media is now the fork's (item 25); its line is still present as the `elif` branch. |
+| `b408b717` | Two lines in `tools/policy.py`: upstream's `f"{...}\n\n{instruction}".strip()`. The fork joins the instruction without stripping the user's text (`upstream-bugs.md`, item 26). In `prompt_utils.py` the same commit's choice of the turn for unmarked media is kept as it is, and the fork's choice is added beside it (item 25). |
+| `e2e9e670` | Two lines in `prompt_utils.py`: the test for a message that is passed to the template as a tool message. The fork's `_is_tool_message` is the same test, except that a user turn with empty tool fields is a user turn (item 25). |

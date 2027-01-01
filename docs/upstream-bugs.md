@@ -566,8 +566,8 @@ that accounting.
 **What the flag does not cover.** It keeps MSE keys off upstream's new branch, no
 more. "The dispatch stays on the tiled loop" holds in the default configuration
 only. With the fork's own opt-in (`TQ_FUSED_PREFILL=1`, or `fused_prefill=True`) an
-eligible cache (MSE keys and values, 3 or 4 bits, a width that is a multiple of 8)
-takes `mse_prefill` before the flag is read, and that path also holds every score:
+eligible cache (MSE keys and values, 3 or 4 bits, a width that is a multiple of 8,
+values as wide as the keys) takes `mse_prefill` before the flag is read, and that path also holds every score:
 about 2.2 GiB against 48 MiB for the geometry above (measured, the same before and
 after the merge). `packed_tile_from_cache` already answers `(0, 0)` for such a
 cache. A product-key cache (`TQ_KV_QUANT_MODE=prod`) takes upstream's older branch
@@ -691,24 +691,43 @@ the code, not run. **Not patched yet (C497).**
 
 `apply_chat_template` (`prompt_utils.py`, upstream `d2fb697a`) gives images, sounds and
 videos that come beside the messages to the last turn that is not a system, assistant
-or tool turn. That can be a developer turn, or any other role. The formats add a
-placeholder on a user turn only (`paligemma` ignores the role), so after
-`[user, developer]` the media gets no placeholder and the model never sees it. Nothing
-is reported. For images and sounds this is so on the fork before the sync too. For
-videos the fork placed the clip on the developer turn until its video formatter took
-upstream's user-only rule (2026-12-30 follow-up); from then on the clip was dropped as
-upstream drops it.
+or tool turn. That can be a developer turn, any other role, or a user message that
+carries tool fields and is passed to the template as it is. No format adds a
+placeholder there, except that `paligemma` adds its image marker on any role (checked
+for all 113 formats). So after `[user, developer]` the media gets no placeholder and
+the model never sees it. Nothing is reported. For images and sounds this is so on the
+fork before the sync too. For videos the fork placed the clip on the developer turn
+until its video formatter took upstream's user-only rule (2026-12-30 follow-up); from
+then on the clip was dropped as upstream drops it.
 
-**Patched here:** the last user turn takes such media. Where a chat has no user turn,
-upstream's choice stands, so nothing is placed (one format aside), and the fork logs a
-warning that names what was left out. The same warning covers a single message that is
-not a user's. Tests: `tests/test_media_without_marker_fork.py`.
+**Patched here:**
 
-The server's routes do not depend on this (read in the code, not run against a
-server): the chat route takes media from user turns only and leaves a marker for each
-part, the responses route marks its images, and a marked part keeps its turn. It
-matters for `generate`, `stream_generate` and the CLI, which give media beside the
-messages.
+- The last user turn that is formatted as one takes such media. A user turn whose tool
+  fields are empty (`tool_calls: []`, `tool_call_id: null`) is formatted as a user
+  turn; upstream passes it through as a tool message.
+- Where a prompt has no such turn, upstream's choice stands, and so it does for the
+  three formats that render their last message only (`paligemma`, `florence2`,
+  `falcon_ocr`): their rendered prompt is what it was.
+- A warning names the media that got no placeholder. It is raised only where the
+  format would have marked that media on a user turn and the turn that took it does
+  not show it: no turn, a tool message, a role the format adds nothing for, or a
+  message the format does not render. It covers a single message as well as a list.
+
+Tests: `tests/test_media_without_marker_fork.py`.
+
+**What the server's routes do** (read in the code, not run against a server). The chat
+route takes media from user turns only and leaves a marker for each part, the
+responses route marks its images, and a marked part keeps its turn. One case is not
+covered by that, and it is not patched: for a processor without native video the chat
+route samples the clip into frames and gives them as unmarked images
+(`resolve_video_inputs`), while the message keeps its video marker, which such a format
+ignores. The frames then go to the last user turn. With an earlier turn that held the
+clip and a later question, both frame placeholders are on the later question
+(reproduced for `gemma3`, the same before the sync). To fix it, the route would have
+to leave one image marker per frame on the turn of the clip.
+
+Beside the server this item matters for `generate`, `stream_generate` and the CLI,
+which give media beside the messages.
 
 ## 26. A forced tool call strips the start of the user's text
 
@@ -723,34 +742,49 @@ retired copy had added a part of its own and left the text alone.
 gives the instruction alone, as before. Upstream's placement is unchanged. Tests:
 `tests/test_media_without_marker_fork.py` (the three `test_a_forced_tool_call_*`).
 
-## 27. The EOS stop of direct DFlash generation
+## 27. The DFlash round loops commit before they stop, and the EOS stop of direct generation
 
-Upstream `7de942d0` (#1834) gives `_dflash_rounds` and `_dflash_rounds_batch` the
-model's EOS ids from `run_speculative_rounds`. Three defects, each reproduced on
-`d2fb697a` with the real round loops and a stand-in verifier:
+Three defects, each reproduced with the real round loops and a stand-in verifier. The
+first is in the loops themselves and is older than `7de942d0`; the other two came with
+it (#1834), which gives `_dflash_rounds` and `_dflash_rounds_batch` the model's EOS ids
+from `run_speculative_rounds`.
 
 - **The cache holds more than was emitted.** A round commits its accepted block
-  before it emits. With the bonus `10` and the accepted drafts `[99, 21, 22]`, where
-  `99` is EOS, the loop emits `99` and returns, and the cache holds
-  `10, 99, 21, 22`. A caller that stopped on EOS itself had the same cache before this
-  commit; the loop now does it for every caller. The batched loop also yields one
-  empty step (`[None]`) for each token of the block after EOS.
+  before it emits a token of it. With the first token `10` and the accepted drafts
+  `[99, 21, 22]`, where `99` is EOS, the cache holds `10, 99, 21, 22` when `99` is
+  emitted. Whatever ends the generation there leaves two tokens in the cache that
+  nobody received: the caller's own stop (the same before `7de942d0`), the server's
+  `stop_check`, or since `7de942d0` the loop's EOS set. With that set the batched loop
+  also yields one empty step (`[None]`) for each token of the block after EOS.
 - **A row that ends is not removed from every cache.** The batched loop filters the
   caches that have a `filter` method and skips the others. `KVCache` has none and
   `ArraysCache` has one, and a `qwen3_5` cache holds both. With the first tokens
-  `[EOS, 10]` the first verify gets one input row, one `ArraysCache` row and two
-  `KVCache` rows.
+  `[EOS, 10]` and an EOS set, the first verify gets one input row, one `ArraysCache`
+  row and two `KVCache` rows.
 - **The model's EOS overrides the caller's stop.** `generate(stopping_criteria=...)`
-  replaces the stop rule, but the rounds still end at the config's EOS. The outer loop
-  then reports `finish_reason="length"`.
+  replaces the stop rule, but with the EOS set the rounds still end at the config's
+  EOS. The outer loop then reports `finish_reason="length"`.
 
-**Not patched here.** The code runs only when an EOS set is given, and only
-`generate_step` gives one (`generate`, `stream_generate` and the CLI with
-`--draft-kind dflash`). The server's rounds (`run_speculative_server_rounds`) give
-none and stop through `stop_check`; `tests/test_dflash_eos_fork.py` pins that. The
-stack's registry selects `mtp` drafters only. Patch it when a direct DFlash caller
-appears: cut the walk at EOS before the commit, filter or refuse caches without
-`filter`, and take the stop rule from the caller.
+**What reaches the server.** The first defect does: `run_speculative_server_rounds`
+runs the same loops, and the block is committed before `stop_check` sees its tokens
+(`test_the_servers_round_has_committed_its_block_when_stop_check_ends_it`). It does no
+harm there, because `SpeculativeGenerationBatch` drops its prompt cache when its rows
+have ended and nothing reads it again
+(`test_the_servers_batch_drops_that_cache_when_it_ends`). The other two do not: the
+server's wrapper gives the loops no EOS set, even when it is given one
+(`test_the_servers_rounds_stop_by_stop_check_alone`), its batch cache factory turns a
+`KVCache` into a `BatchKVCache`, which has `filter` (read in the code), and the inline
+path never takes a DFlash drafter. All three
+tests are in `tests/test_dflash_eos_fork.py`. The stack's registry selects `mtp`
+drafters only.
+
+**Who is harmed.** A direct caller (`generate_step`, `generate`, `stream_generate`,
+the CLI with `--draft-kind dflash`) that keeps the prompt cache after the generation:
+the cache is longer than the tokens it was given.
+
+**Not patched here.** Patch it when such a caller appears: apply the stop rule to the
+walk before the commit, filter or refuse caches without `filter`, and take the stop
+rule from the caller.
 
 ## 28. The MSE-key branch of `prefill_attention` raises for two layouts
 
@@ -769,8 +803,16 @@ method and through upstream's own dispatch:
 
 **Not patched here.** Before `55feb9bb` the method answered `None` for MSE keys and
 the caller fell back. The fork's dispatch still gets `None` (`packed_mse_keys=False`)
-and aligns the mask itself (`align_attention_mask_to_scores`), so both layouts give
-the unquantized reference result there: `test_dispatch_serves_values_narrower_than_keys` and
+and aligns the mask itself (`align_attention_mask_to_scores`), so in the default
+configuration both layouts give the unquantized reference result there:
+`test_dispatch_serves_values_narrower_than_keys[default]` and
 `test_dispatch_serves_a_bias_per_query_head` in
 `tests/test_turboquant_fused_prefill.py`. A direct call of the method raises, and so
 does the opt-in product-key mode with such a mask. Nothing served takes either.
+
+**The fork's own opt-in had the first layout wrong too.** With `TQ_FUSED_PREFILL=1`
+the decomposed prefill (`_mse_prefill_decomposed`, fork code, older than this sync)
+shaped its result by the query width and raised for values narrower than keys
+(`Cannot reshape array of size 1536 into shape (1,8,3,128)`), through the dispatch as
+well. Patched: such a cache is not eligible for that path and takes the tiled loop
+(`test_dispatch_serves_values_narrower_than_keys[fused-opt-in]`).
