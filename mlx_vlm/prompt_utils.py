@@ -612,6 +612,19 @@ _VIDEO_PARTS = ("video", "video_url", "input_video")
 _AUDIO_PARTS = ("audio", "input_audio", "audio_url")
 
 
+# Fork: the formats add a placeholder on a user turn only (one ignores the
+# role), so media given beside the messages is lost without one.
+def _warn_media_without_user_turn(images: int, audios: int, videos: int) -> None:
+    kinds = ((images, "image"), (audios, "sound"), (videos, "video"))
+    left = [f"{count} {kind}(s)" for count, kind in kinds if count]
+    if left:
+        logger.warning(
+            "No user turn carries the %s given beside the messages; "
+            "most formats add no placeholder, and the model does not see them.",
+            ", ".join(left),
+        )
+
+
 def _content_media_count(content: Any, media_types: tuple[str, ...]) -> int:
     if not isinstance(content, list):
         return 0
@@ -1617,6 +1630,13 @@ def apply_chat_template(
         if "tool_calls" in prompt or "tool_call_id" in prompt or role == "tool":
             messages.append(_format_tool_message(prompt, model_type))
         else:
+            if role != "user":  # Fork: the one turn is not a user's; say so.
+                videos = kwargs.get("video") or []
+                _warn_media_without_user_turn(
+                    num_images,
+                    num_audios,
+                    len(videos) if isinstance(videos, (list, tuple)) else 1,
+                )
             messages.append(
                 get_message_json(
                     model_type,
@@ -1632,6 +1652,11 @@ def apply_chat_template(
         # Any legacy side-channel media without markers remains attached to the
         # last user message for backward compatibility.
         last_user_idx = -1
+        # Fork: upstream takes the last turn that is not a system, assistant or
+        # tool turn (a developer turn, say), and the formats add no placeholder
+        # there. The last user turn takes the media; upstream's choice stands
+        # only where there is no user turn (docs/upstream-bugs.md, item 25).
+        last_other_idx = -1
         explicit_image_counts = [0] * len(prompt)
         explicit_video_counts = [0] * len(prompt)
         explicit_audio_counts = [0] * len(prompt)
@@ -1640,8 +1665,10 @@ def apply_chat_template(
                 last_user_idx = i
             elif (rc := _get_role_content(p)) is not None:
                 role, content = rc
-                if role not in ("system", "assistant", "tool"):
+                if role == "user":
                     last_user_idx = i
+                elif role not in ("system", "assistant", "tool"):
+                    last_other_idx = i
                 # Tool content is passed through, but its image markers still
                 # consume side-channel images and must not be added to a user turn.
                 if role not in ("system", "assistant") or (
@@ -1658,6 +1685,10 @@ def apply_chat_template(
                         content, _AUDIO_PARTS
                     )
 
+        has_user_turn = last_user_idx >= 0  # Fork: see last_other_idx above.
+        if not has_user_turn:
+            last_user_idx = last_other_idx
+
         def _allocate_media_counts(explicit_counts, total_count):
             remaining = max(total_count - sum(explicit_counts), 0)
             allocated = list(explicit_counts)
@@ -1670,6 +1701,12 @@ def apply_chat_template(
         videos = kwargs.get("video") or []
         videos = list(videos) if isinstance(videos, (list, tuple)) else [videos]
         video_counts = _allocate_media_counts(explicit_video_counts, len(videos))
+        if not has_user_turn:  # Fork: nothing may have been placed; say so.
+            _warn_media_without_user_turn(
+                max(num_images - sum(explicit_image_counts), 0),
+                max(num_audios - sum(explicit_audio_counts), 0),
+                max(len(videos) - sum(explicit_video_counts), 0),
+            )
         fps = kwargs.get("fps")
         if videos and isinstance(fps, list) and len(fps) != len(videos):
             raise ValueError(f"Got {len(fps)} fps values for {len(videos)} videos.")

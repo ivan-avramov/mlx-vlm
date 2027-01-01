@@ -24,17 +24,24 @@ def _tool_function_name(tool: Any) -> Optional[str]:
     return name if isinstance(name, str) and name else None
 
 
+# Fork: upstream joins and then strips, which also takes the indentation off
+# the text it joins to (a line of code, say). The text stays as it came.
+def _with_instruction(text: Any, instruction: str) -> str:
+    text = f"{text}"
+    return f"{text}\n\n{instruction}" if text.strip() else instruction
+
+
 def _with_tool_choice_instruction(messages, instruction: str):
     messages = [dict(message) for message in messages]
     if messages and messages[0].get("role") == "system":
         content = messages[0].get("content") or ""
-        messages[0]["content"] = f"{content}\n\n{instruction}".strip()
+        messages[0]["content"] = _with_instruction(content, instruction)  # Fork
     for message in reversed(messages):
         if message.get("role") != "user":
             continue
         content = message.get("content")
         if isinstance(content, str):
-            message["content"] = f"{content}\n\n{instruction}".strip()
+            message["content"] = _with_instruction(content, instruction)  # Fork
         elif isinstance(content, list):
             # Templates can move media and trim adjacent text parts before joining
             # them. Keep the separator inside the last text part, even before media.
@@ -46,7 +53,8 @@ def _with_tool_choice_instruction(messages, instruction: str):
                     "input_text",
                 ):
                     text = part.get("text") or part.get("content", "")
-                    parts[i] = {**part, "text": f"{text}\n\n{instruction}".strip()}
+                    # Fork: the text is kept as it came (see _with_instruction).
+                    parts[i] = {**part, "text": _with_instruction(text, instruction)}
                     break
             else:
                 parts.append({"type": "text", "text": instruction})
