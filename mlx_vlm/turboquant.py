@@ -5834,9 +5834,10 @@ class _TurboQuantAttentionMixin:
         if key_is_mse and not packed_mse_keys:
             # Fork: upstream #3001's MSE-key branch below holds the scores of
             # every key at once and folds the queries into the repeat axis. The
-            # attention dispatch in models/base.py asks for None instead, so its
-            # sink-free MSE prefill stays on the tiled loop: bounded memory and
-            # the outputs the TQ4 goldens pin (docs/upstream-bugs.md, item 16).
+            # attention dispatch in models/base.py asks for None instead and
+            # goes on to its tiled loop: bounded memory and the outputs the TQ4
+            # goldens pin. The fused opt-in above (TQ_FUSED_PREFILL) is not
+            # affected (docs/upstream-bugs.md, items 16 and 28).
             return None
         if not (
             (key_is_prod or key_is_mse)

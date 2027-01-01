@@ -1440,12 +1440,20 @@ The wide report names 108 commits (111 before the merge). One incoming commit is
 | Commit | Disposition and evidence |
 |---|---|
 | `206491fe` | Taken. One import line differs in `server/generation.py`: the fork does not import `generation_stream` there, because a worker resolves its own stream. `validate_pixel_limits` is imported, and `GenerationArguments.__post_init__` calls it as upstream does. |
-| `1c2ada51`, `860cad5c`, `94edef57` | Gone from the report. Their residual lines were the `prompt_utils.py` code the fork had replaced for C495. Upstream replaced the same lines in `b408b717` (#3056), and the fork takes upstream's version. |
+| `1c2ada51`, `860cad5c`, `94edef57` | Gone from the report. Their residual lines were the `prompt_utils.py` code the fork had replaced for C495. Upstream replaced the same lines in `b408b717` (#3056), and the fork takes upstream's version of those hunks. The rest of `prompt_utils.py` stays fork-owned (`upstream-bugs.md`, item 21). |
 | `3a67c1df` | Gone from the report. The video formatter takes upstream's line: a clip belongs to a user turn. The fork's LFM3-only variant is retired, because a chat no longer gives a clip to another role. |
 
 Not in the report, and recorded because the fork does not use what it takes:
 
 | Commit | Disposition and evidence |
 |---|---|
-| `55feb9bb` | Every line is present. The attention dispatch in `models/base.py` passes `packed_mse_keys=False`, so MSE keys do not take the new branch of `prefill_attention` (`upstream-bugs.md`, item 16). Upstream's two tests call the method itself and pass unchanged. |
+| `55feb9bb` | Every line is present. The attention dispatch in `models/base.py` passes `packed_mse_keys=False`, so MSE keys do not take the new branch of `prefill_attention` (`upstream-bugs.md`, items 16 and 28). The fork's own opt-in `TQ_FUSED_PREFILL=1` is read before the flag and is unchanged. Upstream's two tests call the method itself and pass unchanged. |
 | `d33c382e` | The two drafter capability flags are present. Nothing reads them in either tree, so the fork's refusal of batched MTP decoding is unchanged. |
+
+## 2026-12-31 — review of the 2026-12-30 sync
+
+The wide report names 109 commits. One is new, and it is the fork's own edit.
+
+| Commit | Disposition and evidence |
+|---|---|
+| `b408b717` | Two lines in `tools/policy.py`: upstream's `f"{...}\n\n{instruction}".strip()`. The fork joins the instruction without stripping the user's text (`upstream-bugs.md`, item 26). In `prompt_utils.py` the same commit's choice of the turn for unmarked media is now the fork's (item 25); its line is still present as the `elif` branch. |

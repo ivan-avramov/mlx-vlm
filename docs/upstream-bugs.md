@@ -4,6 +4,7 @@ Bugs that live in `Neywa-Labs/mlx-vlm` (formerly `Blaizzy/mlx-vlm`) itself, not 
 this fork. Each was found while resolving a merge or draining an audit, and each is
 reproducible against `upstream/main` with no fork code involved. Item 4 is resolved
 upstream since v0.8.5, and the chat-template part of item 21 since `b408b717`.
+Items 25 to 28 came with the 2026-12-30 sync (`d2fb697a`) or were found in its review.
 
 **This file is bookkeeping, and that is the whole of its purpose.** Its job is to
 stop each of these being re-investigated as a fork problem every time it surfaces in
@@ -20,7 +21,7 @@ defect, and to explain the divergences we carry *because* upstream is wrong. Two
   its own.
 * **Patched here only when something downstream needs it** (rule changed 2026-10-22 by
   the operator, the desktop app decision P600). A local fix to upstream code is a new permanent conflict
-  site, so items 1-3, 5, 10, 11, 13 and 18, which block nothing, stay byte-identical to upstream. Items
+  site, so items 1-3, 5, 10, 11, 13, 18, 27 and 28, which block nothing, stay byte-identical to upstream. Items
   6, 7, 8 and 12 are deliberate divergences: each carries a `# Fork:` marker, a test, and an
   entry below saying what upstream does wrong. A fix that a the desktop app candidate or the
   stack needs goes in the same way, as ordinary fork work; it is not avoided as a
@@ -562,6 +563,16 @@ new branch. Test: `test_dispatch_keeps_mse_keys_on_the_tiled_loop` in
 tile (`apc_serial.packed_tile_from_cache`), so retire the flag only together with
 that accounting.
 
+**What the flag does not cover.** It keeps MSE keys off upstream's new branch, no
+more. "The dispatch stays on the tiled loop" holds in the default configuration
+only. With the fork's own opt-in (`TQ_FUSED_PREFILL=1`, or `fused_prefill=True`) an
+eligible cache (MSE keys and values, 3 or 4 bits, a width that is a multiple of 8)
+takes `mse_prefill` before the flag is read, and that path also holds every score:
+about 2.2 GiB against 48 MiB for the geometry above (measured, the same before and
+after the merge). `packed_tile_from_cache` already answers `(0, 0)` for such a
+cache. A product-key cache (`TQ_KV_QUANT_MODE=prod`) takes upstream's older branch
+of the same method, with or without the flag.
+
 ## 17. Qwen3-VL matmul patch projection changes Qwen3.5 vision output
 
 At upstream `e46fb77e`, the matmul path changes BF16 patch projection values.
@@ -624,11 +635,27 @@ turn when the newest one is a list (`_with_tool_choice_instruction`).
 
 **Resolved upstream in part (2026-12-30 sync, `b408b717`, #3056):** upstream keeps
 videos, sounds and per-video frame rates on the turn they came with and asks for a
-forced tool call on the newest user turn. The fork's own copy of that fix (C495) in
-`prompt_utils.py` and `tools/policy.py` is retired: both hunks are upstream's now, and
-`tests/test_processors.py::TestChatMediaTurns` is the test. Two differences from the
-retired copy: `audio_url` parts count as sound, and the tool instruction is joined to
-the last text part of the turn (the fork added a part of its own).
+forced tool call on the newest user turn. The fork's own copy of that fix (C495) is
+retired, and `tests/test_processors.py::TestChatMediaTurns` is the test. Two
+differences from the retired copy: `audio_url` parts count as sound, and the tool
+instruction is joined to the last text part of the turn (the fork added a part of
+its own).
+
+**Only those hunks are upstream's. Neither file is.** What was retired is the media
+code of `normalize_image_content`, of two `MessageFormatter` methods and of
+`apply_chat_template`, and the list branch of `_with_tool_choice_instruction`.
+`prompt_utils.py` is fork-owned in all of these, and a sync must keep them:
+
+- the tokenizer concurrency guard (`_encode_retrying_on_borrow_error`,
+  `cached_special_token_encode`, `prewarm_special_token_encodes`; item 8);
+- the thinking registries (`ThinkingFormat`, `THINKING_FORMATS`,
+  `detect_thinking_format`, `prompt_is_inside_thinking`) and
+  `get_cache_alignment_kwargs`;
+- the text-model fallback in `MessageFormatter.__init__` and `format_message`;
+- prompt provenance in `get_chat_template` (C461);
+- in `apply_chat_template`, the choice of the turn for unmarked media (item 25).
+
+`tools/policy.py` was byte-identical to upstream from this sync until item 26.
 
 **Still patched here (C495):** a message that is only a video is accepted
 (`_ensure_effective_input` in `server/openai.py`), and the chat route hands audio and
@@ -659,3 +686,91 @@ way out: on mlx 0.32.4 it gives wrong scores once the cache grows. Offered upstr
 from the ids it is given. After a cache hit these are the new tokens only, so a turn of
 fewer than 20 new tokens can be answered differently with and without the cache. Read in
 the code, not run. **Not patched yet (C497).**
+
+## 25. Media without a marker goes to a turn that cannot show it
+
+`apply_chat_template` (`prompt_utils.py`, upstream `d2fb697a`) gives images, sounds and
+videos that come beside the messages to the last turn that is not a system, assistant
+or tool turn. That can be a developer turn, or any other role. The formats add a
+placeholder on a user turn only (`paligemma` ignores the role), so after
+`[user, developer]` the media gets no placeholder and the model never sees it. Nothing
+is reported. For images and sounds this is so on the fork before the sync too. For
+videos the fork placed the clip on the developer turn until its video formatter took
+upstream's user-only rule (2026-12-30 follow-up); from then on the clip was dropped as
+upstream drops it.
+
+**Patched here:** the last user turn takes such media. Where a chat has no user turn,
+upstream's choice stands, so nothing is placed (one format aside), and the fork logs a
+warning that names what was left out. The same warning covers a single message that is
+not a user's. Tests: `tests/test_media_without_marker_fork.py`.
+
+The server's routes do not depend on this (read in the code, not run against a
+server): the chat route takes media from user turns only and leaves a marker for each
+part, the responses route marks its images, and a marked part keeps its turn. It
+matters for `generate`, `stream_generate` and the CLI, which give media beside the
+messages.
+
+## 26. A forced tool call strips the start of the user's text
+
+`_with_tool_choice_instruction` (`tools/policy.py`) joins the instruction to the text
+and strips the result: `f"{text}\n\n{instruction}".strip()`. The strip also takes the
+leading whitespace of the text, so `    value = 1` arrives as `value = 1`. Upstream does
+this for the system prompt and for a plain-text user turn (as the fork did before the
+sync), and since `b408b717` for the last text part of a list turn too, where the fork's
+retired copy had added a part of its own and left the text alone.
+
+**Patched here:** the text is kept as it came; a text that is empty or only whitespace
+gives the instruction alone, as before. Upstream's placement is unchanged. Tests:
+`tests/test_media_without_marker_fork.py` (the three `test_a_forced_tool_call_*`).
+
+## 27. The EOS stop of direct DFlash generation
+
+Upstream `7de942d0` (#1834) gives `_dflash_rounds` and `_dflash_rounds_batch` the
+model's EOS ids from `run_speculative_rounds`. Three defects, each reproduced on
+`d2fb697a` with the real round loops and a stand-in verifier:
+
+- **The cache holds more than was emitted.** A round commits its accepted block
+  before it emits. With the bonus `10` and the accepted drafts `[99, 21, 22]`, where
+  `99` is EOS, the loop emits `99` and returns, and the cache holds
+  `10, 99, 21, 22`. A caller that stopped on EOS itself had the same cache before this
+  commit; the loop now does it for every caller. The batched loop also yields one
+  empty step (`[None]`) for each token of the block after EOS.
+- **A row that ends is not removed from every cache.** The batched loop filters the
+  caches that have a `filter` method and skips the others. `KVCache` has none and
+  `ArraysCache` has one, and a `qwen3_5` cache holds both. With the first tokens
+  `[EOS, 10]` the first verify gets one input row, one `ArraysCache` row and two
+  `KVCache` rows.
+- **The model's EOS overrides the caller's stop.** `generate(stopping_criteria=...)`
+  replaces the stop rule, but the rounds still end at the config's EOS. The outer loop
+  then reports `finish_reason="length"`.
+
+**Not patched here.** The code runs only when an EOS set is given, and only
+`generate_step` gives one (`generate`, `stream_generate` and the CLI with
+`--draft-kind dflash`). The server's rounds (`run_speculative_server_rounds`) give
+none and stop through `stop_check`; `tests/test_dflash_eos_fork.py` pins that. The
+stack's registry selects `mtp` drafters only. Patch it when a direct DFlash caller
+appears: cut the walk at EOS before the commit, filter or refuse caches without
+`filter`, and take the stop rule from the caller.
+
+## 28. The MSE-key branch of `prefill_attention` raises for two layouts
+
+Upstream `55feb9bb` (#3001; see item 16). Both reproduced on `d2fb697a`, through the
+method and through upstream's own dispatch:
+
+- **Values narrower than keys.** The branch sizes the value kernel and its output by
+  the query width. With keys of width 128 and values of width 64 (a layout that
+  `tests/test_cache.py::test_turboquant_packed_attention_geometries` covers for
+  `quantized_attention`) it raises
+  `Shapes (1,2,4,3,128) and (64) cannot be broadcast`.
+- **A mask with one entry per query head.** A mask of `[1, 8, L, T]` over 2 key heads
+  becomes `[1, 8, 1, L, T]` against scores of `[1, 2, 4, L, T]` and raises. The older
+  product-key branch of the same method has the same mask code, so this one is not
+  new for `TQ_KV_QUANT_MODE=prod`.
+
+**Not patched here.** Before `55feb9bb` the method answered `None` for MSE keys and
+the caller fell back. The fork's dispatch still gets `None` (`packed_mse_keys=False`)
+and aligns the mask itself (`align_attention_mask_to_scores`), so both layouts give
+the unquantized reference result there: `test_dispatch_serves_values_narrower_than_keys` and
+`test_dispatch_serves_a_bias_per_query_head` in
+`tests/test_turboquant_fused_prefill.py`. A direct call of the method raises, and so
+does the opt-in product-key mode with such a mask. Nothing served takes either.

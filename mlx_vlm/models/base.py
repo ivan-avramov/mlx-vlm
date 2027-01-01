@@ -574,8 +574,9 @@ def scaled_dot_product_attention(
                 values_state=values,
                 scale=scale,
                 mask=mask,
-                # Fork: MSE keys take the tiled loop below, not upstream #3001's
-                # packed prefill (one score per key held at once).
+                # Fork: MSE keys do not take upstream #3001's packed prefill (one
+                # score per key held at once). Without the fused opt-in
+                # (TQ_FUSED_PREFILL) they take the tiled loop below.
                 packed_mse_keys=False,
             )
             if result is not None:

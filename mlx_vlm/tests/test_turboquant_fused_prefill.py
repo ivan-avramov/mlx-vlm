@@ -205,8 +205,9 @@ def test_prefill_attention_none_when_killswitch_off():
 @pytest.mark.parametrize("masked", [True, False])
 def test_dispatch_keeps_mse_keys_on_the_tiled_loop(masked, monkeypatch):
     """Upstream #3001 made ``prefill_attention`` serve MSE keys with the scores
-    of every key held at once. The dispatch keeps the tiled loop: same bytes as
-    before that change, and memory bounded by the tile."""
+    of every key held at once. Without the fused opt-in (``TQ_FUSED_PREFILL``)
+    the dispatch keeps the tiled loop: same bytes as before that change, and
+    memory bounded by the tile."""
     import mlx_vlm.turboquant as tq
     from mlx_vlm.models.base import scaled_dot_product_attention
 
@@ -240,3 +241,50 @@ def test_dispatch_keeps_mse_keys_on_the_tiled_loop(masked, monkeypatch):
     assert mx.array_equal(out, tiled)
     # The packed route scores all 4 * L query rows of a head in one call.
     assert 4 * L not in folded
+
+
+def _dense_reference(cache, ks, vs, q, scale, mask=None):
+    kd, vd = cache.dequantize(ks, vs)
+    r = q.shape[1] // kd.shape[1]
+    return mx.fast.scaled_dot_product_attention(
+        q,
+        mx.repeat(kd, r, axis=1).astype(q.dtype),
+        mx.repeat(vd, r, axis=1).astype(q.dtype),
+        scale=scale,
+        mask=mask,
+    )
+
+
+def test_dispatch_serves_values_narrower_than_keys():
+    """Upstream #3001's MSE-key branch sizes the value kernel by the query width
+    and raises here (docs/upstream-bugs.md, item 28). The dispatch does not
+    take that branch."""
+    rng = np.random.default_rng(0)
+    T, L = 40, 3
+    cache = TurboQuantKVCache(bits=4)
+    ks, vs = cache.update_and_fetch(
+        mx.array(rng.standard_normal((1, 2, T, 128)).astype(np.float32)),
+        mx.array(rng.standard_normal((1, 2, T, 64)).astype(np.float32)),
+    )
+    q = mx.array(rng.standard_normal((1, 8, L, 128)).astype(np.float32))
+    scale = 128**-0.5
+    from mlx_vlm.models.base import scaled_dot_product_attention
+
+    out = scaled_dot_product_attention(q, ks, vs, cache, scale=scale, mask=None)
+    assert out.shape == (1, 8, L, 64)
+    assert mad(out, _dense_reference(cache, ks, vs, q, scale)) < 5e-3
+
+
+def test_dispatch_serves_a_bias_per_query_head():
+    """The same branch cannot align a mask of [1, query heads, L, T] with its
+    grouped scores and raises (item 28). The dispatch aligns it."""
+    rng = np.random.default_rng(1)
+    T, L = 40, 3
+    cache, ks, vs = build_cache(1, 2, T, 128, bits=4, seed=5)
+    q = mx.array(rng.standard_normal((1, 8, L, 128)).astype(np.float32))
+    bias = mx.array(rng.standard_normal((1, 8, L, T)).astype(np.float32))
+    scale = 128**-0.5
+    from mlx_vlm.models.base import scaled_dot_product_attention
+
+    out = scaled_dot_product_attention(q, ks, vs, cache, scale=scale, mask=bias)
+    assert mad(out, _dense_reference(cache, ks, vs, q, scale, bias)) < 5e-3
